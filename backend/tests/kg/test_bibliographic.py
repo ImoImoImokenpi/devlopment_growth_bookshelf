@@ -60,3 +60,24 @@ class UpsertBookTest(KgTestCase):
     def test_unparseable_pub_date_kept_as_string(self):
         self.repo.upsert_book(BookIn(isbn=isbn(1), title="t", pub_date="昭和50"))
         self.assertEqual(self.q("MATCH (b:Book) RETURN b.pub_date AS d"), [{"d": "昭和50"}])
+
+
+class BookDetailTest(KgTestCase):
+    def test_detail_for_panel(self):
+        self.repo.upsert_book(BookIn(
+            isbn=isbn(1), title="訳書", pub_date="2013.12", pages=294, edition="新版",
+            authors=[AuthorIn(person=PersonIn(name="B", ndl_auth_id="a2"), order=1),
+                     AuthorIn(person=PersonIn(name="A", ndl_auth_id="a1", yomi="エー"), order=0)],
+            contributors=[ContributorIn(person=PersonIn(name="T"), role="translator", order=2)],
+            subjects=[SubjectIn(label="件名", ndl_auth_id="s1")], ndc={"code": "913.6"},
+            publisher=PublisherIn(name="出版社"), series=SeriesIn(title="シリーズ", ordinal=2)))
+        d = self.repo.get_book_detail(isbn(1))
+        self.assertEqual([(c.name, c.role, c.order) for c in d.creators],
+                         [("A", "author", 0), ("B", "author", 1), ("T", "translator", 2)])
+        self.assertEqual(d.creators[0].yomi, "エー")
+        self.assertFalse(d.creators[2].has_authority)
+        self.assertEqual((d.publisher, d.ndc, d.edition, d.pages, str(d.pub_date)),
+                         ("出版社", "913.6", "新版", 294, "2013-12-01"))
+        self.assertEqual([s.label for s in d.subjects], ["件名"])
+        self.assertEqual((d.series_title, d.series_ordinal), ("シリーズ", 2))
+        self.assertIsNone(self.repo.get_book_detail(isbn(9)))

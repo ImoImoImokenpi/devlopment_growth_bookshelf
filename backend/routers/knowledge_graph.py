@@ -32,6 +32,26 @@ def get_book_basic_endpoint(isbn: str, participant_id: str = Depends(resolve_par
     return data
 
 
+@router.get("/book/{isbn}/bibliographic")
+def get_book_bibliographic(isbn: str):
+    """本の詳細パネル用の書誌（確定スキーマの知識グラフ。graph/kg）。
+    書名・著者（役割つき・書誌の順）・出版社・発行日・版・ページ数・分類・件名・シリーズ。
+    まだ同期されていない本は 404（画面は登録データ /register/{isbn} の値を出す）。"""
+    from graph.kg.sync import get_book_detail
+    try:
+        detail = get_book_detail(isbn)
+    except Exception as e:  # noqa: BLE001 - 知識グラフが使えなくても画面は登録データで出せる
+        raise HTTPException(status_code=503, detail=f"知識グラフを読めませんでした: {e}")
+    if detail is None:
+        raise HTTPException(status_code=404, detail="知識グラフにまだこの本がありません")
+    data = detail.model_dump(mode="json")
+    data["ndl_url"] = (f"https://ndlsearch.ndl.go.jp/books/R100000002-I{detail.ndl_bib_id}"
+                       if detail.ndl_bib_id else None)
+    for c in data["creators"]:
+        c["has_authority"] = not c["ndl_auth_id"].startswith("name:")
+    return data
+
+
 class ImpressionRequest(BaseModel):
     text: str
 

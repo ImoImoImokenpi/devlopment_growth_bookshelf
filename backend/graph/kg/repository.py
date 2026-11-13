@@ -45,6 +45,7 @@ from .models import (
     MEANING_SHAPE,
     VIA_KEYS,
     AskedAboutIn,
+    BookDetailOut,
     BookIn,
     Candidate,
     Condition,
@@ -191,7 +192,69 @@ class KnowledgeGraphRepository:
         )
         return bool(rows and rows[0]["n"])
 
+    def owned_isbns(self, user_id: str) -> list[str]:
+        """今所持している本（removed_at のない OWNS）の ISBN。"""
+        rows = self._run(
+            """
+            MATCH (:User {id: $uid})-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL
+            RETURN DISTINCT b.isbn AS isbn ORDER BY isbn
+            """,
+            {"uid": user_id}, read=True,
+        )
+        return [r["isbn"] for r in rows]
+
     # ================================================================ 書誌
+    def existing_isbns(self, isbns: list[str]) -> list[str]:
+        """渡した ISBN のうち、Book がすでにあるもの。"""
+        rows = self._run(
+            "UNWIND $isbns AS i MATCH (b:Book {isbn: i}) RETURN b.isbn AS isbn",
+            {"isbns": list(dict.fromkeys(isbns))}, read=True,
+        )
+        return [r["isbn"] for r in rows]
+
+    def find_person_keys_by_name(self, names: list[str]) -> dict[str, str]:
+        """名前から、典拠 ID を持つ Person の一意キーを探す（同じ名前の典拠が1人だけのときに限る）。
+        NDL の書誌がない本の著者を、ほかの本で典拠 ID が分かっている人に寄せるために使う。"""
+        rows = self._run(
+            """
+            UNWIND $names AS n
+            MATCH (p:Person {name: n}) WHERE NOT p.ndl_auth_id STARTS WITH 'name:'
+            WITH n, collect(p.ndl_auth_id) AS keys
+            WHERE size(keys) = 1
+            RETURN n AS name, keys[0] AS key
+            """,
+            {"names": list(dict.fromkeys(names))}, read=True,
+        )
+        return {r["name"]: r["key"] for r in rows}
+
+    def get_book_detail(self, isbn: str) -> BookDetailOut | None:
+        """本の詳細パネル用の書誌（著者は書誌の順、役割つき）。Book がなければ None。"""
+        rows = self._run(
+            """
+            MATCH (b:Book {isbn: $isbn})
+            RETURN b{.isbn, .title, .ndl_bib_id, .pub_date, .edition, .pages} AS book,
+                   COLLECT { MATCH (b)-[w:WRITTEN_BY|CONTRIBUTED_BY]->(p:Person)
+                             RETURN {name: p.name, ndl_auth_id: p.ndl_auth_id, yomi: p.yomi, order: w.order,
+                                     role: CASE type(w) WHEN 'WRITTEN_BY' THEN 'author' ELSE w.role END}
+                             ORDER BY coalesce(w.order, 999), p.name } AS creators,
+                   head(COLLECT { MATCH (b)-[:PUBLISHED_BY]->(x:Publisher) RETURN x.name }) AS publisher,
+                   head(COLLECT { MATCH (b)-[:CLASSIFIED_AS]->(n:NDC) RETURN n.code }) AS ndc,
+                   COLLECT { MATCH (b)-[:HAS_SUBJECT]->(s:Subject)
+                             RETURN {label: s.label, ndl_auth_id: s.ndl_auth_id} ORDER BY s.label } AS subjects,
+                   head(COLLECT { MATCH (b)-[r:PART_OF_SERIES]->(s:Series)
+                                  RETURN {title: s.title, ordinal: r.ordinal} }) AS series
+            """,
+            {"isbn": isbn}, read=True,
+        )
+        if not rows:
+            return None
+        r = rows[0]
+        series = r["series"] or {}
+        return BookDetailOut(**{k: v for k, v in r["book"].items() if v is not None},
+                             creators=r["creators"], publisher=r["publisher"], ndc=r["ndc"],
+                             subjects=r["subjects"], series_title=series.get("title"),
+                             series_ordinal=series.get("ordinal"))
+
     def upsert_book(self, book: BookIn) -> str:
         """Book と、著者・寄与者・件名・分類・出版者・シリーズをまとめて MERGE する（ルール8）。
         書誌の関係は MERGE で足すだけで、前の関係は外さない（ルール1）。"""

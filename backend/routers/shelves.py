@@ -254,4 +254,8 @@ def move_book(
     except Exception as e:
         logger.warning("本棚の移動を知識グラフへ写せませんでした: %s", e)
     schedule_summaries(background_tasks, [body.isbn])  # 本の概要（まだなければ）
+    # 確定スキーマの知識グラフ（書誌・配置）へ、移した元と先の両方を写す（graph/kg/sync.py）
+    from graph.kg.sync import sync_in_background as kg_sync_in_background
+    background_tasks.add_task(kg_sync_in_background, source)
+    background_tasks.add_task(kg_sync_in_background, target)
     return {"status": "moved", "isbn": body.isbn, "to_scope_id": target}

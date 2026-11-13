@@ -18,6 +18,7 @@ from graph.placement_analysis.profile import compute_and_save_placement_profile
 import logging
 from utils.shelf_geometry import SHELF_MODE
 from utils.shelf_utils import ShelfService
+from graph.kg.sync import sync_in_background as kg_sync_in_background
 
 logger = logging.getLogger(__name__)
 
@@ -357,6 +358,8 @@ async def sync_layout(
             # 「みんなの本棚」の比較で必要になったときだけ、その場で作られる
             # (routers/knowledge_graph.py の _ensure_style_profile_exists)。
             background_tasks.add_task(_run_placement_analysis_sync, participant_id)
+            # 確定スキーマの知識グラフ（書誌・配置）へ写す（graph/kg/sync.py）
+            background_tasks.add_task(kg_sync_in_background, participant_id)
 
         return {"status": "success"}
     except Exception as e:
@@ -368,6 +371,7 @@ async def sync_layout(
 @router.delete("/remove-book/{layout_id}")
 def remove_book_from_shelf(
     layout_id: int,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     participant_id: str = Depends(resolve_participant_id),
     period: str = Depends(_period_param),
@@ -388,6 +392,8 @@ def remove_book_from_shelf(
     db.commit()
     if period != PRESENT:
         return {"status": "deleted", "isbn": isbn}
+    # 確定スキーマの知識グラフ（書誌・配置）へ写す（所持の終わり・並び）
+    background_tasks.add_task(kg_sync_in_background, participant_id)
     # Book ノードは他の被験者も持ちうるので消さず、所有関係だけ外す。
     # ただし同じ本をまだ他に何冊か（present）棚に持っている場合は、
     # 所有関係自体は変わらないので外さない。

@@ -178,6 +178,8 @@ def run_migrations(engine) -> None:
         # 試し用の本棚（評価の書き出しから外す）
         if _table_exists(conn, "bookshelves"):
             _add_column_if_missing(conn, "bookshelves", "is_trial", "BOOLEAN NOT NULL DEFAULT 0")
+            # 実験条件（知識グラフの User.condition に写す）
+            _add_column_if_missing(conn, "bookshelves", "condition", "VARCHAR NOT NULL DEFAULT 'proposed'")
 
         # --- フェーズ1: 属性タグ基盤（高さ・色の手動補正の出所を記録） ---
         _add_column_if_missing(conn, "registered_books", "spine_color_source", "VARCHAR DEFAULT 'auto_colorthief'")

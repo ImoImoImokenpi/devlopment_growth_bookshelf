@@ -2,7 +2,10 @@
 //
 // 上から: 表紙・書名・著者 → （おすすめで加わった本なら）おすすめの理由
 //        → 出版社 / 年 / 寸法（高さ×ページ数）/ 分類 / ジャンル / 内容 → 感想
-// 書誌情報は登録データ（/register/{isbn}）から取る。
+// 書誌（書名・著者・出版社・発行・版・ページ・分類・件名・シリーズ）は、確定スキーマの知識グラフ
+// （/knowledge_graph/book/{isbn}/bibliographic。国立国会図書館の書誌）から取る。
+// まだ知識グラフに入っていない本（加えた直後など）は、登録データ（/register/{isbn}）の値を出す。
+// 表紙・高さ・ジャンル・内容紹介は知識グラフにないので、登録データから取る。
 // 高さは対話のLLMも使うので、寸法の横の「編集」で直せるようにしている。
 import { useCallback, useContext, useEffect, useState } from "react";
 import { NDC_L1 } from "../../utils/ndc";
@@ -11,6 +14,15 @@ import { MyBookshelfContext } from "../../context/MyBookshelfContext";
 
 const API = "http://localhost:8000";
 const DESCRIPTION_PREVIEW_CHARS = 120;
+// 著者の役割（知識グラフの CONTRIBUTED_BY.role）を名前の後ろに添える
+const ROLE_SUFFIX = { translator: "訳", editor: "編", illustrator: "絵", supervisor: "監修" };
+
+// 発行日（知識グラフは "2013-12-01" のような日付。NDL の書誌は月までなので年月で出す）
+function formatPubDate(v) {
+  if (!v) return null;
+  const m = /^(\d{4})-(\d{2})-\d{2}$/.exec(v);
+  return m ? `${m[1]}年${Number(m[2])}月` : v;
+}
 
 export default function BookFocusPanel() {
   const {
@@ -26,6 +38,8 @@ export default function BookFocusPanel() {
   }, [focusIsbn]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [book, setBook] = useState(null);
+  // 確定スキーマの知識グラフの書誌（なければ null で、登録データの値を出す）
+  const [bib, setBib] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [coverFailed, setCoverFailed] = useState(false);
@@ -58,6 +72,7 @@ export default function BookFocusPanel() {
   useEffect(() => {
     if (!focusIsbn) return;
     setBook(null);
+    setBib(null);
     setError(null);
     setCoverFailed(false);
     setShowFullDescription(false);
@@ -72,6 +87,10 @@ export default function BookFocusPanel() {
     fetchBook().finally(() => setLoading(false));
 
     let cancelled = false;
+    fetch(`${API}/knowledge_graph/book/${focusIsbn}/bibliographic`)
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => { if (!cancelled) setBib(data); })
+      .catch(() => {});
     fetch(`${API}/knowledge_graph/book/${focusIsbn}/basic`)
       .then(res => (res.ok ? res.json() : null))
       .then(basic => {
@@ -167,7 +186,14 @@ export default function BookFocusPanel() {
 
   if (!focusIsbn) return null;
 
-  const ndc = book?.ndc || "";
+  const title = bib?.title || book?.title;
+  const authors = bib
+    ? bib.creators.map(c => (ROLE_SUFFIX[c.role] ? `${c.name}（${ROLE_SUFFIX[c.role]}）` : c.name))
+    : (book?.authors || []);
+  const publisher = bib ? bib.publisher : book?.publisher;
+  const published = bib ? formatPubDate(bib.pub_date) : book?.published_year;
+  const pages = bib?.pages || book?.pages;
+  const ndc = (bib ? bib.ndc : book?.ndc) || "";
   const ndcLabel = ndc ? NDC_L1[ndc[0]] : null;
   const description = book?.description || "";
   const longDescription = description.length > DESCRIPTION_PREVIEW_CHARS;
@@ -203,8 +229,8 @@ export default function BookFocusPanel() {
               <div style={{ ...s.cover, ...s.coverEmpty }}>表紙なし</div>
             )}
             <div style={s.titleBlock}>
-              <div style={s.title}>{book.title || "（書名不明）"}</div>
-              {book.authors?.length > 0 && <div style={s.authors}>{book.authors.join("、")}</div>}
+              <div style={s.title}>{title || "（書名不明）"}</div>
+              {authors.length > 0 && <div style={s.authors}>{authors.join("、")}</div>}
               <button
                 style={{ ...s.connBtn, ...(connectionsOn ? s.connBtnOn : {}) }}
                 onClick={() => (connectionsOn ? clearConnections() : showConnections(focusIsbn))}
@@ -237,8 +263,9 @@ export default function BookFocusPanel() {
           {summary && <SummaryNote summary={summary} />}
 
           <dl style={s.rows}>
-            <Row label="出版社">{book.publisher || "—"}</Row>
-            <Row label="年">{book.published_year || "—"}</Row>
+            <Row label="出版社">{publisher || "—"}</Row>
+            <Row label="発行">{published || "—"}{bib?.edition ? `　${bib.edition}` : ""}</Row>
+            {bib?.series_title && <Row label="シリーズ">{bib.series_title}</Row>}
             <Row label="寸法">
               {editingHeight ? (
                 <span style={s.inline}>
@@ -256,7 +283,7 @@ export default function BookFocusPanel() {
                 </span>
               ) : (
                 <span style={s.inline}>
-                  {book.height_mm ? `${book.height_mm}mm` : "—"} × {book.pages ? `${book.pages}ページ` : "—"}
+                  {book.height_mm ? `${book.height_mm}mm` : "—"} × {pages ? `${pages}ページ` : "—"}
                   <button
                     style={s.linkBtn}
                     onClick={() => { setHeightDraft(String(book.height_mm || "")); setEditingHeight(true); }}
@@ -267,6 +294,7 @@ export default function BookFocusPanel() {
               )}
             </Row>
             <Row label="分類">{ndc ? `${ndc}${ndcLabel ? `（${ndcLabel}）` : ""}` : "—"}</Row>
+            {bib?.subjects?.length > 0 && <Row label="件名">{bib.subjects.map(x => x.label).join("、")}</Row>}
             <Row label="ジャンル">
               <span style={s.tags}>
                 {(book.genre_tags || []).map(g => (
@@ -299,6 +327,11 @@ export default function BookFocusPanel() {
               ) : "—"}
             </Row>
           </dl>
+          <div style={s.bibSource}>
+            {bib?.ndl_url ? (
+              <>書誌: <a href={bib.ndl_url} target="_blank" rel="noreferrer" style={s.bibLink}>国立国会図書館</a></>
+            ) : bib ? "書誌: 登録データ（国立国会図書館に書誌がない本）" : "書誌: 登録データ（知識グラフへの取り込み待ち）"}
+          </div>
 
           <div style={s.sectionTitle}>感想</div>
           <textarea
@@ -476,6 +509,8 @@ const s = {
     marginLeft: 6, fontSize: 12, color: "#b8963a", background: "none",
     border: "none", cursor: "pointer", padding: 0, textDecoration: "underline",
   },
+  bibSource: { fontSize: 11, color: "#9a8a72", marginTop: 6, textAlign: "right" },
+  bibLink: { color: "#9a8a72" },
   tags: { display: "flex", flexWrap: "wrap", gap: 5, alignItems: "center" },
   tag: {
     display: "inline-flex", alignItems: "center", gap: 4,

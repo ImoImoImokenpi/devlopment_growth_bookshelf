@@ -340,6 +340,39 @@ class RecommendationOut(_Model):
     responded_at: UtcDatetime | None = None
 
 
+# ============================================================ 本の詳細（書誌）
+class CreatorOut(_Model):
+    name: str
+    role: str                           # author / translator / editor / illustrator / supervisor / other
+    order: int | None = None
+    ndl_auth_id: str                    # 典拠 ID。なければ "name:名前"
+    yomi: str | None = None
+
+    @property
+    def has_authority(self) -> bool:
+        return not self.ndl_auth_id.startswith("name:")
+
+
+class SubjectOut(_Model):
+    label: str
+    ndl_auth_id: str
+
+
+class BookDetailOut(_Model):
+    isbn: str
+    title: str
+    ndl_bib_id: str | None = None
+    pub_date: date | str | None = None
+    edition: str | None = None
+    pages: int | None = None
+    creators: list[CreatorOut] = []
+    publisher: str | None = None
+    ndc: str | None = None
+    subjects: list[SubjectOut] = []
+    series_title: str | None = None
+    series_ordinal: int | None = None
+
+
 # ============================================================ 時点指定
 class PlacementOut(_Model):
     isbn: str

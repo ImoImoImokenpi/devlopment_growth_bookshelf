@@ -200,6 +200,9 @@ async def add_from_hand(
             # 対話やおすすめから本が見えない）
             from routers.bookshelf import _sync_chain_from_db
             _sync_chain_from_db(db, participant_id)
+            # 確定スキーマの知識グラフ（書誌・配置）へ写す（graph/kg/sync.py）
+            from graph.kg.sync import sync_in_background as kg_sync_in_background
+            background_tasks.add_task(kg_sync_in_background, participant_id)
     return {
         "message": "Success",
         "added": added,

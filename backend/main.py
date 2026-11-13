@@ -50,6 +50,14 @@ try:
 except Exception as e:
     import logging
     logging.getLogger(__name__).warning("おすすめのスキーマ初期化をスキップしました: %s", e)
+# 確定スキーマの知識グラフ（書誌・配置。graph/kg）。別のデータベース（KG_DATABASE、既定 "bookshelf"）に置く
+try:
+    from graph.kg.sync import ensure_kg_schema, kg_sync_enabled
+    if kg_sync_enabled():
+        ensure_kg_schema()
+except Exception as e:
+    import logging
+    logging.getLogger(__name__).warning("確定スキーマの知識グラフの初期化をスキップしました: %s", e)
 
 app = FastAPI(lifespan=lifespan)
 

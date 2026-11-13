@@ -1,0 +1,13 @@
+{
+  "_comment": "意味づけの反映の設定（graph/kg/meaning_service.py）。docs/meaning_method.md の8章",
+  "embedding_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "_thresholds": "2026-11-13 に手元のモデルで15組ほどを測って決めた値（docs/meaning_method.md の8章）。仕様の値は 0.85 / 0.85 / 0.6",
+  "subject_align_threshold": 0.95,
+  "theme_merge_threshold": 0.80,
+  "extension_threshold": 0.6,
+  "extension_bonus": 0.1,
+  "extension_max_books": 5,
+  "extension_max_rounds": 2,
+  "label_max_chars": 20,
+  "llm_retries": 2
+}

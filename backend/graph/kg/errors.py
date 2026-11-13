@@ -26,7 +26,7 @@ class OwnershipError(KgError):
 
 
 class ForeignUtteranceError(KgError):
-    """存在しない発話、またはほかの利用者の対話の発話を根拠にした。"""
+    """存在しない発話、ほかの利用者の対話の発話、または持ち主の発言でない（system の）発話を根拠にした。"""
 
 
 class GroundingError(KgError):

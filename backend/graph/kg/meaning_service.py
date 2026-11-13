@@ -1,0 +1,554 @@
+"""意味づけの反映（docs/meaning_method.md の8章）。
+
+対話から意味づけを取り出し（抽出）、持ち主に本ごとに確かめてもらい（確認）、
+確かめた意味づけをテーマとして統合し（テーマの統合）、ほかの本にも当てはまるかを回数制限つきで尋ねる（拡張の提案）。
+持ち主の負担を小さくするため、自由記述は必須にしない（選ぶだけで進められる）。
+
+  extract           対話の発言から意味づけを取り出す（LLM。JSON をスキーマ検証し、不正なら出し直させる）→ proposed
+  confirmation      確認の文（テンプレート）と本の一覧
+  confirm           本ごとのチェック（チェックした本は confirmed。外した本は resolve で a〜d を選ぶ）
+  rephrase_options  「言葉が少し違う」の言い直しの候補（LLM）
+  resolve           外した本: a 言葉が少し違う / b 理由が違う / c 特に理由はない / d 答えたくない
+  extension         拡張の提案の候補（LLM は使わない。テーマの埋め込みの類似度＋配置のボーナス）
+  decide_extension  拡張の提案への答え（accepted / declined / deferred）
+  no_meaning        隣り合う本などの組について「特に理由はない」を選んだ
+すべての操作を MeaningEvent として時刻つきで残す（評価用。scripts/export_meaning_events.py で CSV に）。
+"""
+from __future__ import annotations
+
+import logging
+import re
+import unicodedata
+import uuid
+from typing import Callable, Literal
+
+from pydantic import BaseModel, Field
+
+from .config import MeaningSettings, load_meaning_settings
+from .embedding import Embedder, cosine
+from .llm_json import call_json
+from .models import MeaningIn, MeaningOut
+from .repository import KnowledgeGraphRepository
+
+logger = logging.getLogger(__name__)
+
+THEME_KINDS = ("period", "event", "emotion", "value", "taste")
+EXTENSION_KINDS = ("group", "connection", "evocation")
+RESOLVE_OPTIONS = {"a": "言葉が少し違う", "b": "理由が違う", "c": "特に理由はない", "d": "答えたくない"}
+NO_REASON_TEXT = "特に理由はない"
+
+
+# ============================================================ LLM の出力の形
+class ExtractedTheme(BaseModel):
+    label: str = Field(min_length=1)
+    kind: Literal["period", "event", "emotion", "value", "taste"]
+
+
+class ExtractedMeaning(BaseModel):
+    kind: Literal["group", "evocation", "value", "connection"]
+    polarity: Literal[1, -1] = 1
+    books: list[str] = []
+    theme: ExtractedTheme | None = None
+    reason: str = Field(min_length=1)
+    utterances: list[str] = Field(min_length=1)
+    quote: str = Field(min_length=1)
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+class ExtractionOut(BaseModel):
+    meanings: list[ExtractedMeaning]
+
+
+class RephraseOut(BaseModel):
+    options: list[str] = Field(min_length=2, max_length=3)
+
+
+_THEME_SCHEMA = {
+    "type": "object",
+    "properties": {"label": {"type": "string"}, "kind": {"type": "string", "enum": list(THEME_KINDS)}},
+    "required": ["label", "kind"], "additionalProperties": False,
+}
+EXTRACTION_SCHEMA = {
+    "type": "object",
+    "properties": {"meanings": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["group", "evocation", "value", "connection"]},
+            "polarity": {"type": "integer", "enum": [1, -1]},
+            "books": {"type": "array", "items": {"type": "string"}},
+            "theme": {"anyOf": [_THEME_SCHEMA, {"type": "null"}]},
+            "reason": {"type": "string"},
+            "utterances": {"type": "array", "items": {"type": "string"}},
+            "quote": {"type": "string"},
+            "confidence": {"type": "number"},
+        },
+        "required": ["kind", "polarity", "books", "theme", "reason", "utterances", "quote", "confidence"],
+        "additionalProperties": False,
+    }}},
+    "required": ["meanings"], "additionalProperties": False,
+}
+REPHRASE_SCHEMA = {
+    "type": "object",
+    "properties": {"options": {"type": "array", "items": {"type": "string"}}},
+    "required": ["options"], "additionalProperties": False,
+}
+
+# ============================================================ プロンプト（6.1 抽出・6.3 言い直し）
+EXTRACTION_RULES = """あなたは、本棚との対話から持ち主の「意味づけ」を取り出す係です。JSON だけを出力します。
+
+入力: 本棚の本（B1, B2… のID、段と位置）と、対話の発言（持ち主の発言には U1, U2… のIDが付いている）。
+
+意味づけの種類（kind）:
+- group: 持ち主が2冊以上の本のまとまりについて語った（「この本たちは〜」）。books は2冊以上、theme は必須。
+- evocation: 1冊の本が持ち主にとって何か・何を思い出させるかを語った。books は1冊、theme は必須。
+  まとまりの中で1冊だけ違う理由が語られたとき（例: 「この本は逃げたくなったときに読んだ」）は、
+  その本を group から外し、別の evocation として出す。
+- value: 本を離れて、自分の好み・大事にしていることを語った。books は空、theme は必須。
+- connection: 2冊だけの間のつながりを語った（テーマにはならないもの）。books はちょうど2冊、theme は null。
+- 「〜ではない」「〜は置かない」のような否定は polarity を -1、それ以外は 1。
+
+theme:
+- label: できるだけ持ち主の言葉を使い、20字以内。
+- kind: period（時期）/ event（出来事）/ emotion（気持ち）/ value（大事にしていること）/ taste（好み）のどれか。
+reason: 持ち主の言葉を使って20字以内。
+utterances: 根拠にした持ち主の発言のID（U1 など）。必ず1つ以上。聞き手の発言だけを根拠にしない。
+quote: utterances の発言から、そのまま抜き出した言葉（5〜40字。言い換え・要約・つなぎ合わせはしない）。
+confidence: 持ち主の言葉からどれだけはっきり読み取れたか（0〜1）。
+
+持ち主の言葉から確かに読み取れるものだけを、最大5件出す。なければ空の配列にする。
+出力の形:
+{"meanings": [{"kind": "group", "polarity": 1, "books": ["B1", "B2"], "theme": {"label": "…", "kind": "period"},
+  "reason": "…", "utterances": ["U1"], "quote": "…", "confidence": 0.8}]}"""
+
+REPHRASE_RULES = """あなたは、持ち主の意味づけの「言い直しの候補」を作る係です。JSON だけを出力します。
+
+入力: 本の書名、元の意味づけ、根拠にした持ち主の発言。
+言い直しの候補を2〜3個出す。持ち主が話した内容から離れない範囲で、表現だけを変える。新しい事実を足さない。
+それぞれ20字以内。元の意味づけと同じ文は出さない。
+出力の形: {"options": ["…", "…"]}"""
+
+# ============================================================ テンプレート（6.2 確認文・6.4 拡張の提案文）
+CONFIRM_TEXT = {
+    ("group", 1): "この本たちは『{label}』でまとまっている、で合っていますか？当てはまる本にチェックしてください",
+    ("group", -1): "この本たちは『{label}』ではない、で合っていますか？当てはまる本にチェックしてください",
+    ("evocation", 1): "この本は『{label}』の本、で合っていますか？",
+    ("evocation", -1): "この本は『{label}』ではない、で合っていますか？",
+    ("connection", 1): "この2冊は『{label}』でつながっている、で合っていますか？当てはまる本にチェックしてください",
+    ("connection", -1): "この2冊は『{label}』でつながってはいない、で合っていますか？",
+    ("value", 1): "『{label}』を大事にしている、で合っていますか？",
+    ("value", -1): "『{label}』は合わない、で合っていますか？",
+    ("no_meaning", 1): "この本たちは、並べたことに特に理由はない、で合っていますか？",
+}
+EXTENSION_TEXT = "『{label}』に、ほかにも当てはまる本はありますか？"
+REASON_QUESTION = "『{title}』は、どんな理由でここに置きましたか？ひと言で教えてください。"
+_QUOTE_STRIP = re.compile(r"[\s、。，．,.!?！？「」『』（）()…・〜ー\-—\"'“”‘’]")
+
+
+def _norm(text: str | None) -> str:
+    return _QUOTE_STRIP.sub("", unicodedata.normalize("NFKC", text or ""))
+
+
+def _grounded(quote: str, text: str) -> bool:
+    q = _norm(quote)
+    return len(q) >= 4 and q in _norm(text)
+
+
+def _short(text: str | None, n: int) -> str:
+    return (text or "").strip()[:n]
+
+
+def _short_title(title: str | None) -> str:
+    return re.split(r"\s*[:：=＝]\s*", title or "")[0][:30]
+
+
+class MeaningService:
+    def __init__(self, repo: KnowledgeGraphRepository, llm, embedder: Embedder, *,
+                 settings: MeaningSettings | None = None,
+                 concept_writer: Callable[[str, list[str], str], str | None] | None = None) -> None:
+        """concept_writer(user_id, isbns, name): 確かめた肯定の意味づけを今のグラフの Concept にも書く
+        （今のアプリのおすすめ・対話の材料がまだそこを読むため）。戻り値は Concept の ID。"""
+        self.repo = repo
+        self.llm = llm
+        self.embedder = embedder
+        self.s = settings or load_meaning_settings()
+        self.concept_writer = concept_writer
+
+    # ------------------------------------------------------------ 共通
+    def _log(self, action: str, **ev) -> None:
+        try:
+            self.repo.log_event({"action": action, **ev})
+        except Exception as e:  # noqa: BLE001 - ログが書けなくても操作は止めない
+            logger.warning("意味づけの操作のログを残せませんでした（%s）: %s", action, e)
+
+    def _titles(self, user_id: str) -> dict[str, str]:
+        return {b["isbn"]: b["title"] for b in self.repo.shelf_books(user_id)}
+
+    @staticmethod
+    def label_of(m: MeaningOut) -> str:
+        if m.kind == "no_meaning":
+            return NO_REASON_TEXT
+        return m.theme_label or m.reason_text or ""
+
+    def confirmation(self, meaning_id: str, m: MeaningOut | None = None) -> dict:
+        """確認の文と本の一覧（6.2。持ち主の言葉をそのまま使うテンプレート）。"""
+        m = m or self.repo.get_meaning(meaning_id)
+        titles = self._titles(m.user_id)
+        label = _short(self.label_of(m), 40)
+        text = CONFIRM_TEXT.get((m.kind, m.polarity), CONFIRM_TEXT.get((m.kind, 1), "")).format(label=label)
+        return {
+            "meaning_id": m.id, "kind": m.kind, "polarity": m.polarity, "status": m.status,
+            "invalid": m.invalid_at is not None, "label": label, "reason": m.reason_text, "quote": m.quote_text,
+            "text": text,
+            "books": [{"isbn": i, "title": titles.get(i, i), "status": st} for i, st in m.book_status.items()],
+        }
+
+    # ------------------------------------------------------------ 抽出（6.1）
+    def extract(self, session_id: str, *, target_isbn: str | None = None,
+                elapsed_ms: int | None = None) -> list[dict]:
+        """対話の発言から意味づけを取り出して proposed で残し、確認の情報を返す。
+        target_isbn: 「理由が違う」で聞き直したときは、その本についての意味づけだけを残す。"""
+        user_id = self.repo.session_user(session_id)
+        if not user_id:
+            raise ValueError(f"対話 {session_id!r} がありません")
+        utts = self.repo.session_utterances(session_id)
+        books = [b for b in self.repo.shelf_books(user_id) if b["tier"] is not None]
+        bid = {f"B{i + 1}": b["isbn"] for i, b in enumerate(books)}
+        isbn_to_bid = {v: k for k, v in bid.items()}
+        uid, lines, n = {}, [], 0
+        for u in utts:
+            if u["speaker"] == "user":
+                n += 1
+                uid[f"U{n}"] = u
+                lines.append(f"[U{n}] 持ち主: {u['text']}")
+            else:
+                lines.append(f"聞き手: {u['text']}")
+        book_lines = [f"- {isbn_to_bid[b['isbn']]}『{_short_title(b['title'])}』（{b['tier'] + 1}段目・{b['position'] + 1}番目）"
+                      for b in books]
+        target = ""
+        if target_isbn:
+            target = (f"\n\n# 取り出す範囲\n最後の持ち主の発言は『{_short_title(next((b['title'] for b in books if b['isbn'] == target_isbn), ''))}』"
+                      f"（{isbn_to_bid.get(target_isbn, '')}）についての答えです。この本についての意味づけだけを出してください。")
+        content = f"# 本棚の本\n" + "\n".join(book_lines) + "\n\n# 対話\n" + "\n".join(lines) + target
+
+        def check(out: ExtractionOut) -> None:
+            for x in out.meanings:
+                unknown_b = [b for b in x.books if b not in bid]
+                unknown_u = [u for u in x.utterances if u not in uid]
+                if unknown_b or unknown_u:
+                    raise ValueError(f"本棚にない本・持ち主の発言でないIDがあります: {unknown_b + unknown_u}")
+                shape = {"group": (2, None, True), "evocation": (1, 1, True), "value": (0, 0, True),
+                         "connection": (2, 2, False)}[x.kind]
+                nb = len(set(x.books))
+                if nb < shape[0] or (shape[1] is not None and nb > shape[1]) or (x.theme is not None) != shape[2]:
+                    raise ValueError(f"kind={x.kind} の本・テーマの数が違います（本{nb}冊・テーマ{'あり' if x.theme else 'なし'}）")
+
+        out = call_json(self.llm, [EXTRACTION_RULES], [{"role": "user", "content": content}], ExtractionOut,
+                        json_schema=EXTRACTION_SCHEMA, max_tokens=1500, retries=self.s.llm_retries, check=check)
+        created: list[MeaningOut] = []
+        for x in out.meanings:
+            refs = [uid[u]["id"] for u in dict.fromkeys(x.utterances)]
+            grounded = [r for r in refs if any(u["id"] == r and _grounded(x.quote, u["text"]) for u in uid.values())]
+            if not grounded:   # ID が違っていても、抜き出しが含まれる持ち主の発言があれば、そちらに寄せる
+                grounded = [u["id"] for u in uid.values() if _grounded(x.quote, u["text"])][:1]
+            isbns = [bid[b] for b in dict.fromkeys(x.books)]
+            if not grounded:
+                self._log("extract_ungrounded", user_id=user_id, session_id=session_id, kind=x.kind, detail=x.quote)
+                continue
+            if target_isbn and target_isbn not in isbns:
+                continue
+            try:
+                m = self.repo.create_meaning(user_id, MeaningIn(
+                    kind=x.kind, polarity=x.polarity, utterance_ids=grounded, book_isbns=isbns,
+                    theme_label=_short(x.theme.label, self.s.label_max_chars) if x.theme else None,
+                    theme_kind=x.theme.kind if x.theme else None,
+                    reason_text=_short(x.reason, self.s.label_max_chars), quote_text=_short(x.quote, 200),
+                    confidence=x.confidence))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("意味づけの候補を残せませんでした: %s", e)
+                self._log("extract_failed", user_id=user_id, session_id=session_id, kind=x.kind, detail=str(e)[:200])
+                continue
+            created.append(m)
+        self._log("extract", user_id=user_id, session_id=session_id, shown=len(created),
+                  detail=",".join(m.kind for m in created), elapsed_ms=elapsed_ms)
+        return [self.confirmation(m.id, m) for m in created]
+
+    # ------------------------------------------------------------ 確認
+    def confirm(self, meaning_id: str, *, checks: dict[str, bool] | None = None, applies: bool | None = None,
+                elapsed_ms: int | None = None) -> dict:
+        """本ごとのチェック。チェックした本は confirmed、外した本は確認待ちのまま（resolve で a〜d を選ぶ）。
+        本のない意味づけ（value）は applies（当てはまる／当てはまらない）で決める。"""
+        m = self.repo.get_meaning(meaning_id)
+        concept_id = None
+        if not m.book_status:            # value
+            if applies is None:
+                raise ValueError("本のない意味づけは applies（true / false）で答えてください")
+            if applies:
+                m = self.repo.confirm_meaning(meaning_id)
+                concept_id = self._on_confirmed(m)
+            else:
+                m = self.repo.reject_meaning(meaning_id)
+            self._log("confirm_book", user_id=m.user_id, meaning_id=m.id, kind=m.kind,
+                      result="confirmed" if applies else "rejected", elapsed_ms=elapsed_ms)
+            return {"meaning": self.confirmation(m.id, m), "unresolved": [], "concept_id": concept_id}
+
+        checks = checks or {}
+        unknown = [i for i in checks if i not in m.book_status]
+        if unknown:
+            raise ValueError(f"この意味づけの本ではありません: {unknown}")
+        decisions = {i: "confirmed" for i, ok in checks.items() if ok and m.book_status[i] == "proposed"}
+        before = m.status
+        if decisions:
+            m, before = self.repo.decide_books(meaning_id, decisions)
+        for i in decisions:
+            self._log("confirm_book", user_id=m.user_id, meaning_id=m.id, isbn=i, kind=m.kind, result="confirmed",
+                      elapsed_ms=elapsed_ms)
+        if before != "confirmed" and m.status == "confirmed":
+            concept_id = self._on_confirmed(m)
+        titles = self._titles(m.user_id)
+        unresolved = [{"isbn": i, "title": titles.get(i, i)} for i, st in m.book_status.items() if st == "proposed"]
+        return {"meaning": self.confirmation(m.id, m), "unresolved": unresolved, "concept_id": concept_id}
+
+    def rephrase_options(self, meaning_id: str, isbn: str) -> list[str]:
+        """「言葉が少し違う」の言い直しの候補（6.3。LLM）。"""
+        m = self.repo.get_meaning(meaning_id)
+        title = self._titles(m.user_id).get(isbn, isbn)
+        sources = [u["text"] for u in self.repo.meaning_utterances(meaning_id)]
+        content = (f"# 本の書名\n{_short_title(title)}\n\n# 元の意味づけ\n{self.label_of(m)}\n\n"
+                   "# 根拠にした持ち主の発言\n" + "\n".join(f"- {t}" for t in sources))
+        original = _norm(self.label_of(m))
+
+        def check(out: RephraseOut) -> None:
+            if any(not o.strip() for o in out.options):
+                raise ValueError("空の候補があります")
+            if len({_norm(o) for o in out.options}) != len(out.options):
+                raise ValueError("同じ候補が重なっています")
+
+        out = call_json(self.llm, [REPHRASE_RULES], [{"role": "user", "content": content}], RephraseOut,
+                        json_schema=REPHRASE_SCHEMA, max_tokens=400, retries=self.s.llm_retries, check=check)
+        return [_short(o, self.s.label_max_chars) for o in out.options if _norm(o) != original]
+
+    def resolve(self, meaning_id: str, isbn: str, option: str, *, text: str | None = None,
+                source: str = "option", elapsed_ms: int | None = None) -> dict:
+        """チェックを外した本の扱い。
+          a 言葉が少し違う → 選んだ文（または入力した文）で、その本1冊の evocation を confirmed で作り、
+                             SUPERSEDES {isbn} で元につなぐ。元のその本は rejected
+          b 理由が違う     → text がなければ短い問いを返す。text があれば、その答えから取り出し直す（proposed）。元のその本は rejected
+          c 特に理由はない → 元のその本は rejected。その本とまとまりの残りの本で no_meaning を confirmed で作る
+          d 答えたくない   → 元のその本は rejected。それ以上は何も作らない"""
+        if option not in RESOLVE_OPTIONS:
+            raise ValueError(f"option は {list(RESOLVE_OPTIONS)} のどれかです")
+        m = self.repo.get_meaning(meaning_id)
+        if m.book_status.get(isbn) != "proposed":
+            raise ValueError(f"この本は確認待ちではありません: {isbn}（{m.book_status.get(isbn)}）")
+        sid = self.repo.meaning_session(meaning_id)
+        titles = self._titles(m.user_id)
+        out: dict = {"option": option}
+
+        if option == "a":
+            text = (text or "").strip()
+            if not text:
+                raise ValueError("言い直しの文を選ぶか入力してください")
+            utype = "edit" if source == "edit" else "selection"
+            utt = self.repo.add_utterance(sid, "user", text, type=utype)
+            new, old = self.repo.replace_for_book(meaning_id, isbn, MeaningIn(
+                kind="evocation", polarity=m.polarity, book_isbns=[isbn],
+                utterance_ids=[utt.id] + [u for u in m.utterance_ids if u != utt.id],
+                theme_label=_short(text, self.s.label_max_chars), theme_kind=m.theme_kind,
+                reason_text=_short(text, self.s.label_max_chars), quote_text=text, confidence=1.0,
+                status="confirmed"))
+            out["concept_id"] = self._on_confirmed(new)
+            out["new_meaning"] = self.confirmation(new.id, new)
+            m = old
+            self._log("confirm_book", user_id=m.user_id, meaning_id=meaning_id, isbn=isbn, kind=m.kind, result="a",
+                      choice=utype, detail=text, elapsed_ms=elapsed_ms)
+        elif option == "b":
+            text = (text or "").strip()
+            if not text:
+                return {"option": "b", "question": REASON_QUESTION.format(title=_short_title(titles.get(isbn, "")))}
+            self.repo.add_utterance(sid, "user", text, type="speech")
+            m, _ = self.repo.decide_books(meaning_id, {isbn: "rejected"})
+            self._log("confirm_book", user_id=m.user_id, meaning_id=meaning_id, isbn=isbn, kind=m.kind, result="b",
+                      elapsed_ms=elapsed_ms)
+            out["created"] = self.extract(sid, target_isbn=isbn)
+        elif option == "c":
+            utt = self.repo.add_utterance(sid, "user", NO_REASON_TEXT, type="selection")
+            others = [i for i, st in m.book_status.items() if i != isbn and st != "rejected"]
+            m, _ = self.repo.decide_books(meaning_id, {isbn: "rejected"})
+            if others:
+                nm = self.repo.create_meaning(m.user_id, MeaningIn(
+                    kind="no_meaning", book_isbns=[isbn] + others, utterance_ids=[utt.id],
+                    reason_text=NO_REASON_TEXT, quote_text=NO_REASON_TEXT, confidence=1.0, status="confirmed"))
+                out["no_meaning"] = self.confirmation(nm.id, nm)
+            self._log("confirm_book", user_id=m.user_id, meaning_id=meaning_id, isbn=isbn, kind=m.kind, result="c",
+                      elapsed_ms=elapsed_ms)
+        else:  # d
+            m, _ = self.repo.decide_books(meaning_id, {isbn: "rejected"})
+            self._log("confirm_book", user_id=m.user_id, meaning_id=meaning_id, isbn=isbn, kind=m.kind, result="d",
+                      elapsed_ms=elapsed_ms)
+        out["meaning"] = self.confirmation(m.id, m)
+        return out
+
+    def no_meaning(self, session_id: str, isbns: list[str], *, elapsed_ms: int | None = None) -> dict:
+        """組（隣り合う本など）について「特に理由はない」を選んだ: no_meaning を confirmed で作る。"""
+        user_id = self.repo.session_user(session_id)
+        if not user_id:
+            raise ValueError(f"対話 {session_id!r} がありません")
+        utt = self.repo.add_utterance(session_id, "user", NO_REASON_TEXT, type="selection")
+        m = self.repo.create_meaning(user_id, MeaningIn(
+            kind="no_meaning", book_isbns=list(dict.fromkeys(isbns)), utterance_ids=[utt.id],
+            reason_text=NO_REASON_TEXT, quote_text=NO_REASON_TEXT, confidence=1.0, status="confirmed"))
+        self._log("no_meaning", user_id=user_id, session_id=session_id, meaning_id=m.id, kind="no_meaning",
+                  result="confirmed", detail=",".join(m.book_isbns), elapsed_ms=elapsed_ms)
+        return self.confirmation(m.id, m)
+
+    # ------------------------------------------------------------ 確かめた直後: テーマの統合（3章）
+    def _on_confirmed(self, m: MeaningOut) -> str | None:
+        if m.theme_label and not m.theme_ids and not m.aligned_subjects and m.kind in ("evocation", "group", "value"):
+            self.integrate_theme(m)
+        if self.concept_writer and m.polarity == 1 and m.kind in EXTENSION_KINDS:
+            isbns = [i for i, st in m.book_status.items() if st == "confirmed"]
+            try:
+                return self.concept_writer(m.user_id, isbns, self.label_of(m))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("今のグラフの Concept に書けませんでした: %s", e)
+        return None
+
+    def integrate_theme(self, m: MeaningOut) -> dict:
+        """1. 件名と一致（正規化して同じ・埋め込みの類似度が閾値以上）→ ALIGNED_WITH
+           2. 同じ利用者の既存のテーマと類似度が閾値以上 → そのテーマに EXPRESSES
+           3. どちらでもない → 新しいテーマ"""
+        label = m.theme_label or ""
+        result: dict = {"mode": "new", "similarity": None, "target": None}
+        subjects = self.repo.subjects()
+        exact = next((s for s in subjects if _norm(s["label"]) == _norm(label)), None)
+        if exact:
+            result = {"mode": "subject_exact", "similarity": 1.0, "target": exact["key"]}
+        else:
+            vec = self.embedder.embed([label])[0]
+            missing = [s for s in subjects if not s["embedding"]]
+            if missing:
+                vecs = self.embedder.embed([s["label"] for s in missing])
+                for s, v in zip(missing, vecs):
+                    s["embedding"] = v
+                self.repo.set_subject_embeddings([{"key": s["key"], "embedding": s["embedding"]} for s in missing])
+            best_s = max(((cosine(vec, s["embedding"]), s) for s in subjects), default=(0.0, None), key=lambda x: x[0])
+            themes = self.repo.user_themes(m.user_id)
+            no_vec = [t for t in themes if not t["embedding"]]
+            for t, v in zip(no_vec, self.embedder.embed([t["label"] for t in no_vec]) if no_vec else []):
+                t["embedding"] = v
+            best_t = max(((cosine(vec, t["embedding"]), t) for t in themes), default=(0.0, None), key=lambda x: x[0])
+            if best_s[1] and best_s[0] >= self.s.subject_align_threshold:
+                result = {"mode": "subject_embedding", "similarity": best_s[0], "target": best_s[1]["key"]}
+            elif best_t[1] and best_t[0] >= self.s.theme_merge_threshold:
+                result = {"mode": "existing_theme", "similarity": best_t[0], "target": best_t[1]["id"]}
+            else:
+                result = {"mode": "new", "similarity": max(best_s[0], best_t[0]), "target": str(uuid.uuid4()),
+                          "embedding": vec}
+            result["best_subject"] = best_s[0]
+            result["best_theme"] = best_t[0]
+        mode = {"subject_exact": "subject", "subject_embedding": "subject", "existing_theme": "existing"}.get(
+            result["mode"], "new")
+        self.repo.attach_theme(m.id, mode, key=result["target"], label=label, kind=m.theme_kind,
+                               embedding=result.get("embedding"))
+        self._log("theme_integration", user_id=m.user_id, meaning_id=m.id, kind=m.kind, result=result["mode"],
+                  similarity=result["similarity"], detail=f"{label} → {result['target']}")
+        logger.info("テーマの統合: %s → %s（%s, 類似度 %s）", label, result["target"], result["mode"], result["similarity"])
+        return result
+
+    # ------------------------------------------------------------ 拡張の提案（4章）
+    def extension(self, meaning_id: str) -> dict | None:
+        """拡張の提案の候補。答えていない（または「あとで」にした）提案があれば、それを出す。
+        なければ、回数の制限（最大2回。2回目は1回目に accepted があったときだけ）の中で新しく選ぶ。なければ None。"""
+        ctx = self.repo.extension_context(meaning_id)
+        if (not ctx or ctx["kind"] not in EXTENSION_KINDS or ctx["status"] != "confirmed"
+                or ctx["invalid_at"] is not None):
+            return None
+        titles = {b["isbn"]: b["title"] for b in ctx["owned"]}
+        label = _short(ctx["label"], 40)
+        prompt = EXTENSION_TEXT.format(label=label)
+        open_items = [p for p in ctx["proposed"] if p["result"] in (None, "deferred")]
+        if open_items:   # 答えていない提案は、提示したときと同じ順番・点数で出し直す
+            rnd = max(p["round"] for p in open_items)
+            open_items.sort(key=lambda p: (-(p["score"] or 0.0), p["isbn"]))
+            return {"meaning_id": meaning_id, "round": rnd, "prompt": prompt, "label": label,
+                    "books": [{"isbn": p["isbn"], "title": titles.get(p["isbn"], p["isbn"]), "score": p["score"]}
+                              for p in open_items]}
+        done = max((p["round"] for p in ctx["proposed"]), default=0)
+        if done >= self.s.extension_max_rounds:
+            return None
+        if done >= 1 and not any(p["round"] == done and p["result"] == "accepted" for p in ctx["proposed"]):
+            return None
+
+        m = self.repo.get_meaning(meaning_id)
+        excluded = set(m.book_status) | {p["isbn"] for p in ctx["proposed"]}
+        tiers = {b["tier"] for b in ctx["books"] if b["tier"] is not None}
+        neighbors = set(ctx["neighbors"])
+        base = (ctx["theme"] or {}).get("embedding") or (ctx["subject"] or {}).get("embedding")
+        if not base:
+            base = self.embedder.embed([ctx["label"] or ""])[0]
+        cands = [b for b in ctx["owned"] if b["isbn"] not in excluded]
+        need = [t for b in cands for t in b["themes"] if not t["embedding"] and t["label"]]
+        if need:
+            for t, v in zip(need, self.embedder.embed([t["label"] for t in need])):
+                t["embedding"] = v
+        scored = []
+        for b in cands:
+            sim = max((cosine(base, t["embedding"]) for t in b["themes"] if t["embedding"]), default=0.0)
+            bonus = self.s.extension_bonus if (b["tier"] not in tiers or b["isbn"] not in neighbors) else 0.0
+            scored.append((sim + bonus, sim, b))
+        scored.sort(key=lambda x: (-x[0], x[2]["isbn"]))
+        picks = [x for x in scored if x[0] >= self.s.extension_threshold][: self.s.extension_max_books]
+        if not picks:
+            return None
+        rnd = done + 1
+        self.repo.record_extension_proposals(meaning_id, rnd,
+                                             [{"isbn": b["isbn"], "score": round(s, 4)} for s, _, b in picks])
+        self._log("extension_round", user_id=ctx["user_id"], meaning_id=meaning_id, kind=ctx["kind"], round=rnd,
+                  shown=len(picks), detail=",".join(f"{b['isbn']}:{s:.3f}" for s, _, b in picks))
+        return {"meaning_id": meaning_id, "round": rnd, "prompt": prompt, "label": label,
+                "books": [{"isbn": b["isbn"], "title": b["title"], "score": round(s, 4)} for s, _, b in picks]}
+
+    def decide_extension(self, meaning_id: str, *, accepted: list[str] | None = None, deferred: bool = False,
+                         elapsed_ms: int | None = None) -> dict:
+        """拡張の提案への答え。チェックした本は accepted（その本を confirmed で足し、選んだ操作を
+        type=selection の発話として DERIVED_FROM でつなぐ）、チェックしなかった本は declined、「あとで」は deferred。"""
+        ctx = self.repo.extension_context(meaning_id)
+        if not ctx:
+            raise ValueError(f"Meaning {meaning_id!r} がありません")
+        open_items = [p for p in ctx["proposed"] if p["result"] in (None, "deferred")]
+        if not open_items:
+            raise ValueError("答える拡張の提案がありません")
+        rnd = max(p["round"] for p in open_items)
+        open_isbns = [p["isbn"] for p in open_items]
+        if deferred:
+            results = {i: "deferred" for i in open_isbns}
+        else:
+            acc = set(accepted or [])
+            unknown = acc - set(open_isbns)
+            if unknown:
+                raise ValueError(f"提案していない本です: {sorted(unknown)}")
+            results = {i: ("accepted" if i in acc else "declined") for i in open_isbns}
+            titles = {b["isbn"]: b["title"] for b in ctx["owned"]}
+            sid = self.repo.meaning_session(meaning_id)
+            label = _short(ctx["label"], 40)
+            for isbn in [i for i in open_isbns if i in acc]:
+                utt = self.repo.add_utterance(sid, "user", f"『{_short_title(titles.get(isbn, isbn))}』も『{label}』に当てはまる",
+                                              type="selection")
+                self.repo.add_book_to_meaning(meaning_id, isbn, utt.id)
+            if acc and self.concept_writer and ctx["kind"] in EXTENSION_KINDS:
+                m = self.repo.get_meaning(meaning_id)
+                if m.polarity == 1:
+                    try:
+                        self.concept_writer(m.user_id, sorted(acc), self.label_of(m))
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("今のグラフの Concept に書けませんでした: %s", e)
+        self.repo.decide_extension(meaning_id, results)
+        counts = {k: sum(1 for v in results.values() if v == k) for k in ("accepted", "declined", "deferred")}
+        self._log("extension_answer", user_id=ctx["user_id"], meaning_id=meaning_id, kind=ctx["kind"], round=rnd,
+                  shown=len(open_isbns), elapsed_ms=elapsed_ms, **counts)
+        return {"meaning": self.confirmation(meaning_id), "round": rnd, "results": results}
+
+    def deferred_extension(self, user_id: str) -> dict | None:
+        """「あとで」にした拡張の提案のうち、いちばん新しいもの（次の対話の最初に出す）。"""
+        items = self.repo.deferred_extensions(user_id)
+        return self.extension(items[0]["meaning_id"]) if items else None

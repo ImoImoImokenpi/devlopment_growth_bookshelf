@@ -5,12 +5,13 @@
 // 今回の並べ替えについて問いかけるところから会話が始まる。
 //
 // 会話の途中では意味づけを出さない。LLMが会話を締めくくったとき
-// （または持ち主が途中で「対話を終える」を押したとき）に、対話全体から
-// まとめた意味づけがそのまま知識グラフ(Concept)に書き込まれ、本棚が育つ。
-// 反映するかは持ち主に聞かない（育てるかを持ち主が選ぶのではなく、勝手に育つ）。
+// （または持ち主が途中で「対話を終える」を押したとき）に /meanings/extract で意味づけを取り出し、
+// 持ち主に本ごとに確かめてもらう（MeaningReview.js。docs/meaning_method.md の8章）。
+// 確かめたものだけが本棚の意味づけになり、そのあと「ほかにも当てはまる本」を尋ねる（拡張の提案）。
+// 「あとで答える」にした拡張の提案は、次の対話の最初に出す。
 //
-// おすすめの本は、知識グラフの育ち具合に合わせて自動で足す（/recommend/auto）。本と意味づけの
-// つながりが一定数増えるごとに、締めくくりのあとで1冊だけ。意味づけごとの「＋ おすすめの本を加える」は手動。
+// おすすめの本は、知識グラフの育ち具合に合わせて自動で足す（/recommend/auto）。意味づけをすべて確かめ終えたあとで、
+// 確かめた意味づけをもとに1冊だけ。意味づけごとの「＋ おすすめの本を加える」は手動。
 // 会話の中で「本を5冊入れて」のように頼まれたときも、LLMが知識グラフ（意味づけ・内容テーマ・
 // 本棚の本）から1冊ごとの根拠を決め（/recommend/request/plan）、1冊ずつ置く（/recommend/request/item）。
 // 意味づけと知識グラフでつながったノードのキーワードで外部検索し、LLMが選んだ1冊を
@@ -19,6 +20,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { MyBookshelfContext } from "../../context/MyBookshelfContext";
 import { useShelfWorkspace } from "../../context/ShelfWorkspaceContext";
 import { SeekProgress } from "../recommend/RecProgress";
+import MeaningReview, { ExtensionBox } from "./MeaningReview";
 
 const API = "http://localhost:8000";
 const ACCENT = "#c9a84c";
@@ -63,6 +65,14 @@ export default function DialoguePanel({ onClose, origin }) {
   const [grown, setGrown] = useState([]);
   // 直近の締めくくりで加わった件数（下の帯に出す）
   const [lastGrownCount, setLastGrownCount] = useState(0);
+  // 直近の締めくくりで取り出した意味づけ（持ち主が確かめる。/meanings/extract の meanings）
+  const [meaningCards, setMeaningCards] = useState([]);
+  const [settledCount, setSettledCount] = useState(0);
+  // 「あとで答える」にした拡張の提案（対話の最初に出す）
+  const [deferredExt, setDeferredExt] = useState(null);
+  // この締めくくりで確かめた意味づけの Concept（自動のおすすめの根拠）と、自動のおすすめを試したか
+  const roundConceptsRef = useRef([]);
+  const autoDoneRef = useRef(false);
   const [llmMode, setLlmMode] = useState(null); // "off" | "mock" | "live"
   // おすすめで置く1冊ごとの状態。キーは意味づけの proposal_id か、お願いの計画の key。
   // { [key]: { status: "waiting" | "loading" | "done" | "removed" | "error", data, error } }
@@ -99,6 +109,7 @@ export default function DialoguePanel({ onClose, origin }) {
       dialogueSessionIdRef.current = data.session_id;
       setMessages([{ role: "assistant", text: data.message }]);
       setHighlightIsbns(data.focus_isbns || []);
+      setDeferredExt(data.deferred_extension || null);
       // 対話が始まると「前回の対話より後に加わった本」の印は消えるので、本棚を取り直す
       fetchBookshelf();
     } catch (err) {
@@ -258,15 +269,45 @@ export default function DialoguePanel({ onClose, origin }) {
       if (data.book_request?.count > 0) runBookRequest(data.book_request);
       return;
     }
-    const items = (data.proposals || []).filter(p => p.concept_id);
-    setLastGrownCount(items.length);
-    if (items.length === 0) return;
-    setGrown(prev => [...prev, ...items]);
-    setAcceptedCount(c => c + items.length);
-    refreshGrowth();
-    // おすすめは意味づけ1つごとには足さない。知識グラフの育ち具合に合わせて、足すときだけ1冊足す
-    autoRecommend(items.map(it => it.concept_id));
+    // 意味づけを取り出し、持ち主に本ごとに確かめてもらう（確かめるまでは本棚に加えない）
+    setLastGrownCount(0);
+    setSettledCount(0);
+    roundConceptsRef.current = [];
+    autoDoneRef.current = false;
+    try {
+      const res = await postJson("/meanings/extract", { session_id: sessionId });
+      setMeaningCards(res.meanings || []);
+    } catch (err) {
+      setError(err.message);
+    }
   };
+
+  // 意味づけが本棚に加わった（確かめた・言い直した・拡張の提案で本が増えた）
+  // meaning: 確かめた意味づけ（/meanings の確認の情報）。Concept ができたら「本棚に加わった意味づけ」にも出す
+  const onConfirmed = useCallback((conceptId, meaning) => {
+    setAcceptedCount(n => n + 1);
+    setLastGrownCount(n => n + 1);
+    refreshGrowth();
+    if (!conceptId) return;
+    roundConceptsRef.current = [...roundConceptsRef.current, conceptId];
+    if (meaning) {
+      setGrown(prev => [...prev, {
+        proposal_id: meaning.meaning_id, concept_id: conceptId, meaning: meaning.label,
+        isbns: (meaning.books || []).filter(b => b.status === "confirmed").map(b => b.isbn),
+      }]);
+    }
+  }, [refreshGrowth]);
+  const onSettled = useCallback(() => setSettledCount(n => n + 1), []);
+  const onAddCards = useCallback((more) => setMeaningCards(prev => [...prev, ...more]), []);
+
+  // 意味づけをすべて確かめ終えたら、確かめた意味づけをもとに自動のおすすめを1回だけ試す
+  useEffect(() => {
+    if (meaningCards.length === 0 || autoDoneRef.current || settledCount < meaningCards.length) return;
+    autoDoneRef.current = true;
+    if (roundConceptsRef.current.length > 0) autoRecommend(roundConceptsRef.current);
+  }, [settledCount, meaningCards.length, autoRecommend]);
+
+  const undecidedCount = Math.max(0, meaningCards.length - settledCount);
 
   const send = async () => {
     const text = input.trim();
@@ -316,7 +357,7 @@ export default function DialoguePanel({ onClose, origin }) {
     }
   };
 
-  // 締めくくりのあとも話を続けられる。次の締めくくりでは、まだ加わっていない意味づけだけが加わる
+  // 締めくくりのあとも話を続けられる（取り出した意味づけは画面に残り、あとからでも確かめられる）
   const continueTalking = () => {
     setConceptHighlight(null);
     setDone(false);
@@ -375,6 +416,26 @@ export default function DialoguePanel({ onClose, origin }) {
           </div>
         )))}
 
+        {deferredExt && (
+          <div style={s.review}>
+            <div style={s.reviewTitle}>前回の続き</div>
+            <ExtensionBox
+              meaningId={deferredExt.meaning_id}
+              initial={deferredExt}
+              onHover={(isbns) => setConceptHighlight(isbns?.length ? { color: HIGHLIGHT_COLOR, isbns } : null)}
+              onConfirmed={onConfirmed}
+            />
+          </div>
+        )}
+
+        <MeaningReview
+          cards={meaningCards}
+          onAddCards={onAddCards}
+          onHover={(isbns) => setConceptHighlight(isbns?.length ? { color: HIGHLIGHT_COLOR, isbns } : null)}
+          onConfirmed={onConfirmed}
+          onSettled={onSettled}
+        />
+
         {grown.length > 0 && (
           <GrownBlock
             items={grown}
@@ -402,9 +463,11 @@ export default function DialoguePanel({ onClose, origin }) {
       {done ? (
         <div style={s.bottomBar}>
           <div style={s.bottomText}>
-            {lastGrownCount > 0
-              ? `✓ 意味づけが${lastGrownCount}件、本棚に加わりました`
-              : "おつかれさまでした"}
+            {undecidedCount > 0
+              ? `確かめていない意味づけが${undecidedCount}件あります`
+              : lastGrownCount > 0
+                ? `✓ 意味づけが${lastGrownCount}件、本棚に加わりました`
+                : "おつかれさまでした"}
           </div>
           <div style={s.bottomActions}>
             <button style={s.secondaryBtn} onClick={continueTalking}>もう少し話す</button>

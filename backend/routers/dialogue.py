@@ -4,10 +4,10 @@
 知識グラフ（今の本棚・前回の対話以降に動かした本・これまでの意味づけ）を
 LLMに読ませ、並べ替えについての問いかけから会話を始める。
 
-会話の中で持ち主が本どうしのつながりや置いた理由を語ると、締めくくりでLLMがそれを
-「意味づけ」(MeaningProposal) として取り出し、そのまま Concept として知識グラフに
-書き込む。持ち主に反映するかは聞かない（育てるかを持ち主が選ぶのではなく、
-対話から本棚が勝手に育っていくようにするため）。
+会話の中で持ち主が本どうしのつながりや置いた理由を語ったら、締めくくりのあとに画面が
+/meanings/extract を呼び、意味づけを取り出して持ち主に本ごとに確かめてもらう
+（routers/meanings.py・graph/kg/meaning_service.py、docs/meaning_method.md の8章）。
+発言は今のグラフ（DialogueTurn）と確定スキーマ（Utterance）の両方に残す。
 """
 import json
 import logging
@@ -21,7 +21,8 @@ from pydantic import BaseModel
 
 from graph.dialogue import store
 from graph.evaluation import snapshot as evaluation
-from graph.main_kg.neo4j_crud import save_concept
+from graph.kg import dialogue_meaning as kg_meaning
+from graph.kg.sync import kg_sync_enabled
 from graph.recommendation.store import get_session_requested_books
 from participant import resolve_participant_id
 from utils.llm_modes import LLMDisabledError
@@ -497,27 +498,9 @@ SYSTEM_RULES = """あなたは、本棚の持ち主と一緒にその本棚を�
   持ち主の言葉を使って1〜2文で短く振り返り、お礼を伝える。
   このとき done を true にする。それ以外は done を false にする。
 
-意味づけの候補のきまり:
-- 候補は締めくくるとき（done が true）だけ proposals に入れる。それ以外のときは空の配列にする。
-- この対話全体で持ち主が語った「並べた理由・意図」と「本どうしのつながり」を、意味づけとしてまとめる。
-  同じことを言っている候補や、同じ本の組み合わせになる候補は1つにまとめる。最大4件。
-  - concept: 持ち主が語ったことが「これまでの意味づけ」のどれかと同じなら、新しく作らずにそのID（C1 など）。
-    その意味づけに本を加える候補になる。新しい意味づけなら空文字。
-  - meaning: 持ち主の言葉をできるだけそのまま使った、15文字程度の短い名前（concept を入れたときは、その意味づけの名前）
-  - books: その意味づけが当てはまる本のID（本棚のリストにあるものだけ。1冊以上）。concept を入れたときは、
-    その意味づけに新しく加える本だけ
-  - reason: 持ち主のどの言葉から取り出したかを1文で
-  - quote: 根拠にした持ち主の発言を、この対話の持ち主の発言からそのまま抜き出す（5〜40字。言い換え・要約・つなぎ合わせはしない）。
-    あなたの発言や、あなたの解釈からは取らない。そのまま抜き出せる発言がない候補は出さない。
-- 候補はそのまま本棚に加わる。持ち主の言葉から確かに読み取れるものだけを出す。
-  quote が持ち主の発言に見つからない候補は、本棚に加わらない。
-- 本棚にすでにある同じ意味づけ（同じ名前・同じ本）や、この対話ですでに本棚に加わった意味づけは出さない。
-- 持ち主がつながりや理由を語らなかった場合は、空の配列にする。
-
 出力のきまり:
 - 次の形のJSONだけを出力する。message には持ち主に見せる言葉だけを書く。
   {"message": "持ち主への発言", "focus": ["話題にした本のID"], "done": false,
-   "proposals": [{"concept": "", "meaning": "名前", "books": ["B1", "B2"], "reason": "理由", "quote": "持ち主の発言の抜き出し"}],
    "book_request": {"count": 0, "wish": ""}}"""
 
 def _grid_rules(rules: str) -> str:
@@ -552,21 +535,6 @@ RESPONSE_SCHEMA = {
         "message": {"type": "string"},
         "focus": {"type": "array", "items": {"type": "string"}},
         "done": {"type": "boolean"},
-        "proposals": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "concept": {"type": "string"},
-                    "meaning": {"type": "string"},
-                    "books": {"type": "array", "items": {"type": "string"}},
-                    "reason": {"type": "string"},
-                    "quote": {"type": "string"},
-                },
-                "required": ["concept", "meaning", "books", "reason", "quote"],
-                "additionalProperties": False,
-            },
-        },
         "book_request": {
             "type": "object",
             "properties": {
@@ -577,7 +545,7 @@ RESPONSE_SCHEMA = {
             "additionalProperties": False,
         },
     },
-    "required": ["message", "focus", "done", "proposals", "book_request"],
+    "required": ["message", "focus", "done", "book_request"],
     "additionalProperties": False,
 }
 
@@ -599,20 +567,6 @@ def _opening_message(trigger: str | None, selected_isbn: str | None, prompt: str
 
 def _short_title(title: str) -> str:
     return re.split(r"\s*[:：=＝]\s*", title)[0][:30]
-
-
-# 意味づけの根拠（quote）が持ち主の発言にあるかを確かめる。空白・記号・かっこの違いは無視する
-_QUOTE_STRIP = re.compile(r"[\s、。，．,.!?！？「」『』（）()…・〜ー\-—\"'“”‘’]")
-MIN_QUOTE_LEN = 4
-
-
-def _normalize_quote(text: str) -> str:
-    return _QUOTE_STRIP.sub("", unicodedata.normalize("NFKC", text or ""))
-
-
-def _quote_grounded(quote: str, user_texts: list[str]) -> bool:
-    q = _normalize_quote(quote)
-    return len(q) >= MIN_QUOTE_LEN and any(q in _normalize_quote(t) for t in user_texts)
 
 
 def _system_blocks(
@@ -747,6 +701,33 @@ class StartRequest(BaseModel):
     prompt: StartPrompt | None = None
 
 
+def _kg_guard(fn, *args, **kwargs):
+    """確定スキーマの知識グラフへの書き込み。失敗しても対話は止めず、記録だけ残す。"""
+    if not kg_sync_enabled():
+        return None
+    try:
+        return fn(*args, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("確定スキーマの知識グラフに書けませんでした（%s）: %s", getattr(fn, "__name__", fn), e)
+        return None
+
+
+def _add_turn(participant_id: str, session_id: str, turn_id: str, role: str, text: str,
+              is_wrap_up: bool = False) -> None:
+    """発言を今のグラフ（DialogueTurn）と確定スキーマ（Utterance。同じ ID）の両方に残す。"""
+    _neo4j_guard(store.add_turn, participant_id, session_id, turn_id, role, text, is_wrap_up=is_wrap_up)
+    _kg_guard(kg_meaning.add_utterance, session_id, turn_id, role, text)
+
+
+def _with_db(fn, *args):
+    from database import SessionLocal
+    db = SessionLocal()
+    try:
+        return fn(*args, db)
+    finally:
+        db.close()
+
+
 def _evaluation_guard(fn, *args, **kwargs):
     """評価用の記録。失敗しても対話は止めないが、記録が抜けたことは必ずログに残す。"""
     try:
@@ -803,14 +784,24 @@ def start_dialogue(
     _evaluation_guard(evaluation.record_start, participant_id, session_id, body.trigger, body.selected_isbn,
                       llm_mode=_LLM_MODE, prompt=prompt_text or None)
     _evaluation_guard(evaluation.take_snapshot, participant_id, session_id, "start")
-    _neo4j_guard(store.add_turn, participant_id, session_id, str(uuid.uuid4()), "assistant", message)
+    # 確定スキーマの知識グラフ: 本棚を同期してから対話（Session）を作る。発言は Utterance として残す
+    _kg_guard(_with_db, kg_meaning.start_session, participant_id, session_id)
+    _add_turn(participant_id, session_id, str(uuid.uuid4()), "assistant", message)
 
+    # 「あとで答える」にした拡張の提案があれば、対話の最初に出す（graph/kg/meaning_service.py）
+    deferred = _kg_guard(_deferred_extension, participant_id)
     return {
         "session_id": session_id,
         "message": message,
         "focus_isbns": focus_isbns,
         "discussed_isbns": discussed,
+        "deferred_extension": deferred,
     }
+
+
+def _deferred_extension(participant_id: str):
+    from routers.meanings import get_service
+    return get_service().deferred_extension(participant_id)
 
 
 class MessageRequest(BaseModel):
@@ -864,55 +855,7 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
     done = force_wrap_up or data.get("done") is True
 
     assistant_turn_id = str(uuid.uuid4())
-    _neo4j_guard(
-        store.add_turn, participant_id, session_id, assistant_turn_id, "assistant", message,
-        is_wrap_up=done,
-    )
-
-    proposals = []
-    raw_proposals = data.get("proposals") if done and isinstance(data.get("proposals"), list) else []
-    user_texts = [t["text"] for t in turns if t["role"] == "user"]
-    for p in raw_proposals[:MAX_PROPOSALS]:
-        if not isinstance(p, dict):
-            continue
-        meaning = str(p.get("meaning") or "").strip()[:MAX_MEANING_LEN]
-        isbns = _ids_to_isbns(p.get("books"), id_to_isbn)
-        # 既存の意味づけ（C1 など）への追加なら、その意味づけの名前で本をつなぐ
-        target = cid_map.get(str(p.get("concept") or "").strip())
-        if target:
-            meaning = target["text"]
-            isbns = [i for i in isbns if i not in target["isbns"]]
-        if not meaning or not isbns:
-            continue
-        reason = str(p.get("reason") or "").strip()
-        quote = str(p.get("quote") or "").strip()[:200]
-        proposal_id = str(uuid.uuid4())
-        # 対話全体をまとめた候補なので、締めくくりの発言から取り出したものとして記録する
-        _neo4j_guard(
-            store.add_proposal, participant_id, session_id, assistant_turn_id,
-            proposal_id, meaning, isbns, reason,
-            kind="extend" if target else "new", target_concept_id=target["concept_id"] if target else None,
-            quote=quote,
-        )
-        # 根拠の発言が持ち主の発言に見つからない候補は、本棚に加えない（記録だけ残す）
-        if not _quote_grounded(quote, user_texts):
-            logger.info("根拠の発言が見つからない意味づけの候補を外しました: %s / %s", meaning, quote)
-            _neo4j_guard(store.resolve_proposal, participant_id, proposal_id, "ungrounded")
-            continue
-        # 持ち主に確認せず、そのまま本棚（知識グラフ）に加える。
-        # 持ち主が選んで反映した意味づけ（confirmed）と区別できるよう confidence は auto にする
-        concept_id = _neo4j_guard(
-            save_concept, isbns, meaning, participant_id=participant_id,
-            origin="dialogue", confidence="auto",
-        )
-        _neo4j_guard(
-            store.resolve_proposal, participant_id, proposal_id, "accepted",
-            final_text=meaning, final_isbns=isbns, concept_id=concept_id,
-        )
-        proposals.append({
-            "proposal_id": proposal_id, "concept_id": concept_id,
-            "meaning": meaning, "isbns": isbns, "reason": reason, "extends": bool(target),
-        })
+    _add_turn(participant_id, session_id, assistant_turn_id, "assistant", message, is_wrap_up=done)
 
     # 「本を入れて」と頼まれたら、冊数と希望を画面に返す（本を選んで置くのは /recommend/request/*）
     book_request = None
@@ -929,7 +872,6 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
     return {
         "message": message,
         "focus_isbns": _ids_to_isbns(data.get("focus"), id_to_isbn),
-        "proposals": proposals,
         "done": done,
         "book_request": book_request,
     }
@@ -962,7 +904,7 @@ def send_message(session_id: str, body: MessageRequest, participant_id: str = De
     if not text:
         raise HTTPException(status_code=400, detail="メッセージが空です")
     info = _active_session(participant_id, session_id)
-    _neo4j_guard(store.add_turn, participant_id, session_id, str(uuid.uuid4()), "user", text)
+    _add_turn(participant_id, session_id, str(uuid.uuid4()), "user", text)
     return _respond(session_id, participant_id, info)
 
 
@@ -974,53 +916,9 @@ def wrap_up(session_id: str, participant_id: str = Depends(resolve_participant_i
     return _respond(session_id, participant_id, info, force_wrap_up=True)
 
 
-class AcceptRequest(BaseModel):
-    # 持ち主が名前や対象の本を直してから採用できるようにする（未指定なら提案のまま）
-    meaning: str | None = None
-    isbns: list[str] | None = None
-
-
-@router.post("/{session_id}/proposals/{proposal_id}/accept")
-def accept_proposal(
-    session_id: str, proposal_id: str, body: AcceptRequest,
-    participant_id: str = Depends(resolve_participant_id),
-):
-    proposal = _neo4j_guard(store.get_proposal, participant_id, proposal_id)
-    if not proposal:
-        raise HTTPException(status_code=404, detail="提案が見つかりません")
-    if proposal["status"] != "pending":
-        raise HTTPException(status_code=400, detail="この提案はもう処理済みです")
-
-    meaning = (body.meaning or proposal["text"]).strip()[:MAX_MEANING_LEN]
-    isbns = body.isbns if body.isbns else proposal["isbns"]
-    if not meaning or not isbns:
-        raise HTTPException(status_code=400, detail="意味づけの名前と本が必要です")
-
-    concept_id = _neo4j_guard(
-        save_concept, isbns, meaning, participant_id=participant_id,
-        origin="dialogue", confidence="confirmed",
-    )
-    _neo4j_guard(
-        store.resolve_proposal, participant_id, proposal_id, "accepted",
-        final_text=meaning, final_isbns=isbns, concept_id=concept_id,
-    )
-    return {"concept_id": concept_id, "meaning": meaning, "isbns": isbns}
-
-
-@router.post("/{session_id}/proposals/{proposal_id}/reject")
-def reject_proposal(session_id: str, proposal_id: str, participant_id: str = Depends(resolve_participant_id)):
-    proposal = _neo4j_guard(store.get_proposal, participant_id, proposal_id)
-    if not proposal:
-        raise HTTPException(status_code=404, detail="提案が見つかりません")
-    if proposal["status"] == "pending":
-        _neo4j_guard(store.resolve_proposal, participant_id, proposal_id, "rejected")
-    return {"status": "rejected"}
-
-
 @router.post("/{session_id}/continue")
 def continue_dialogue(session_id: str, participant_id: str = Depends(resolve_participant_id)):
-    """締めくくりのあと「もう少し話す」を選んだとき。確認中の候補は置き換えにして、
-    次の締めくくりで対話全体から改めてまとめ直す。"""
+    """締めくくりのあと「もう少し話す」を選んだとき（以前の確認待ちの候補 MeaningProposal が残っていれば置き換えにする）。"""
     _active_session(participant_id, session_id)
     count = _neo4j_guard(store.supersede_pending_proposals, participant_id, session_id)
     return {"superseded": count}
@@ -1031,4 +929,5 @@ def end_dialogue(session_id: str, participant_id: str = Depends(resolve_particip
     # 評価用: 終わったときの状態（締めくくりのあとの自動のおすすめも入った状態）
     _evaluation_guard(evaluation.take_snapshot, participant_id, session_id, "end", closed_by="end_button")
     _neo4j_guard(store.end_session, participant_id, session_id)
+    _kg_guard(kg_meaning.end_session, session_id)
     return {"status": "ended"}

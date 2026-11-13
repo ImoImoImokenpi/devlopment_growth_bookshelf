@@ -293,7 +293,7 @@ def get_turns(participant_id: str, session_id: str) -> list[dict]:
         result = session.run(
             """
             MATCH (:DialogueSession {sessionId: $sid, participantId: $pid})-[:HAS_TURN]->(t:DialogueTurn)
-            RETURN t.role AS role, t.text AS text, coalesce(t.isWrapUp, false) AS is_wrap_up
+            RETURN t.turnId AS turn_id, t.role AS role, t.text AS text, coalesce(t.isWrapUp, false) AS is_wrap_up
             ORDER BY t.index
             """,
             pid=participant_id, sid=session_id,
@@ -320,9 +320,11 @@ def add_proposal(
     participant_id: str, session_id: str, turn_id: str,
     proposal_id: str, meaning: str, isbns: list[str], reason: str,
     kind: str = "new", target_concept_id: str | None = None, quote: str | None = None,
+    extra: dict | None = None,
 ) -> None:
     """kind: new（新しい意味づけ）/ extend（既存の意味づけ target_concept_id に本を加える）。
-    quote: 根拠にした持ち主の発言（そのまま抜き出したもの）。"""
+    quote: 根拠にした持ち主の発言（そのまま抜き出したもの）。
+    extra: 確定スキーマの意味づけの情報（meaningKind・polarity・utteranceIds・confidence・meaningIds）。"""
     with get_session() as session:
         session.run(
             """
@@ -334,6 +336,7 @@ def add_proposal(
                 kind: $kind, targetConceptId: $target,
                 status: 'pending', createdAt: datetime()
             })
+            SET m += $extra
             MERGE (m)-[:PROPOSED_IN]->(s)
             MERGE (m)-[:FROM_TURN]->(t)
             WITH m
@@ -343,6 +346,7 @@ def add_proposal(
             """,
             pid=participant_id, sid=session_id, tid=turn_id, prid=proposal_id,
             meaning=meaning, reason=reason, isbns=isbns, kind=kind, target=target_concept_id, quote=quote,
+            extra=extra or {},
         )
 
 
@@ -351,7 +355,10 @@ def get_proposal(participant_id: str, proposal_id: str) -> dict | None:
         row = session.run(
             """
             MATCH (m:MeaningProposal {proposalId: $prid, participantId: $pid})
-            RETURN m.text AS text, m.isbns AS isbns, m.status AS status
+            RETURN m.text AS text, m.isbns AS isbns, m.status AS status, m.reason AS reason, m.quote AS quote,
+                   m.meaningKind AS meaning_kind, coalesce(m.polarity, 1) AS polarity,
+                   coalesce(m.utteranceIds, []) AS utterance_ids, coalesce(m.meaningIds, []) AS meaning_ids,
+                   coalesce(m.confidence, 0.5) AS confidence
             """,
             pid=participant_id, prid=proposal_id,
         ).single()
@@ -361,7 +368,7 @@ def get_proposal(participant_id: str, proposal_id: str) -> dict | None:
 def resolve_proposal(
     participant_id: str, proposal_id: str, status: str,
     final_text: str | None = None, final_isbns: list[str] | None = None,
-    concept_id: str | None = None,
+    concept_id: str | None = None, extra: dict | None = None,
 ) -> None:
     """提案の結果を記録する。status は accepted / rejected /
     ungrounded（根拠にした発言が持ち主の発言に見つからず、本棚に加えなかった）。
@@ -372,6 +379,7 @@ def resolve_proposal(
             MATCH (m:MeaningProposal {proposalId: $prid, participantId: $pid})
             SET m.status = $status, m.resolvedAt = datetime(),
                 m.finalText = $final_text, m.finalIsbns = $final_isbns
+            SET m += $extra
             WITH m
             OPTIONAL MATCH (c:Concept {conceptId: $cid, participantId: $pid})
             FOREACH (_ IN CASE WHEN c IS NULL THEN [] ELSE [1] END |
@@ -379,7 +387,7 @@ def resolve_proposal(
             )
             """,
             pid=participant_id, prid=proposal_id, status=status,
-            final_text=final_text, final_isbns=final_isbns, cid=concept_id,
+            final_text=final_text, final_isbns=final_isbns, cid=concept_id, extra=extra or {},
         )
 
 

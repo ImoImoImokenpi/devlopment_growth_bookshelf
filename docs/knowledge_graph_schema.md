@@ -255,6 +255,17 @@ Work・Genre は今回は作らない。
 - `IN_GROUP.shelf_id`：どの本棚のまとまりか
 - `Meaning.decided_at`：確認・却下した時刻（時点指定でその時点の status を出すため）
 - `Recommendation.responded_at`：反応を記録した時刻
+- `Meaning.quote_text`：根拠の発話からの抜き出し（推薦理由の引用に使う）
+- `Theme.kind` は空でもよい（テーマの扱いは保留。docs/meaning_method.md の6）
+- `DERIVED_FROM` は持ち主の発言（`Utterance.speaker = "user"`）だけ
+- 意味づけの反映（docs/meaning_method.md の8章）で足したもの:
+  - `Meaning.kind` に group（本2冊以上・テーマ1）・no_meaning（本2冊以上・テーマ0）
+  - `Meaning.theme_label`・`theme_kind`（確かめる前のテーマ。確かめたあとに Theme か Subject につなぐ）
+  - `ABOUT_BOOK.status`（proposed / confirmed / rejected）・`decided_at`。`Meaning.status` は本ごとの状態から決める
+  - `Utterance.type`（speech / selection / edit）
+  - `(Meaning)-[:ALIGNED_WITH]->(Subject)`、`(Meaning)-[:EXTENSION_PROPOSED {round, proposed_at, score, result, decided_at}]->(Book)`
+  - `SUPERSEDES.isbn`（その本についての置き換え）、`Subject.embedding`、`Theme` の ID は UUID
+  - `MeaningEvent`（評価のログ）
 - 所持の関数 `add_ownership`・`end_ownership`、利用者・本棚の `upsert_user`・`upsert_shelf`、`end_session`
 
 ### 今のアプリ（1〜5章）からの対応

@@ -39,7 +39,22 @@ class Speaker(str, Enum):
 class MeaningKind(str, Enum):
     CONNECTION = "connection"   # 本2冊・テーマ0
     EVOCATION = "evocation"     # 本1冊・テーマ1
+    GROUP = "group"             # 本2冊以上・テーマ1
     VALUE = "value"             # 本0冊・テーマ1
+    NO_MEANING = "no_meaning"   # 本2冊以上・テーマ0（「特に理由はない」の記録。推薦の根拠には使わない）
+
+
+class BookStatus(str, Enum):
+    """ABOUT_BOOK の本ごとの確認状態。"""
+    PROPOSED = "proposed"
+    CONFIRMED = "confirmed"
+    REJECTED = "rejected"
+
+
+class UtteranceType(str, Enum):
+    SPEECH = "speech"           # 話した内容
+    SELECTION = "selection"     # 選択肢を選んだ操作（選んだ文を text に入れる）
+    EDIT = "edit"               # 自由記述での修正
 
 
 class MeaningStatus(str, Enum):
@@ -70,11 +85,14 @@ class ContributorRole(str, Enum):
     OTHER = "other"
 
 
-# kind ごとの ABOUT_BOOK・EXPRESSES の本数（ルール3）
-MEANING_SHAPE: dict[str, tuple[int, int]] = {
-    MeaningKind.CONNECTION.value: (2, 0),
-    MeaningKind.EVOCATION.value: (1, 1),
-    MeaningKind.VALUE.value: (0, 1),
+# kind ごとの本の数（最小, 最大。None は上限なし）とテーマの数（ルール3）。
+# テーマは EXPRESSES（Theme）・ALIGNED_WITH（Subject）・まだ統合していないテーマのラベル（theme_label）のどれか1つ
+MEANING_SHAPE: dict[str, tuple[int, int | None, int]] = {
+    MeaningKind.CONNECTION.value: (2, 2, 0),
+    MeaningKind.EVOCATION.value: (1, 1, 1),
+    MeaningKind.GROUP.value: (2, None, 1),
+    MeaningKind.VALUE.value: (0, 0, 1),
+    MeaningKind.NO_MEANING.value: (2, None, 0),
 }
 
 # VIA で経由できる書誌ノードと、その一意キー
@@ -220,9 +238,14 @@ class ShelfStateResult(_Model):
 # ============================================================ 意味づけ層
 class ThemeIn(_Model):
     label: str = Field(min_length=1)
-    kind: ThemeKind
+    kind: ThemeKind | None = None       # テーマの種類は保留中（docs/meaning_method.md の6）なので空でもよい
     id: str | None = None               # 既存のテーマを使うときは id を渡す
     embedding: list[float] | None = None
+
+
+def theme_id(user_id: str, label: str) -> str:
+    """テーマの ID。テーマの扱いが決まるまでは「同じ利用者で名前が同じなら同じテーマ」とする。"""
+    return f"theme:{user_id}:{fallback_key('label', label).split(':', 1)[1]}"
 
 
 class MeaningIn(_Model):
@@ -236,6 +259,10 @@ class MeaningIn(_Model):
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     status: MeaningStatus = MeaningStatus.PROPOSED
     valid_from: UtcDatetime | None = None
+    quote_text: str | None = None       # 根拠の発話からの抜き出し（推薦理由の引用に使う）
+    # テーマを Theme にする前のラベルと種類（確認されたあとにテーマの統合判定をして、Theme か Subject につなぐ）
+    theme_label: str | None = None
+    theme_kind: ThemeKind | None = None
 
 
 class MeaningOut(_Model):
@@ -250,8 +277,13 @@ class MeaningOut(_Model):
     invalid_at: UtcDatetime | None = None
     created_at: UtcDatetime
     decided_at: UtcDatetime | None = None
-    book_isbns: list[str] = []
+    quote_text: str | None = None
+    theme_label: str | None = None
+    theme_kind: ThemeKind | None = None
+    book_isbns: list[str] = []          # 確認で外された（rejected）本は含めない
+    book_status: dict[str, str] = {}    # 本ごとの確認状態（ABOUT_BOOK.status）
     theme_ids: list[str] = []
+    aligned_subjects: list[str] = []    # ALIGNED_WITH の Subject（ndl_auth_id）
     utterance_ids: list[str] = []
     supersedes: str | None = None
 
@@ -271,6 +303,7 @@ class UtteranceOut(_Model):
     text: str
     turn: int
     created_at: UtcDatetime
+    type: UtteranceType = UtteranceType.SPEECH
 
 
 class AskedAboutIn(_Model):

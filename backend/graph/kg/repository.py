@@ -3,6 +3,7 @@
 決まり（docs/knowledge_graph_schema.md の「確定スキーマ」）:
   1. 削除しない。配置層の関係は valid_to、Meaning は invalid_at、所持は removed_at を設定する。削除の関数はない。
   2. Meaning は DERIVED_FROM を1本以上持つ。発話IDが空なら MissingUtteranceError。
+     根拠にできるのは、その利用者の対話の持ち主の発言（speaker = "user"）だけ（ForeignUtteranceError）。
   3. kind ごとの ABOUT_BOOK・EXPRESSES の数を検証する（MeaningShapeError）。
   4. 本人の修正は revise_meaning: 新しい Meaning を作り、SUPERSEDES で古い方につなぎ、古い方に invalid_at。
   5. 推薦の根拠は status="confirmed" かつ invalid_at が null の Meaning だけ（GroundingError）。
@@ -21,6 +22,7 @@
   - IN_GROUP.shelf_id: どの本棚のまとまりか（ADJACENT_TO.shelf_id と同じ考え方）
   - Meaning.decided_at: 確認・却下した時刻（get_graph_as_of でその時点の status を出すため）
   - Recommendation.responded_at: 反応を記録した時刻
+  - Meaning.quote_text: 根拠の発話からの抜き出し（推薦理由の引用に使う）
 """
 from __future__ import annotations
 
@@ -47,6 +49,7 @@ from .models import (
     AskedAboutIn,
     BookDetailOut,
     BookIn,
+    BookStatus,
     Candidate,
     Condition,
     GraphSnapshot,
@@ -62,6 +65,7 @@ from .models import (
     ShelfStateResult,
     Speaker,
     UtteranceOut,
+    UtteranceType,
     ndc_chain,
 )
 
@@ -91,10 +95,14 @@ def _native(v: Any) -> Any:
 
 
 # Meaning を返すときの共通の RETURN（m と、そのつながり）
+# m{.*} はサブクエリの中で書き換えた値を返さないことがある（Neo4j 2026.03 で確認）ので properties(m) を使う
 _MEANING_FIELDS = """
-    m{.*} AS m,
-    COLLECT { MATCH (m)-[:ABOUT_BOOK]->(b:Book) RETURN b.isbn ORDER BY b.isbn } AS book_isbns,
+    properties(m) AS m,
+    COLLECT { MATCH (m)-[ab:ABOUT_BOOK]->(b:Book) WHERE coalesce(ab.status, 'proposed') <> 'rejected'
+              RETURN b.isbn ORDER BY b.isbn } AS book_isbns,
+    COLLECT { MATCH (m)-[ab:ABOUT_BOOK]->(b:Book) RETURN [b.isbn, coalesce(ab.status, 'proposed')] } AS book_status,
     COLLECT { MATCH (m)-[:EXPRESSES]->(t:Theme) RETURN t.id ORDER BY t.id } AS theme_ids,
+    COLLECT { MATCH (m)-[:ALIGNED_WITH]->(sj:Subject) RETURN sj.ndl_auth_id ORDER BY sj.ndl_auth_id } AS aligned_subjects,
     COLLECT { MATCH (m)-[:DERIVED_FROM]->(x:Utterance) RETURN x.id ORDER BY x.id } AS utterance_ids,
     head(COLLECT { MATCH (m)-[:HELD_BY]->(hu:User) RETURN hu.id }) AS user_id,
     head(COLLECT { MATCH (m)-[:SUPERSEDES]->(o:Meaning) RETURN o.id }) AS supersedes
@@ -104,11 +112,15 @@ _MEANING_FIELDS = """
 _CREATE_MEANING = """
     CREATE (m:Meaning {
         id: $mid, kind: $kind, reason_text: $reason_text, polarity: $polarity,
-        confidence: $confidence, status: $status, valid_from: $valid_from, created_at: $at
+        confidence: $confidence, status: $status, valid_from: $valid_from, created_at: $at,
+        quote_text: $quote_text, theme_label: $theme_label, theme_kind: $theme_kind, decided_at: $decided_at
     })
     CREATE (m)-[:HELD_BY]->(u)
     WITH *
-    CALL (m) { UNWIND $isbns AS i MATCH (b:Book {isbn: i}) CREATE (m)-[:ABOUT_BOOK]->(b) }
+    CALL (m) {
+        UNWIND $isbns AS i MATCH (b:Book {isbn: i})
+        CREATE (m)-[:ABOUT_BOOK {status: $book_status, decided_at: $decided_at}]->(b)
+    }
     CALL (m) {
         UNWIND $themes AS t
         MERGE (th:Theme {id: t.id})
@@ -118,10 +130,28 @@ _CREATE_MEANING = """
     CALL (m) { UNWIND $utterance_ids AS i MATCH (x:Utterance {id: i}) CREATE (m)-[:DERIVED_FROM]->(x) }
 """
 
+# 本ごとの状態から Meaning の状態を決め直す（m が見えているところで使う）。
+#   1冊でも confirmed → confirmed。確認待ちがなく confirmed もない → rejected にして invalid_at を付ける。
+#   本のない Meaning（value）は変えない。
+_RECOMPUTE_STATUS = """
+    WITH m, m.status AS before,
+         COUNT { MATCH (m)-[ab:ABOUT_BOOK]->() WHERE ab.status = 'confirmed' } AS nconf,
+         COUNT { MATCH (m)-[ab:ABOUT_BOOK]->() WHERE coalesce(ab.status, 'proposed') = 'proposed' } AS npend,
+         COUNT { (m)-[:ABOUT_BOOK]->() } AS nbooks
+    CALL (m, before, nconf, npend, nbooks) {
+        WITH * WHERE nbooks > 0 AND m.invalid_at IS NULL
+        SET m.status = CASE WHEN nconf > 0 THEN 'confirmed' WHEN npend = 0 THEN 'rejected' ELSE m.status END,
+            m.decided_at = CASE WHEN before = 'proposed' AND (nconf > 0 OR npend = 0) THEN $at
+                                ELSE m.decided_at END,
+            m.invalid_at = CASE WHEN nconf = 0 AND npend = 0 THEN $at ELSE m.invalid_at END
+    }
+    WITH m, before
+"""
+
 # 意味づけの材料を確かめる式（u が見えているところで使う）
 _MEANING_CHECKS = """
     [i IN $utterance_ids WHERE NOT EXISTS {
-        MATCH (:Utterance {id: i})-[:SAID_IN]->(:Session)-[:HELD_BY]->(u) }] AS bad_utterances,
+        MATCH (:Utterance {id: i, speaker: 'user'})-[:SAID_IN]->(:Session)-[:HELD_BY]->(u) }] AS bad_utterances,
     [i IN $isbns WHERE NOT EXISTS {
         MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL }] AS bad_books
 """
@@ -470,18 +500,25 @@ class KnowledgeGraphRepository:
         return SessionOut(user_id=rows[0]["user_id"], **rows[0]["s"])
 
     def add_utterance(self, session_id: str, speaker: Speaker | str, text: str, *,
-                      utterance_id: str | None = None, created_at: datetime | None = None) -> UtteranceOut:
-        """発話を足す。turn はその対話の中の順番（1から）。"""
+                      utterance_id: str | None = None, created_at: datetime | None = None,
+                      type: UtteranceType | str = UtteranceType.SPEECH) -> UtteranceOut:
+        """発話を足す。turn はその対話の中の順番（1から）。
+        type: speech（話した内容）/ selection（選択肢を選んだ操作。選んだ文を text に入れる）/ edit（自由記述での修正）。
+        selection と edit は持ち主の操作なので speaker は user にする。"""
+        type = UtteranceType(type).value
+        if type != UtteranceType.SPEECH.value and Speaker(speaker).value != Speaker.USER.value:
+            raise ValueError("選択・自由記述の発話は持ち主（user）のものだけです")
         rows = self._run(
             """
             MATCH (s:Session {id: $sid})
             WITH s, COUNT { (:Utterance)-[:SAID_IN]->(s) } AS n
-            CREATE (x:Utterance {id: $id, speaker: $speaker, text: $text, turn: n + 1, created_at: $at})
+            CREATE (x:Utterance {id: $id, speaker: $speaker, text: $text, turn: n + 1, created_at: $at,
+                                 type: $type})
             CREATE (x)-[:SAID_IN]->(s)
             RETURN x{.*} AS x
             """,
             {"sid": session_id, "id": utterance_id or str(uuid.uuid4()), "speaker": Speaker(speaker).value,
-             "text": text, "at": _utc(created_at)},
+             "text": text, "at": _utc(created_at), "type": type},
         )
         if not rows:
             raise NotFoundError(f"対話 {session_id!r} がありません")
@@ -493,18 +530,23 @@ class KnowledgeGraphRepository:
         ids = [i for i in m.utterance_ids if isinstance(i, str) and i.strip()]
         if not ids or len(ids) != len(m.utterance_ids):
             raise MissingUtteranceError("Meaning には根拠の発話ID（DERIVED_FROM）が1つ以上必要です")
-        books, themes = MEANING_SHAPE[m.kind]
-        if len(m.book_isbns) != books or len(m.themes) != themes:
+        low, high, themes = MEANING_SHAPE[m.kind]
+        n_books = len(m.book_isbns)
+        n_themes = len(m.themes) + (1 if (m.theme_label or "").strip() else 0)
+        if n_books < low or (high is not None and n_books > high) or n_themes != themes:
+            want = f"{low}冊" if high == low else f"{low}冊以上"
             raise MeaningShapeError(
-                f"kind={m.kind} は 本{books}冊・テーマ{themes}つ です"
-                f"（渡されたのは 本{len(m.book_isbns)}冊・テーマ{len(m.themes)}つ）")
+                f"kind={m.kind} は 本{want}・テーマ{themes}つ です（渡されたのは 本{n_books}冊・テーマ{n_themes}つ）")
         if len(set(m.book_isbns)) != len(m.book_isbns):
             raise MeaningShapeError("同じ本を2回つなぐことはできません")
 
     def _meaning_params(self, m: MeaningIn, at: datetime, status: str) -> dict:
         return {
             "mid": str(uuid.uuid4()), "kind": m.kind, "reason_text": m.reason_text, "polarity": m.polarity,
-            "confidence": m.confidence, "status": status,
+            "confidence": m.confidence, "status": status, "quote_text": m.quote_text,
+            "theme_label": (m.theme_label or "").strip() or None, "theme_kind": m.theme_kind,
+            "book_status": "confirmed" if status == MeaningStatus.CONFIRMED.value else "proposed",
+            "decided_at": at if status == MeaningStatus.CONFIRMED.value else None,
             "valid_from": _utc(m.valid_from) if m.valid_from else at, "at": at,
             "isbns": list(m.book_isbns), "utterance_ids": list(dict.fromkeys(m.utterance_ids)),
             "themes": [{"id": t.id or str(uuid.uuid4()), "label": t.label, "kind": t.kind,
@@ -514,7 +556,8 @@ class KnowledgeGraphRepository:
     @staticmethod
     def _meaning_out(row: dict) -> MeaningOut:
         return MeaningOut(**{k: v for k, v in row["m"].items()}, book_isbns=row["book_isbns"],
-                          theme_ids=row["theme_ids"], utterance_ids=row["utterance_ids"],
+                          book_status=dict(row["book_status"]), theme_ids=row["theme_ids"],
+                          aligned_subjects=row["aligned_subjects"], utterance_ids=row["utterance_ids"],
                           user_id=row["user_id"], supersedes=row["supersedes"])
 
     @staticmethod
@@ -553,7 +596,11 @@ class KnowledgeGraphRepository:
             WITH m, m.status AS before, m.invalid_at IS NULL AS open
             CALL (m, before, open) {{
                 WITH * WHERE before = 'proposed' AND open
-                SET m.status = $status, m.decided_at = $at
+                SET m.status = $status, m.decided_at = $at,
+                    m.invalid_at = CASE WHEN $status = 'rejected' THEN $at ELSE m.invalid_at END
+                WITH m
+                MATCH (m)-[ab:ABOUT_BOOK]->() WHERE coalesce(ab.status, 'proposed') = 'proposed'
+                SET ab.status = $status, ab.decided_at = $at
             }}
             RETURN before, open, {_MEANING_FIELDS}
             """,
@@ -569,12 +616,359 @@ class KnowledgeGraphRepository:
         return self._meaning_out(row)
 
     def confirm_meaning(self, meaning_id: str, at: datetime | None = None) -> MeaningOut:
-        """利用者が確認した（proposed → confirmed）。"""
+        """利用者が確認した（proposed → confirmed）。確認待ちの本もすべて confirmed にする。"""
         return self._decide(meaning_id, MeaningStatus.CONFIRMED, at)
 
     def reject_meaning(self, meaning_id: str, at: datetime | None = None) -> MeaningOut:
-        """利用者が違うと言った（proposed → rejected）。"""
+        """利用者が違うと言った（proposed → rejected）。確認待ちの本もすべて rejected にし、invalid_at を付ける。"""
         return self._decide(meaning_id, MeaningStatus.REJECTED, at)
+
+    def decide_books(self, meaning_id: str, decisions: dict[str, str], *,
+                     at: datetime | None = None) -> tuple[MeaningOut, str]:
+        """本ごとの確認（ABOUT_BOOK.status: proposed → confirmed / rejected）。確認待ちの本だけ変える。
+        そのあと本ごとの状態から Meaning の状態を決め直す（_RECOMPUTE_STATUS）。戻り値は (Meaning, 前の status)。"""
+        bad = {i: v for i, v in decisions.items() if v not in (BookStatus.CONFIRMED.value, BookStatus.REJECTED.value)}
+        if bad:
+            raise ValueError(f"本ごとの状態は confirmed か rejected です: {bad}")
+        rows = self._run(
+            f"""
+            MATCH (m:Meaning {{id: $id}})
+            WITH m, m.invalid_at IS NULL AS open,
+                 [d IN $decisions WHERE NOT EXISTS {{ (m)-[:ABOUT_BOOK]->(:Book {{isbn: d.isbn}}) }} | d.isbn] AS unknown
+            CALL (m, open, unknown) {{
+                WITH * WHERE open AND size(unknown) = 0
+                UNWIND $decisions AS d
+                MATCH (m)-[ab:ABOUT_BOOK]->(:Book {{isbn: d.isbn}})
+                WHERE coalesce(ab.status, 'proposed') = 'proposed'
+                SET ab.status = d.status, ab.decided_at = $at
+            }}
+            WITH m, open, unknown
+            CALL (m, open, unknown) {{
+                WITH * WHERE open AND size(unknown) = 0
+                {_RECOMPUTE_STATUS}
+                RETURN before
+            }}
+            RETURN open, unknown, before, {_MEANING_FIELDS}
+            """,
+            {"id": meaning_id, "decisions": [{"isbn": i, "status": v} for i, v in decisions.items()],
+             "at": _utc(at)},
+        )
+        if not rows:
+            raise NotFoundError(f"Meaning {meaning_id!r} がありません")
+        row = rows[0]
+        if not row["open"]:
+            raise InvalidStateError(f"Meaning {meaning_id!r} はもう無効です")
+        if row["unknown"]:
+            raise NotFoundError(f"この Meaning の本ではありません: {row['unknown']}")
+        return self._meaning_out(row), row["before"]
+
+    def replace_for_book(self, old_id: str, isbn: str, new: MeaningIn, *,
+                         at: datetime | None = None) -> tuple[MeaningOut, MeaningOut]:
+        """その本についての置き換え（確認の「言葉が少し違う」）。新しい Meaning を作り、
+        SUPERSEDES {at, isbn} で元の Meaning につなぎ、元の Meaning のその本の ABOUT_BOOK を rejected にする。
+        元の Meaning はほかの本では有効なまま（本ごとの状態から決め直す）。戻り値は (新しい Meaning, 元の Meaning)。"""
+        self._validate_meaning(new)
+        at = _utc(at)
+        rows = self._run(
+            f"""
+            MATCH (old:Meaning {{id: $old_id}})-[:HELD_BY]->(u:User)
+            OPTIONAL MATCH (old)-[oab:ABOUT_BOOK]->(:Book {{isbn: $isbn}})
+            WITH old, u, oab, old.invalid_at IS NULL AS open, {_MEANING_CHECKS}
+            OPTIONAL CALL (old, u, oab, open, bad_utterances, bad_books) {{
+                WITH * WHERE open AND oab IS NOT NULL AND size(bad_utterances) = 0 AND size(bad_books) = 0
+                SET oab.status = 'rejected', oab.decided_at = $at
+                WITH old, u
+                {_CREATE_MEANING}
+                WITH m, old
+                CREATE (m)-[:SUPERSEDES {{at: $at, isbn: $isbn}}]->(old)
+                RETURN m AS created
+            }}
+            WITH old, open, oab IS NOT NULL AS has_book, bad_utterances, bad_books, created
+            CALL (old, created) {{
+                WITH old AS m, created WHERE created IS NOT NULL
+                {_RECOMPUTE_STATUS}
+                RETURN before AS old_before
+            }}
+            WITH open, has_book, bad_utterances, bad_books, created AS m, old
+            RETURN open, has_book, bad_utterances, bad_books, {_MEANING_FIELDS},
+                   old.id AS old_id
+            """,
+            {"old_id": old_id, "isbn": isbn, **self._meaning_params(new, at, MeaningStatus.CONFIRMED.value)},
+        )
+        if not rows:
+            raise NotFoundError(f"Meaning {old_id!r} がありません")
+        row = rows[0]
+        if not row["open"]:
+            raise InvalidStateError(f"Meaning {old_id!r} はもう無効なので置き換えられません")
+        if not row["has_book"]:
+            raise NotFoundError(f"この Meaning の本ではありません: {isbn}")
+        self._raise_meaning_checks(row)
+        return self._meaning_out(row), self.get_meaning(old_id)
+
+    def add_book_to_meaning(self, meaning_id: str, isbn: str, utterance_id: str, *,
+                            at: datetime | None = None) -> MeaningOut:
+        """拡張の提案で「当てはまる」と選ばれた本を足す（ABOUT_BOOK は confirmed）。
+        選んだ操作の発話（type=selection）を DERIVED_FROM でつなぐ。"""
+        rows = self._run(
+            f"""
+            MATCH (m:Meaning {{id: $id}})-[:HELD_BY]->(u:User)
+            WITH m, u, m.invalid_at IS NULL AS open,
+                 EXISTS {{ MATCH (u)-[o:OWNS]->(:Book {{isbn: $isbn}}) WHERE o.removed_at IS NULL }} AS owned,
+                 EXISTS {{ MATCH (:Utterance {{id: $uid, speaker: 'user'}})-[:SAID_IN]->(:Session)-[:HELD_BY]->(u) }}
+                     AS utt_ok,
+                 EXISTS {{ (m)-[:ABOUT_BOOK]->(:Book {{isbn: $isbn}}) }} AS already
+            CALL (m, open, owned, utt_ok, already) {{
+                WITH * WHERE open AND owned AND utt_ok AND NOT already
+                MATCH (b:Book {{isbn: $isbn}}), (x:Utterance {{id: $uid}})
+                CREATE (m)-[:ABOUT_BOOK {{status: 'confirmed', decided_at: $at}}]->(b)
+                MERGE (m)-[:DERIVED_FROM]->(x)
+            }}
+            RETURN open, owned, utt_ok, already, {_MEANING_FIELDS}
+            """,
+            {"id": meaning_id, "isbn": isbn, "uid": utterance_id, "at": _utc(at)},
+        )
+        if not rows:
+            raise NotFoundError(f"Meaning {meaning_id!r} がありません")
+        row = rows[0]
+        if not row["open"]:
+            raise InvalidStateError(f"Meaning {meaning_id!r} はもう無効です")
+        if not row["owned"]:
+            raise OwnershipError(f"所持していない本です: {isbn}")
+        if not row["utt_ok"]:
+            raise ForeignUtteranceError(f"この利用者の発話ではありません: {utterance_id}")
+        if row["already"]:
+            raise InvalidStateError(f"この本はもうこの Meaning にあります: {isbn}")
+        return self._meaning_out(row)
+
+    def get_meaning(self, meaning_id: str) -> MeaningOut:
+        rows = self._run(f"MATCH (m:Meaning {{id: $id}}) RETURN {_MEANING_FIELDS}", {"id": meaning_id}, read=True)
+        if not rows:
+            raise NotFoundError(f"Meaning {meaning_id!r} がありません")
+        return self._meaning_out(rows[0])
+
+    def list_meanings(self, *, session_id: str | None = None, user_id: str | None = None,
+                      status: str | None = None) -> list[MeaningOut]:
+        """対話（session_id: 根拠の発話がその対話のもの）か利用者で絞った Meaning（作った順）。"""
+        rows = self._run(
+            f"""
+            MATCH (m:Meaning)-[:HELD_BY]->(u:User)
+            WHERE ($uid IS NULL OR u.id = $uid) AND ($status IS NULL OR m.status = $status)
+              AND ($sid IS NULL OR EXISTS {{ (m)-[:DERIVED_FROM]->(:Utterance)-[:SAID_IN]->(:Session {{id: $sid}}) }})
+            WITH m ORDER BY m.created_at, m.id
+            RETURN {_MEANING_FIELDS}
+            """,
+            {"sid": session_id, "uid": user_id, "status": status}, read=True,
+        )
+        return [self._meaning_out(r) for r in rows]
+
+    def meaning_session(self, meaning_id: str) -> str | None:
+        """Meaning を取り出した対話（根拠の発話の対話のうち最初のもの）。確認の操作の発話をこの対話に残す。"""
+        rows = self._run(
+            """
+            MATCH (:Meaning {id: $id})-[:DERIVED_FROM]->(x:Utterance)-[:SAID_IN]->(s:Session)
+            RETURN s.id AS sid ORDER BY x.created_at LIMIT 1
+            """,
+            {"id": meaning_id}, read=True,
+        )
+        return rows[0]["sid"] if rows else None
+
+    def meaning_utterances(self, meaning_id: str) -> list[dict]:
+        """根拠の発話（id・type・text）。"""
+        return self._run(
+            """
+            MATCH (:Meaning {id: $id})-[:DERIVED_FROM]->(x:Utterance)
+            RETURN x.id AS id, coalesce(x.type, 'speech') AS type, x.text AS text ORDER BY x.created_at
+            """,
+            {"id": meaning_id}, read=True,
+        )
+
+    def session_utterances(self, session_id: str) -> list[dict]:
+        """対話の発話（順番どおり）: id・speaker・type・text・turn。"""
+        return self._run(
+            """
+            MATCH (x:Utterance)-[:SAID_IN]->(:Session {id: $sid})
+            RETURN x.id AS id, x.speaker AS speaker, coalesce(x.type, 'speech') AS type, x.text AS text,
+                   x.turn AS turn
+            ORDER BY x.turn
+            """,
+            {"sid": session_id}, read=True,
+        )
+
+    def session_user(self, session_id: str) -> str | None:
+        rows = self._run("MATCH (:Session {id: $sid})-[:HELD_BY]->(u:User) RETURN u.id AS uid",
+                         {"sid": session_id}, read=True)
+        return rows[0]["uid"] if rows else None
+
+    def shelf_books(self, user_id: str) -> list[dict]:
+        """所持中の本と今の段・位置（並んでいなければ空）: isbn・title・tier・position。"""
+        return self._run(
+            """
+            MATCH (u:User {id: $uid})-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL
+            OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
+            RETURN DISTINCT b.isbn AS isbn, b.title AS title, p.tier AS tier, p.position AS position
+            ORDER BY tier, position, isbn
+            """,
+            {"uid": user_id}, read=True,
+        )
+
+    # ================================================================ テーマの統合
+    def user_themes(self, user_id: str) -> list[dict]:
+        """同じ利用者の確認済みの Meaning が表している Theme（id・label・kind・embedding）。"""
+        return self._run(
+            """
+            MATCH (:User {id: $uid})<-[:HELD_BY]-(m:Meaning {status: 'confirmed'})-[:EXPRESSES]->(t:Theme)
+            RETURN DISTINCT t.id AS id, t.label AS label, t.kind AS kind, t.embedding AS embedding
+            ORDER BY id
+            """,
+            {"uid": user_id}, read=True,
+        )
+
+    def subjects(self) -> list[dict]:
+        """件名（Subject）の一覧（key・label・embedding）。"""
+        return self._run("MATCH (s:Subject) RETURN s.ndl_auth_id AS key, s.label AS label, s.embedding AS embedding "
+                         "ORDER BY key", read=True)
+
+    def set_subject_embeddings(self, items: list[dict]) -> None:
+        """件名のラベルの埋め込みを保存する（[{key, embedding}]）。"""
+        self._run("UNWIND $items AS it MATCH (s:Subject {ndl_auth_id: it.key}) SET s.embedding = it.embedding",
+                  {"items": items})
+
+    def attach_theme(self, meaning_id: str, mode: str, *, key: str, label: str | None = None,
+                     kind: str | None = None, embedding: list[float] | None = None) -> MeaningOut:
+        """テーマの統合判定の結果をつなぐ。mode:
+          subject  … 既存の Subject（key = ndl_auth_id）に ALIGNED_WITH（Theme は作らない）
+          existing … 同じ利用者の既存の Theme（key = id）に EXPRESSES
+          new      … 新しい Theme（key = 新しい id、label・kind・embedding）を作って EXPRESSES"""
+        if mode not in ("subject", "existing", "new"):
+            raise ValueError(f"mode が不明: {mode}")
+        rows = self._run(
+            f"""
+            MATCH (m:Meaning {{id: $id}})
+            CALL (m) {{
+                WITH m WHERE $mode = 'subject'
+                MATCH (sj:Subject {{ndl_auth_id: $key}}) MERGE (m)-[:ALIGNED_WITH]->(sj)
+            }}
+            CALL (m) {{
+                WITH m WHERE $mode = 'existing'
+                MATCH (t:Theme {{id: $key}}) MERGE (m)-[:EXPRESSES]->(t)
+            }}
+            CALL (m) {{
+                WITH m WHERE $mode = 'new'
+                MERGE (t:Theme {{id: $key}})
+                    ON CREATE SET t.label = $label, t.kind = $kind, t.embedding = $embedding
+                MERGE (m)-[:EXPRESSES]->(t)
+            }}
+            RETURN {_MEANING_FIELDS}
+            """,
+            {"id": meaning_id, "mode": mode, "key": key, "label": label, "kind": kind, "embedding": embedding},
+        )
+        if not rows:
+            raise NotFoundError(f"Meaning {meaning_id!r} がありません")
+        return self._meaning_out(rows[0])
+
+    # ================================================================ 拡張の提案
+    def extension_context(self, meaning_id: str) -> dict | None:
+        """拡張の提案に要る材料。LLM は使わず、点数は呼び出し側で計算する。
+          meaning:  id・user_id・kind・status・テーマ（Theme か Subject のラベルと埋め込み、なければ reason_text）
+          books:    この Meaning の本（rejected 以外）と、その段（tier）
+          neighbors: この Meaning の本と今隣り合っている本
+          proposed: これまでの EXTENSION_PROPOSED（isbn・round・result）
+          owned:    利用者が所持している本と、その段・ほかの確認済みの Meaning のテーマ（ラベル・埋め込み）"""
+        rows = self._run(
+            """
+            MATCH (m:Meaning {id: $id})-[:HELD_BY]->(u:User)
+            RETURN m.id AS id, u.id AS user_id, m.kind AS kind, m.status AS status, m.invalid_at AS invalid_at,
+                   coalesce(m.theme_label, m.reason_text) AS label,
+                   head(COLLECT { MATCH (m)-[:EXPRESSES]->(t:Theme) RETURN {label: t.label, embedding: t.embedding} }) AS theme,
+                   head(COLLECT { MATCH (m)-[:ALIGNED_WITH]->(sj:Subject) RETURN {label: sj.label, embedding: sj.embedding} }) AS subject,
+                   COLLECT { MATCH (m)-[ab:ABOUT_BOOK]->(b:Book) WHERE coalesce(ab.status, 'proposed') <> 'rejected'
+                             OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
+                             RETURN {isbn: b.isbn, tier: p.tier} } AS books,
+                   COLLECT { MATCH (m)-[ab:ABOUT_BOOK]->(b:Book)-[r:ADJACENT_TO]-(n:Book)
+                             WHERE coalesce(ab.status, 'proposed') <> 'rejected' AND r.valid_to IS NULL
+                             RETURN DISTINCT n.isbn } AS neighbors,
+                   COLLECT { MATCH (m)-[e:EXTENSION_PROPOSED]->(b:Book)
+                             RETURN {isbn: b.isbn, round: e.round, result: e.result, score: e.score} } AS proposed,
+                   COLLECT { MATCH (u)-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL
+                             OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
+                             RETURN {isbn: b.isbn, title: b.title, tier: p.tier,
+                                     themes: COLLECT {
+                                         MATCH (b)<-[ab2:ABOUT_BOOK {status: 'confirmed'}]-(m2:Meaning {status: 'confirmed'})
+                                               -[:HELD_BY]->(u)
+                                         WHERE m2 <> m AND m2.invalid_at IS NULL AND m2.kind <> 'no_meaning'
+                                         OPTIONAL MATCH (m2)-[:EXPRESSES]->(t2:Theme)
+                                         OPTIONAL MATCH (m2)-[:ALIGNED_WITH]->(s2:Subject)
+                                         RETURN {label: coalesce(t2.label, s2.label, m2.theme_label, m2.reason_text),
+                                                 embedding: coalesce(t2.embedding, s2.embedding)} } } } AS owned
+            """,
+            {"id": meaning_id}, read=True,
+        )
+        return rows[0] if rows else None
+
+    def record_extension_proposals(self, meaning_id: str, round: int, books: list[dict], *,
+                                   at: datetime | None = None) -> None:
+        """提示した本を EXTENSION_PROPOSED {round, proposed_at, score} で残す（result は答えるまで空）。
+        books: [{isbn, score}]"""
+        self._run(
+            """
+            MATCH (m:Meaning {id: $id})
+            UNWIND $books AS it MATCH (b:Book {isbn: it.isbn})
+            CREATE (m)-[:EXTENSION_PROPOSED {round: $round, proposed_at: $at, score: it.score}]->(b)
+            """,
+            {"id": meaning_id, "books": books, "round": round, "at": _utc(at)},
+        )
+
+    def decide_extension(self, meaning_id: str, results: dict[str, str], *, at: datetime | None = None) -> list[dict]:
+        """拡張の提案への答え（accepted / declined / deferred）を、その本のいちばん新しい提案に書く。
+        まだ答えていないか「あとで」にしたものだけを書き換える。戻り値は書いた [{isbn, round, result}]。"""
+        bad = {i: v for i, v in results.items() if v not in ("accepted", "declined", "deferred")}
+        if bad:
+            raise ValueError(f"result は accepted / declined / deferred です: {bad}")
+        return self._run(
+            """
+            MATCH (m:Meaning {id: $id})
+            UNWIND $results AS r
+            CALL (m, r) {
+                MATCH (m)-[e:EXTENSION_PROPOSED]->(:Book {isbn: r.isbn})
+                WHERE e.result IS NULL OR e.result = 'deferred'
+                WITH e ORDER BY e.round DESC LIMIT 1
+                SET e.result = r.result, e.decided_at = $at
+                RETURN e.round AS round
+            }
+            RETURN r.isbn AS isbn, round, r.result AS result
+            """,
+            {"id": meaning_id, "results": [{"isbn": i, "result": v} for i, v in results.items()], "at": _utc(at)},
+        )
+
+    def deferred_extensions(self, user_id: str) -> list[dict]:
+        """「あとで」にした拡張の提案（Meaning ごと）。次の対話の最初に出す。"""
+        return self._run(
+            """
+            MATCH (:User {id: $uid})<-[:HELD_BY]-(m:Meaning)-[e:EXTENSION_PROPOSED {result: 'deferred'}]->(b:Book)
+            WHERE m.invalid_at IS NULL
+            WITH m, collect(b.isbn) AS isbns, max(e.proposed_at) AS at
+            OPTIONAL MATCH (m)-[:EXPRESSES]->(t:Theme)
+            OPTIONAL MATCH (m)-[:ALIGNED_WITH]->(sj:Subject)
+            RETURN m.id AS meaning_id, coalesce(t.label, sj.label, m.theme_label, m.reason_text) AS label, isbns
+            ORDER BY at DESC
+            """,
+            {"uid": user_id}, read=True,
+        )
+
+    # ================================================================ 評価のログ
+    def log_event(self, event: dict, *, at: datetime | None = None) -> None:
+        """意味づけの反映の操作を MeaningEvent として残す（評価用。scripts/export_meaning_events.py で CSV に）。
+        event: user_id・action・session_id・meaning_id・isbn・result・round・similarity・shown・accepted・declined・
+               deferred・choice・elapsed_ms・detail など（値は数・文字列・真偽のいずれか）"""
+        props = {k: v for k, v in event.items() if v is not None}
+        self._run("CREATE (e:MeaningEvent) SET e = $props, e.id = $id, e.at = $at",
+                  {"props": props, "id": str(uuid.uuid4()), "at": _utc(at)})
+
+    def list_events(self, user_id: str | None = None) -> list[dict]:
+        return self._run(
+            "MATCH (e:MeaningEvent) WHERE $uid IS NULL OR e.user_id = $uid RETURN properties(e) AS e ORDER BY e.at",
+            {"uid": user_id}, read=True,
+        )
 
     def revise_meaning(self, old_id: str, new: MeaningIn, *, at: datetime | None = None) -> MeaningOut:
         """本人が直した（ルール4）。新しい Meaning を作って SUPERSEDES で古い方につなぎ、古い方に invalid_at。
@@ -611,7 +1005,8 @@ class KnowledgeGraphRepository:
     # ================================================================ 問いの対象
     def find_question_targets(self, user_id: str, limit: int = 3,
                               weights: QuestionWeights | None = None) -> list[QuestionTarget]:
-        """今隣り合っている組（どちらも所持中）のうち、確認済みの connection がまだない組を、
+        """今隣り合っている組（どちらも所持中）のうち、確認済みの connection も「特に理由はない」（no_meaning）も
+        まだない組を、
         説明可能度（同じ著者の数×author ＋ 同じ件名の数×subject ＋ 同じシリーズの数×series）の低い順に返す。"""
         w = weights or self._weights or load_question_weights()
         rows = self._run(
@@ -622,8 +1017,10 @@ class KnowledgeGraphRepository:
               AND EXISTS { MATCH (u)-[o:OWNS]->(a) WHERE o.removed_at IS NULL }
               AND EXISTS { MATCH (u)-[o:OWNS]->(b) WHERE o.removed_at IS NULL }
               AND NOT EXISTS {
-                  MATCH (m:Meaning {kind: 'connection', status: 'confirmed'})-[:HELD_BY]->(u)
-                  WHERE m.invalid_at IS NULL AND (m)-[:ABOUT_BOOK]->(a) AND (m)-[:ABOUT_BOOK]->(b) }
+                  MATCH (m:Meaning {status: 'confirmed'})-[:HELD_BY]->(u)
+                  WHERE m.kind IN ['connection', 'no_meaning'] AND m.invalid_at IS NULL
+                    AND EXISTS { (m)-[:ABOUT_BOOK {status: 'confirmed'}]->(a) }
+                    AND EXISTS { (m)-[:ABOUT_BOOK {status: 'confirmed'}]->(b) } }
             WITH s, a, b,
                  COUNT { (a)-[:WRITTEN_BY]->(:Person)<-[:WRITTEN_BY]-(b) } AS authors,
                  COUNT { (a)-[:HAS_SUBJECT]->(:Subject)<-[:HAS_SUBJECT]-(b) } AS subjects,
@@ -771,7 +1168,9 @@ class KnowledgeGraphRepository:
                             decided_at: CASE WHEN m.decided_at IS NOT NULL AND $at < m.decided_at
                                              THEN null ELSE m.decided_at END,
                             user_id: u.id,
-                            book_isbns: COLLECT { MATCH (m)-[:ABOUT_BOOK]->(b:Book) RETURN b.isbn ORDER BY b.isbn },
+                            book_isbns: COLLECT { MATCH (m)-[ab:ABOUT_BOOK]->(b:Book)
+                                                  WHERE NOT (ab.status = 'rejected' AND ab.decided_at <= $at)
+                                                  RETURN b.isbn ORDER BY b.isbn },
                             theme_ids: COLLECT { MATCH (m)-[:EXPRESSES]->(t:Theme) RETURN t.id ORDER BY t.id },
                             utterance_ids: COLLECT { MATCH (m)-[:DERIVED_FROM]->(x:Utterance)
                                                      RETURN x.id ORDER BY x.id },

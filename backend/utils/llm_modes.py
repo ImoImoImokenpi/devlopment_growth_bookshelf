@@ -56,6 +56,10 @@ class MockClient:
             return self._plan(messages)
         if "keywords" in props:
             return json.dumps({"keywords": []}, ensure_ascii=False)
+        if "meanings" in props:
+            return self._extract_meanings(messages)
+        if "options" in props:
+            return self._rephrase(messages)
         books = re.findall(r"- (B\d+)「(.+?)」", "\n".join(system_blocks))
         note = messages[-1]["content"] if messages and messages[-1]["role"] == "system" else ""
         user_texts = [
@@ -99,17 +103,7 @@ class MockClient:
 
         wrap_up = "必ず締めくくる" in note or "締めくくってよい" in note
         if wrap_up:
-            proposals = []
-            for k, text in enumerate(user_texts[-4:]):
-                pair = [books[(k * 2 + j) % len(books)][0] for j in range(2)] if books else []
-                proposals.append({
-                    "concept": "",
-                    "meaning": re.sub(r"[。、！？!?\s]+$", "", text)[:15] or "モックの意味づけ",
-                    "books": pair,
-                    "reason": f"「{text[:30]}」という言葉から（モック）",
-                    "quote": text[:40],
-                })
-            return self._json("（モック）お話ありがとうございました。", done=True, proposals=proposals)
+            return self._json("（モック）お話ありがとうございました。", done=True)
 
         last = user_texts[-1] if user_texts else ""
         nxt = next_books(1)
@@ -156,12 +150,46 @@ class MockClient:
         return {"count": min(int(m.group(1)), 5) if m else 3, "wish": wish}
 
     @staticmethod
-    def _json(message: str, focus=None, done: bool = False, proposals=None, book_request=None) -> str:
+    def _json(message: str, focus=None, done: bool = False, book_request=None) -> str:
         return json.dumps(
-            {"message": message, "focus": focus or [], "done": done, "proposals": proposals or [],
+            {"message": message, "focus": focus or [], "done": done,
              "book_request": book_request or {"count": 0, "wish": ""}},
             ensure_ascii=False,
         )
+
+    # ---- 意味づけの反映（graph/kg/meaning_service.py） ----
+    @staticmethod
+    def _extract_meanings(messages: list[dict]) -> str:
+        """意味づけの取り出しのモック: 持ち主の発言を順に group（先頭の3冊）・evocation（4冊目）・value にする。"""
+        content = messages[0]["content"] if messages else ""
+        books = re.findall(r"^- (B\d+)『", content, flags=re.M)
+        utts = re.findall(r"^\[(U\d+)\] 持ち主: (.+)$", content, flags=re.M)
+        target = re.search(r"（(B\d+)）についての答えです", content)
+        out = []
+        for k, (uid, text) in enumerate(utts[-3:]):
+            label = re.sub(r"[。、！？!?\s]+$", "", text)[:20] or "モックの意味づけ"
+            if target:
+                out.append({"kind": "evocation", "books": [target.group(1)]})
+            elif k == 0 and len(books) >= 3:
+                out.append({"kind": "group", "books": books[:3]})
+            elif k == 1 and len(books) >= 4:
+                out.append({"kind": "evocation", "books": [books[3]]})
+            else:
+                out.append({"kind": "value", "books": []})
+            out[-1].update({"polarity": 1, "theme": {"label": label, "kind": "period"}, "reason": label,
+                            "utterances": [uid], "quote": text[:40], "confidence": round(0.9 - k * 0.1, 2)})
+            if target:
+                break
+        return json.dumps({"meanings": out}, ensure_ascii=False)
+
+    @staticmethod
+    def _rephrase(messages: list[dict]) -> str:
+        """言い直しの候補のモック。"""
+        content = messages[0]["content"] if messages else ""
+        m = re.search(r"# 元の意味づけ\n(.+)", content)
+        label = (m.group(1).strip() if m else "この本")[:12]
+        return json.dumps({"options": [f"{label}の本", f"{label}ときに読んだ本", f"（モック）{label}"]},
+                          ensure_ascii=False)
 
     # ---- そのほかの機能（テーマ生成・比較カードなど） ----
     def generate_text(self, prompt: str, max_tokens: int = 1024) -> str:

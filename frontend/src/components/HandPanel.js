@@ -1,42 +1,55 @@
+// 見出しの「手元の本」で開く右のパネル。「本を探す」で「手元に置く」にした本を、選んで本棚に加える。
+// 表紙は本棚（グリッド）と同じ取り方で出す。言葉は「本棚に加える」「手元から外す」にそろえる。
 import React, { useContext, useState } from "react";
 import axios from "axios";
 import { MyHandContext } from "../context/MyHandContext";
-import { getSpineDimensions } from "../utils/spineSize";
 import { MyBookshelfContext } from "../context/MyBookshelfContext";
+
+const API = "http://localhost:8000";
 
 function HandPanel({ isOpen, onClose }) {
   const { myHand, setMyHand } = useContext(MyHandContext);
   const { fetchBookshelf, period } = useContext(MyBookshelfContext);
   const [selectedIds, setSelectedIds] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState(null);
 
-  const removeFromHand = async (bookIsbn) => {
+  const allSelected = myHand.length > 0 && myHand.every(b => selectedIds.includes(b.isbn));
+
+  const removeFromHand = async (isbn) => {
     try {
-      await axios.delete(`http://localhost:8000/books/remove_from_hand/${bookIsbn}`);
-      setMyHand((prev) => prev.filter((b) => b.isbn !== bookIsbn));
+      await axios.delete(`${API}/books/remove_from_hand/${isbn}`);
+      setMyHand(prev => prev.filter(b => b.isbn !== isbn));
+      setSelectedIds(prev => prev.filter(id => id !== isbn));
     } catch (error) {
-      console.error("削除エラー：", error);
+      setMessage({ error: true, text: "手元から外せませんでした" });
     }
   };
 
-  const toggleSelect = (bookIsbn) => {
-    setSelectedIds((prev) =>
-      prev.includes(bookIsbn) ? prev.filter((id) => id !== bookIsbn) : [...prev, bookIsbn]
-    );
+  const toggleSelect = (isbn) => {
+    setSelectedIds(prev => (prev.includes(isbn) ? prev.filter(id => id !== isbn) : [...prev, isbn]));
   };
+  const toggleAll = () => setSelectedIds(allSelected ? [] : myHand.map(b => b.isbn));
 
+  // 選んだ本を本棚に加える（確認は出さない。加えた本は本棚で外せる）
   const addSelectedBooks = async () => {
-    if (selectedIds.length === 0) return;
-    if (!window.confirm(`${selectedIds.length}冊を育つ本棚に追加しますか？`)) return;
+    if (selectedIds.length === 0 || busy) return;
+    setBusy(true);
+    setMessage(null);
     try {
-      const res = await axios.post(`http://localhost:8000/books/add_from_hand?period=${period}`, { isbns: selectedIds });
-      const { added, skipped } = res.data;
-      setMyHand((prev) => prev.filter((b) => !added.includes(b.isbn)));
+      const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, { isbns: selectedIds });
+      const { added = [], skipped = [] } = res.data;
+      setMyHand(prev => prev.filter(b => !added.includes(b.isbn)));
       await fetchBookshelf();
       setSelectedIds([]);
-      if (skipped?.length > 0) alert(`${skipped.length}冊は追加できませんでした`);
+      setMessage({
+        error: skipped.length > 0,
+        text: `${added.length}冊を本棚に加えました${skipped.length ? `（${skipped.length}冊は加えられませんでした）` : ""}`,
+      });
     } catch (error) {
-      console.error("一括追加エラー：", error);
-      setSelectedIds([]);
+      setMessage({ error: true, text: "本棚に加えられませんでした" });
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -46,206 +59,70 @@ function HandPanel({ isOpen, onClose }) {
       <div
         onClick={onClose}
         style={{
-          position: "fixed", top: 0, left: 0, width: "100%", height: "100%",
+          ...s.overlay,
           background: isOpen ? "rgba(0,0,0,0.35)" : "transparent",
           pointerEvents: isOpen ? "auto" : "none",
-          transition: "background 0.3s ease",
-          zIndex: 8000,
           backdropFilter: isOpen ? "blur(2px)" : "none",
         }}
       />
 
-      {/* パネル本体 */}
-      <div style={{
-        position: "fixed", top: 0, right: 0,
-        width: "400px", height: "100%",
-        background: "#fdfcf8",
-        boxShadow: "-8px 0 40px rgba(0,0,0,0.12)",
-        transform: isOpen ? "translateX(0)" : "translateX(100%)",
-        transition: "transform 0.35s cubic-bezier(0.4,0,0.2,1)",
-        zIndex: 8001,
-        display: "flex", flexDirection: "column",
-        borderLeft: "1px solid #ede8da",
-      }}>
-
-        {/* ヘッダー */}
-        <div style={{
-          padding: "24px 28px 20px",
-          borderBottom: "1px solid #ede8da",
-          display: "flex", justifyContent: "space-between", alignItems: "center",
-        }}>
+      <div style={{ ...s.panel, transform: isOpen ? "translateX(0)" : "translateX(100%)" }}>
+        <div style={s.header}>
           <div>
-            <h3 style={{
-              margin: 0, fontSize: "16px", fontWeight: "700",
-              fontFamily: "serif", color: "#2a1f0e", letterSpacing: "0.04em",
-            }}>
-              手元の本
-            </h3>
-            {myHand.length > 0 && (
-              <p style={{ margin: "3px 0 0", fontSize: "12px", color: "#aaa" }}>
-                {myHand.length}冊
-              </p>
-            )}
+            <h3 style={s.title}>手元の本</h3>
+            <p style={s.sub}>
+              {myHand.length > 0 ? `${myHand.length}冊 ・ 選んで本棚に加えられます` : "「本を探す」で「手元に置く」にした本がここに入ります"}
+            </p>
           </div>
-          <button
-            onClick={onClose}
-            style={{
-              width: "32px", height: "32px", borderRadius: "50%",
-              border: "1px solid #e0d8c0", background: "transparent",
-              cursor: "pointer", color: "#888", fontSize: "14px",
-              display: "flex", alignItems: "center", justifyContent: "center",
-              transition: "background 0.15s",
-            }}
-            onMouseEnter={e => e.currentTarget.style.background = "#f5f0e8"}
-            onMouseLeave={e => e.currentTarget.style.background = "transparent"}
-          >
-            ✕
-          </button>
+          <button onClick={onClose} style={s.closeBtn} aria-label="閉じる">✕</button>
         </div>
 
-        {/* 一括操作バー */}
-        {selectedIds.length > 0 && (
-          <div style={{
-            padding: "10px 20px",
-            background: "#f5f0e8",
-            borderBottom: "1px solid #ede8da",
-            display: "flex", justifyContent: "space-between", alignItems: "center",
-          }}>
-            <span style={{ fontSize: "13px", color: "#6b5a3e", fontWeight: "600" }}>
-              {selectedIds.length}冊選択中
-            </span>
+        {myHand.length > 0 && (
+          <div style={s.bar}>
+            <button style={s.linkBtn} onClick={toggleAll}>{allSelected ? "選ぶのをやめる" : "すべて選ぶ"}</button>
+            <span style={{ flex: 1 }} />
             <button
               onClick={addSelectedBooks}
-              style={{
-                padding: "6px 16px", borderRadius: "999px",
-                border: "none", background: "#c9a84c", color: "#fff",
-                fontWeight: "700", cursor: "pointer", fontSize: "12px",
-                letterSpacing: "0.03em",
-              }}
+              disabled={selectedIds.length === 0 || busy}
+              style={{ ...s.addBtn, ...(selectedIds.length === 0 || busy ? s.off : {}) }}
             >
-              本棚へ追加
+              {busy ? "加えています…" : selectedIds.length ? `${selectedIds.length}冊を本棚に加える` : "本を選んでください"}
             </button>
           </div>
         )}
+        {message && <div style={{ ...s.message, ...(message.error ? s.messageError : {}) }}>{message.text}</div>}
 
-        {/* 本リスト */}
-        <div style={{ overflowY: "auto", flex: 1, padding: "16px" }}>
+        <div style={s.list}>
           {myHand.length === 0 ? (
-            <div style={{
-              display: "flex", flexDirection: "column",
-              alignItems: "center", justifyContent: "center",
-              height: "200px", gap: "12px", color: "#bbb",
-            }}>
-              <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2"/>
-                <path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2"/>
-                <path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"/>
-                <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>
-              </svg>
-              <span style={{ fontSize: "13px" }}>手元に本がありません</span>
-            </div>
+            <div style={s.empty}>手元に本はありません</div>
           ) : (
-            myHand.map((b) => {
+            myHand.map(b => {
               const checked = selectedIds.includes(b.isbn);
-              const { heightPx, widthPx } = getSpineDimensions(b);
               return (
                 <div
                   key={b.isbn}
                   onClick={() => toggleSelect(b.isbn)}
-                  style={{
-                    display: "flex", gap: "14px", padding: "14px",
-                    marginBottom: "8px", borderRadius: "12px", cursor: "pointer",
-                    background: checked ? "rgba(201,168,76,0.08)" : "#fff",
-                    border: `1px solid ${checked ? "#c9a84c" : "#ede8da"}`,
-                    transition: "background 0.15s, border-color 0.15s",
-                    alignItems: "flex-start",
-                  }}
+                  style={{ ...s.item, ...(checked ? s.itemOn : {}) }}
                 >
-                  {/* チェック */}
-                  <div style={{
-                    width: "18px", height: "18px", borderRadius: "5px", flexShrink: 0, marginTop: "2px",
-                    border: `2px solid ${checked ? "#c9a84c" : "#d0c4a8"}`,
-                    background: checked ? "#c9a84c" : "transparent",
-                    display: "flex", alignItems: "center", justifyContent: "center",
-                    transition: "all 0.15s",
-                  }}>
+                  <div style={{ ...s.check, ...(checked ? s.checkOn : {}) }}>
                     {checked && (
                       <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="#fff" strokeWidth="2.5" strokeLinecap="round">
-                        <polyline points="2,6 5,9 10,3"/>
+                        <polyline points="2,6 5,9 10,3" />
                       </svg>
                     )}
                   </div>
-
-                  {/* 背表紙 */}
-                  <div style={{
-                    width: `${widthPx}px`, height: `${heightPx}px`,
-                    flexShrink: 0, overflow: "hidden", position: "relative",
-                    borderRadius: "2px",
-                    boxShadow: "2px 3px 8px rgba(0,0,0,0.2)",
-                    backgroundColor: "#3a3a5c",
-                  }}>
-                    {b.spine_image ? (
-                      <img
-                        src={b.spine_image}
-                        alt={b.title}
-                        style={{
-                          position: "absolute",
-                          width: `${heightPx}px`, height: `${widthPx}px`,
-                          objectFit: "fill",
-                          top: "50%", left: "50%",
-                          transform: "translate(-50%, -50%) rotate(90deg)",
-                        }}
-                        onError={(e) => { e.target.style.display = "none"; }}
-                      />
-                    ) : (
-                      <span style={{
-                        position: "absolute", inset: 0,
-                        display: "flex", alignItems: "center", justifyContent: "center",
-                        writingMode: "vertical-rl", color: "#e8d5a3",
-                        fontSize: "8px", overflow: "hidden",
-                        whiteSpace: "nowrap", letterSpacing: "1px",
-                        fontFamily: "'Noto Serif JP', serif",
-                      }}>
-                        {b.title}
-                      </span>
+                  <Cover isbn={b.isbn} cover={b.cover} title={b.title} />
+                  <div style={s.text}>
+                    <div style={s.bookTitle}>{b.title}</div>
+                    {b.authors && (
+                      <div style={s.authors}>{Array.isArray(b.authors) ? b.authors.join("、") : b.authors}</div>
                     )}
-                  </div>
-
-                  {/* テキスト情報 */}
-                  <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "space-between", height: `${heightPx}px` }}>
-                    <div>
-                      <div style={{
-                        fontSize: "13px", fontWeight: "700", lineHeight: "1.5",
-                        color: "#2a1f0e", fontFamily: "serif",
-                        display: "-webkit-box", WebkitLineClamp: 3,
-                        WebkitBoxOrient: "vertical", overflow: "hidden",
-                      }}>
-                        {b.title}
-                      </div>
-                      {b.authors && (
-                        <div style={{ fontSize: "11px", color: "#aaa", marginTop: "4px" }}>
-                          {Array.isArray(b.authors) ? b.authors.join(", ") : b.authors}
-                        </div>
-                      )}
-                    </div>
                     <button
                       onClick={(e) => { e.stopPropagation(); removeFromHand(b.isbn); }}
-                      style={{
-                        alignSelf: "flex-start", border: "none", background: "none",
-                        color: "#ccc", cursor: "pointer", padding: "2px",
-                        display: "flex", alignItems: "center",
-                        transition: "color 0.15s",
-                      }}
-                      onMouseEnter={e => e.currentTarget.style.color = "#c9506a"}
-                      onMouseLeave={e => e.currentTarget.style.color = "#ccc"}
-                      title="手元から削除"
+                      style={s.removeBtn}
+                      title="手元から外す（本棚には加えない）"
                     >
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline points="3 6 5 6 21 6"/>
-                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
-                        <path d="M10 11v6M14 11v6"/>
-                        <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
-                      </svg>
+                      手元から外す
                     </button>
                   </div>
                 </div>
@@ -257,5 +134,91 @@ function HandPanel({ isOpen, onClose }) {
     </>
   );
 }
+
+// 表紙（取れなければ書名の札）。本棚・本を探すと同じ取り方
+function Cover({ isbn, cover, title }) {
+  const proxy = `${API}/register/cover/${isbn}`;
+  const [src, setSrc] = useState(cover || proxy);
+  const [failed, setFailed] = useState(false);
+  if (failed) return <div style={{ ...s.cover, ...s.coverEmpty }}>{(title || "").slice(0, 14)}</div>;
+  return (
+    <img
+      src={src}
+      alt=""
+      style={s.cover}
+      loading="lazy"
+      onError={() => { if (src !== proxy) setSrc(proxy); else setFailed(true); }}
+    />
+  );
+}
+
+const s = {
+  overlay: {
+    position: "fixed", top: 0, left: 0, width: "100%", height: "100%",
+    transition: "background 0.3s ease", zIndex: 8000,
+  },
+  panel: {
+    position: "fixed", top: 0, right: 0, width: 400, maxWidth: "100vw", height: "100%",
+    background: "#fdfcf8", boxShadow: "-8px 0 40px rgba(0,0,0,0.12)",
+    transition: "transform 0.35s cubic-bezier(0.4,0,0.2,1)", zIndex: 8001,
+    display: "flex", flexDirection: "column", borderLeft: "1px solid #ede8da",
+  },
+  header: {
+    padding: "24px 24px 18px", borderBottom: "1px solid #ede8da",
+    display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12,
+  },
+  title: { margin: 0, fontSize: 16, fontWeight: 700, fontFamily: "serif", color: "#2a1f0e", letterSpacing: "0.04em" },
+  sub: { margin: "4px 0 0", fontSize: 12, color: "#9a8b76", lineHeight: 1.6 },
+  closeBtn: {
+    width: 32, height: 32, flexShrink: 0, borderRadius: "50%", border: "1px solid #e0d8c0", background: "transparent",
+    cursor: "pointer", color: "#888", fontSize: 14,
+  },
+  bar: {
+    padding: "10px 20px", background: "#f5f0e8", borderBottom: "1px solid #ede8da",
+    display: "flex", alignItems: "center", gap: 8,
+  },
+  linkBtn: {
+    border: "none", background: "none", padding: "4px 2px", color: "#8a7030",
+    fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", textDecoration: "underline",
+  },
+  addBtn: {
+    padding: "7px 16px", borderRadius: 999, border: "none", background: "#c9a84c", color: "#fff",
+    fontWeight: 700, cursor: "pointer", fontSize: 12.5, fontFamily: "inherit", whiteSpace: "nowrap",
+  },
+  off: { opacity: 0.5, cursor: "default" },
+  message: { padding: "8px 20px", fontSize: 12.5, color: "#2e7d32", background: "#f1f8ee", borderBottom: "1px solid #e1eedb" },
+  messageError: { color: "#b3261e", background: "#fdecea", borderBottomColor: "#f5d0cc" },
+  list: { overflowY: "auto", flex: 1, padding: 16 },
+  empty: { padding: "60px 0", textAlign: "center", fontSize: 13, color: "#b5a890" },
+  item: {
+    display: "flex", gap: 12, padding: 12, marginBottom: 8, borderRadius: 12, cursor: "pointer",
+    background: "#fff", border: "1px solid #ede8da", alignItems: "flex-start",
+    transition: "background 0.15s, border-color 0.15s",
+  },
+  itemOn: { background: "rgba(201,168,76,0.08)", borderColor: "#c9a84c" },
+  check: {
+    width: 18, height: 18, borderRadius: 5, flexShrink: 0, marginTop: 2,
+    border: "2px solid #d0c4a8", display: "flex", alignItems: "center", justifyContent: "center",
+  },
+  checkOn: { background: "#c9a84c", borderColor: "#c9a84c" },
+  cover: {
+    width: 48, height: 68, objectFit: "cover", borderRadius: 3, flexShrink: 0,
+    background: "#f5f0e8", boxShadow: "0 2px 6px rgba(60,40,10,0.15)",
+  },
+  coverEmpty: {
+    display: "flex", alignItems: "center", justifyContent: "center", textAlign: "center",
+    fontSize: 9, color: "#9a8a6a", padding: 3, boxSizing: "border-box", fontFamily: "serif",
+  },
+  text: { flex: 1, minWidth: 0 },
+  bookTitle: {
+    fontSize: 13, fontWeight: 700, lineHeight: 1.5, color: "#2a1f0e", fontFamily: "serif",
+    display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden",
+  },
+  authors: { fontSize: 11, color: "#9a8b76", marginTop: 2 },
+  removeBtn: {
+    marginTop: 6, padding: "2px 10px", borderRadius: 999, border: "1px solid #e8dfcc", background: "#fff",
+    color: "#8a7a5a", fontSize: 11, cursor: "pointer", fontFamily: "inherit",
+  },
+};
 
 export default HandPanel;

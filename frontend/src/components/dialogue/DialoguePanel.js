@@ -18,10 +18,18 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { MyBookshelfContext } from "../../context/MyBookshelfContext";
 import { useShelfWorkspace } from "../../context/ShelfWorkspaceContext";
+import { SeekProgress } from "../recommend/RecProgress";
 
 const API = "http://localhost:8000";
 const ACCENT = "#c9a84c";
 const HIGHLIGHT_COLOR = "#e0587a";
+// おすすめを探している途中の進み具合を読みに行く間隔・100%まで満ちるのを見せる時間・芽が伸びる演出の長さ
+const POLL_MS = 600;
+const FILL_MS = 700;
+const GROW_MS = 3400;
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const newProgressId = () => `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 async function postJson(path, body) {
   const res = await fetch(`${API}${path}`, {
@@ -34,11 +42,12 @@ async function postJson(path, body) {
   return data;
 }
 
-export default function DialoguePanel({ onClose }) {
+// origin: 対話がどう始まったか（評価用に記録する）。{ trigger: "button" | "book" | "prompt", selectedIsbn, prompt? }
+export default function DialoguePanel({ onClose, origin }) {
   const { myBookshelf, fetchBookshelf, removeBook } = useContext(MyBookshelfContext);
   const {
     flushLayoutSync, setHighlightIsbns, setConceptHighlight,
-    refreshGrowth, dialogueSessionIdRef,
+    refreshGrowth, dialogueSessionIdRef, setRecFx,
   } = useShelfWorkspace();
 
   const [sessionId, setSessionId] = useState(null);
@@ -80,7 +89,11 @@ export default function DialoguePanel({ onClose }) {
     setError(null);
     try {
       await flushLayoutSync();
-      const data = await postJson("/dialogue/start");
+      const data = await postJson("/dialogue/start", {
+        trigger: origin?.trigger || "button",
+        selected_isbn: origin?.selectedIsbn || null,
+        prompt: origin?.prompt || null, // 本棚からの問いかけから始めたとき（その問いが最初のひと言になる）
+      });
       setSessionId(data.session_id);
       // ここから先の並べ替えは「対話の中の移動」として記録される
       dialogueSessionIdRef.current = data.session_id;
@@ -93,7 +106,7 @@ export default function DialoguePanel({ onClose }) {
     } finally {
       setBusy(false);
     }
-  }, [flushLayoutSync, setHighlightIsbns, dialogueSessionIdRef, fetchBookshelf]);
+  }, [flushLayoutSync, setHighlightIsbns, dialogueSessionIdRef, fetchBookshelf, origin]);
 
   // モック・停止中は本番と見分けられるよう、タイトルの横に印を出す
   useEffect(() => {
@@ -121,20 +134,62 @@ export default function DialoguePanel({ onClose }) {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, busy, grown.length, recs, requests]);
 
+  // おすすめを1冊探す呼び出し。探している途中の進み具合（段階）を読みに行き、
+  // パネル（onProgress）と本棚（recFx：「本を探し中」の札と、根拠の本の光）に出す
+  const seekBook = useCallback(async (path, body, onProgress) => {
+    const id = newProgressId();
+    let alive = true;
+    const poll = setInterval(async () => {
+      try {
+        const res = await fetch(`${API}/recommend/progress/${id}`);
+        const p = res.ok ? await res.json() : null;
+        if (!alive || p?.pct == null) return;
+        onProgress(p);
+        setRecFx({ id, phase: "seeking", pct: p.pct, next: p.next, label: p.label, basis: p.basis, basisIsbns: p.basis_isbns || [] });
+      } catch { /* 進み具合が読めなくても、探すのは続ける */ }
+    }, POLL_MS);
+    try {
+      const data = await postJson(`${path}${path.includes("?") ? "&" : "?"}progress_id=${id}`, body);
+      return { id, data };
+    } catch (err) {
+      setRecFx(fx => (fx?.id === id ? null : fx));
+      throw err;
+    } finally {
+      alive = false;
+      clearInterval(poll);
+    }
+  }, [setRecFx]);
+
+  // 見つかった1冊を本棚に加える。100%まで満ちるのを見せてから本棚を取り直し、
+  // 根拠の本から芽が伸びて新しい本が育つ演出を出す
+  const landBook = useCallback(async (id, book, basisIsbns, onProgress) => {
+    const found = { pct: 100, next: 100, label: "見つかりました" };
+    onProgress(found);
+    setRecFx({ id, phase: "seeking", ...found, basisIsbns });
+    await sleep(FILL_MS);
+    // 本が本棚に現れる前に「育つ本」を知らせておく（いつもの「加わった本」の光り方と取り違えないように）
+    setRecFx({ id, phase: "growing", basisIsbns, newIsbn: book.isbn });
+    await fetchBookshelf();
+    setHighlightIsbns([book.isbn]);
+    refreshGrowth();
+    setTimeout(() => setRecFx(fx => (fx?.id === id ? null : fx)), GROW_MS);
+  }, [setRecFx, fetchBookshelf, setHighlightIsbns, refreshGrowth]);
+
   // おすすめの本を1冊探して置く（意味づけから・お願いから共通）
   const placeBook = useCallback(async (key, path, body) => {
     setRecs(prev => ({ ...prev, [key]: { status: "loading" } }));
+    const onProgress = (p) => setRecs(prev => (
+      prev[key]?.status === "loading" ? { ...prev, [key]: { ...prev[key], seek: p } } : prev
+    ));
     try {
       await flushLayoutSync();
-      const data = await postJson(path, body);
-      await fetchBookshelf();
-      setHighlightIsbns([data.book.isbn]);
-      refreshGrowth();
+      const { id, data } = await seekBook(path, body, onProgress);
+      await landBook(id, data.book, data.basis_isbns || [], onProgress);
       setRecs(prev => ({ ...prev, [key]: { status: "done", data } }));
     } catch (err) {
       setRecs(prev => ({ ...prev, [key]: { status: "error", error: err.message } }));
     }
-  }, [flushLayoutSync, fetchBookshelf, setHighlightIsbns, refreshGrowth]);
+  }, [flushLayoutSync, seekBook, landBook]);
 
   // 意味づけからおすすめの本を探し、LLMが決めた場所に置く
   const recommend = useCallback(async (it) => {
@@ -145,20 +200,25 @@ export default function DialoguePanel({ onClose }) {
   // 知識グラフが十分に育っていれば、おすすめを1冊足す（足すかどうか・根拠はサーバーが決める）
   const autoRecommend = useCallback(async (conceptIds) => {
     setAuto({ status: "loading" });
+    // 育ち具合が足りて本を探し始めたときだけ、進み具合が届く
+    const onProgress = (p) => setAuto(a => (a?.status === "loading" ? { ...a, seek: p } : a));
     try {
       await flushLayoutSync();
-      const data = await postJson("/recommend/auto", { concept_ids: conceptIds });
+      const { id, data } = await seekBook("/recommend/auto", {
+        concept_ids: conceptIds,
+        dialogue_session_id: dialogueSessionIdRef.current, // 評価用に、この対話のおすすめとして記録する
+      }, onProgress);
       if (data.status === "added") {
-        await fetchBookshelf();
-        setHighlightIsbns([data.recommendation.book.isbn]);
-        refreshGrowth();
+        await landBook(id, data.recommendation.book, data.recommendation.basis_isbns || [], onProgress);
         setRecs(prev => ({ ...prev, auto: { status: "done", data: data.recommendation } }));
+      } else {
+        setRecFx(fx => (fx?.id === id ? null : fx)); // 探したが見つからなかった
       }
       setAuto(data);
     } catch (err) {
       setAuto({ status: "error", error: err.message });
     }
-  }, [flushLayoutSync, fetchBookshelf, setHighlightIsbns, refreshGrowth]);
+  }, [flushLayoutSync, seekBook, landBook, setRecFx, dialogueSessionIdRef]);
 
   // 計画の1冊ぶんを置く
   const placePlannedBook = useCallback((request, plan) => placeBook(plan.key, "/recommend/request/item", {
@@ -390,6 +450,7 @@ function GrownBlock({ items, titleByIsbn, onHover, recs, onRecommend, onRemoveRe
           <div style={s.itemHead}>
             <span style={s.itemMark}>✓</span>
             <span style={s.itemNameText}>{it.meaning}</span>
+            {it.extends && <span style={s.extendTag}>既存の意味づけに追加</span>}
           </div>
           <div style={s.chips}>
             {it.isbns.map(isbn => (
@@ -437,6 +498,14 @@ function RequestBlock({ request, recs, onRetry, onRemove }) {
 
 // 締めくくりのあとの自動のおすすめ。足したときはその1冊、足さなかったときは育ち具合のひと言だけ出す
 function AutoRecommendBlock({ auto, rec, onRemove }) {
+  if (auto.status === "loading" && auto.seek) {
+    return (
+      <div style={s.review}>
+        <div style={s.reviewTitle}>知識グラフが育ったので、おすすめの本を探しています</div>
+        <div style={s.item}><SeekProgress {...auto.seek} /></div>
+      </div>
+    );
+  }
   if (auto.status === "loading") return <div style={s.autoNote}>知識グラフの育ち具合を見ています…</div>;
   if (auto.status === "added" && rec) {
     return (
@@ -453,6 +522,12 @@ function AutoRecommendBlock({ auto, rec, onRemove }) {
   const text = {
     waiting: remaining ? `本と意味づけのつながりが、あと${remaining}つ増えると、おすすめの本が加わります` : null,
     no_basis: `本が${auto.min_books || 2}冊以上つながった意味づけができると、そこからおすすめの本が加わります`,
+    too_bare: (() => {
+      const c = auto.progress?.coverage;
+      const need = c ? Math.ceil(c.bare - c.books * (auto.max_ratio ?? 0.25)) : null;
+      return `まだ意味づけのない本が多いので、今回はおすすめを足しませんでした${need > 0 ? `（あと${need}冊に意味づけが付くと足せます）` : ""}`;
+    })(),
+    pending_recommended: "おすすめで加わった本について話してもらってから、次のおすすめを足します",
     not_found: "知識グラフは育っていますが、今回はふさわしい本が見つからなかったので加えませんでした",
     error: `おすすめの本を探せませんでした（${auto.error}）`,
   }[auto.status];
@@ -475,7 +550,7 @@ function RecommendBox({ rec, onRecommend, onRemove, idleLabel = "＋ この意�
     return <div style={{ ...s.rec, ...s.recWait }}>順番を待っています…</div>;
   }
   if (rec.status === "loading") {
-    return <div style={{ ...s.rec, ...s.recWait }}>本を探しています…</div>;
+    return <div style={s.rec}><SeekProgress {...(rec.seek || {})} /></div>;
   }
   const { book, reason, placement } = rec.data;
   const removed = rec.status === "removed";
@@ -497,6 +572,10 @@ function RecommendBox({ rec, onRecommend, onRemove, idleLabel = "＋ この意�
 }
 
 const s = {
+  extendTag: {
+    marginLeft: 6, padding: "1px 8px", borderRadius: 999, background: "#eef4e8", color: "#4f7a3a",
+    fontSize: 10.5, fontWeight: 700, whiteSpace: "nowrap",
+  },
   autoNote: {
     margin: "6px 4px 2px", padding: "8px 12px", borderRadius: 10,
     background: "#f7f3e8", color: "#8a7a5a", fontSize: 12, lineHeight: 1.6,

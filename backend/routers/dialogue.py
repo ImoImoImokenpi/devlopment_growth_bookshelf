@@ -12,6 +12,7 @@ LLMに読ませ、並べ替えについての問いかけから会話を始め�
 import json
 import logging
 import re
+import unicodedata
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -19,12 +20,14 @@ from neo4j.exceptions import ServiceUnavailable
 from pydantic import BaseModel
 
 from graph.dialogue import store
+from graph.evaluation import snapshot as evaluation
 from graph.main_kg.neo4j_crud import save_concept
 from graph.recommendation.store import get_session_requested_books
 from participant import resolve_participant_id
 from utils.llm_modes import LLMDisabledError
 from utils.llm_provider import get_llm_client, get_llm_mode
 from utils.shelf_geometry import SHELF_MODE
+from graph.main_kg.book_features import color_name
 
 router = APIRouter(prefix="/dialogue")
 logger = logging.getLogger(__name__)
@@ -56,35 +59,8 @@ def _label(book: dict, isbn_to_id: dict[str, str]) -> str:
 
 
 def _color_name(spine_color: str | None) -> str | None:
-    """背の代表色 "R,G,B" を、会話で使えるおおまかな色名にする。"""
-    try:
-        r, g, b = (int(float(x)) / 255 for x in str(spine_color).split(",")[:3])
-    except (TypeError, ValueError):
-        return None
-    hi, lo = max(r, g, b), min(r, g, b)
-    sat = 0 if hi == 0 else (hi - lo) / hi
-    if hi < 0.3:
-        return "黒"
-    if sat < 0.15:
-        return "白" if hi > 0.85 else "灰"
-    d = hi - lo
-    if hi == r:
-        hue = 60 * (((g - b) / d) % 6)
-    elif hi == g:
-        hue = 60 * ((b - r) / d + 2)
-    else:
-        hue = 60 * ((r - g) / d + 4)
-    if hue < 15 or hue >= 340:
-        return "赤"
-    if hue < 40:
-        return "茶" if hi < 0.6 else "橙"
-    if hue < 70:
-        return "黄"
-    if hue < 165:
-        return "緑"
-    if hue < 255:
-        return "青"
-    return "紫" if hue < 300 else "ピンク"
+    """背の代表色 "R,G,B" を、会話で使えるおおまかな色名にする（graph/main_kg/book_features.py）。"""
+    return color_name(spine_color)
 
 
 def _place(shelf_index: int, column_index: int | None = None) -> str:
@@ -95,8 +71,25 @@ def _place(shelf_index: int, column_index: int | None = None) -> str:
     return f"上から{shelf_index + 1}段目"
 
 
+AUTHOR_ROLE = re.compile(r"\s*[\[(（]?(著|訳|編|監修|作|文|絵|共著|編著|ほか著|ほか)[\])）]?$")
+
+
+def _author_name(name: str) -> str:
+    """「村上春樹 [著]」→「村上春樹」（会話と著者のつながりで、同じ人を同じ名前で呼ぶ）。"""
+    return AUTHOR_ROLE.sub("", (name or "").strip()).strip()
+
+
+def _year(value) -> str | None:
+    """発行年（"2004" / "2004.3" / "2004-03-01" など）から西暦の年だけを取り出す。"""
+    m = re.search(r"(1[5-9]\d\d|20\d\d)", str(value or ""))
+    return m.group(1) if m else None
+
+
 def _book_details(b: dict) -> list[str]:
     details = []
+    # まだ読んでいない本は、中身の感想ではなく「なぜ手に取ったか・何を期待しているか」を聞く
+    if b.get("unread"):
+        details.append("まだ読んでいない")
     # 高さと背の色は、背表紙の本棚でだけ渡す（グリッドではどの本も同じ大きさの表紙で、背は見えない）
     if SHELF_MODE != "grid":
         if b.get("height_mm"):
@@ -105,12 +98,52 @@ def _book_details(b: dict) -> list[str]:
         if color:
             details.append(f"背の色: {color}")
     if b.get("authors"):
-        details.append("著者: " + "、".join(b["authors"]))
+        details.append("著者: " + "、".join(_author_name(a) for a in b["authors"]))
+    year = _year(b.get("published_year"))
+    if year:
+        details.append(f"発行年: {year}年")
     if b.get("themes"):
         details.append("内容テーマ: " + "、".join(b["themes"]))
     if b.get("concepts"):
         details.append("持ち主の意味づけ: " + "、".join(b["concepts"]))
     return details
+
+
+def _author_relations_text(books: list[dict], isbn_to_id: dict[str, str]) -> str:
+    """同じ著者の本が本棚のどこにあるか（知識グラフの WRITTEN_BY と棚の位置から）。
+    2冊以上ある著者だけ。並び方（ひと続き・同じ行で離れている・別の行）と発行年の幅を添える。"""
+    by_author: dict[str, list[dict]] = {}
+    for b in books:
+        for a in b.get("authors") or []:
+            name = _author_name(a)
+            if name:
+                by_author.setdefault(name, []).append(b)
+    lines = []
+    for name, group in sorted(by_author.items(), key=lambda kv: -len(kv[1])):
+        if len(group) < 2:
+            continue
+        group = sorted(group, key=lambda b: (b["shelf_index"], b.get("column_index") or 0))
+        rows = {b["shelf_index"] for b in group}
+        if len(rows) > 1:
+            how = "別の行に分かれている" if SHELF_MODE == "grid" else "別の段に分かれている"
+        else:
+            cols = [b.get("column_index") or 0 for b in group]
+            row_books = [x for x in books if x["shelf_index"] == group[0]["shelf_index"]]
+            positions = sorted(x.get("column_index") or 0 for x in row_books)
+            if SHELF_MODE == "grid":
+                contiguous = cols == list(range(cols[0], cols[0] + len(cols)))
+            else:
+                idx = [positions.index(c) for c in cols]
+                contiguous = idx == list(range(idx[0], idx[0] + len(idx)))
+            unit = "行" if SHELF_MODE == "grid" else "段"
+            how = f"同じ{unit}でひと続きに並んでいる" if contiguous else f"同じ{unit}だが、間にほかの本がある（離れている）"
+        years = sorted(y for y in (_year(b.get("published_year")) for b in group) if y)
+        span = (f"、発行年 {years[0]}〜{years[-1]}年" if years[0] != years[-1] else f"、発行年 {years[0]}年") if years else ""
+        where = "、".join(
+            f"{_label(b, isbn_to_id)}（{_place(b['shelf_index'], b.get('column_index'))}）" for b in group
+        )
+        lines.append(f"- {name}（{len(group)}冊。{how}{span}）: {where}")
+    return "\n".join(lines) if lines else "（同じ著者の本は2冊以上ない）"
 
 
 def _grid_shelf_text(books: list[dict], isbn_to_id: dict[str, str]) -> str:
@@ -213,6 +246,99 @@ def _session_moves_text(moves: list[dict], books: list[dict], isbn_to_id: dict[s
     return "\n".join(lines) if lines else "（まだない）"
 
 
+def _concept_ids(concepts: list[dict]) -> dict[str, dict]:
+    """既存の意味づけに C1, C2… の短いIDを振る（一覧は古い順なので、対話の途中でずれない）。"""
+    return {f"C{i + 1}": c for i, c in enumerate(concepts)}
+
+
+def _concepts_text(cid_map: dict[str, dict], isbn_to_id: dict[str, str], books: list[dict]) -> str:
+    by_isbn = {b["isbn"]: b for b in books}
+    lines = []
+    for cid, c in cid_map.items():
+        on_shelf = sorted((by_isbn[i] for i in c["isbns"] if i in by_isbn),
+                          key=lambda b: (b["shelf_index"], b.get("column_index") or 0))
+        if not on_shelf:
+            continue
+        lines.append(f"- {cid}「{c['text']}」: " + "、".join(_label(b, isbn_to_id) for b in on_shelf))
+    return "\n".join(lines) if lines else "（まだない）"
+
+
+MAX_GAPS = 3          # LLMに渡す並びのずれの数
+MIN_BARE_RUN = 3      # 意味づけのない本がこれだけ続く並びを「ずれ」とみなす
+
+
+def _find_gaps(books: list[dict], concepts: list[dict], recent: list[dict],
+               isbn_to_id: dict[str, str]) -> list[str]:
+    """知識グラフから「並びのずれ」を見つけて、最大 MAX_GAPS 件の文にする（保存せず、そのつど求める）。
+      1. 同じ意味づけを持つのに、別の段（行）にある2冊
+      2. 分類の大きな区分（NDCの1桁目）が違うのに隣り合う2冊
+      3. 同じ著者なのに、別の段（行）にある2冊
+      4. 意味づけのない本が3冊以上続く並び
+    これまでの対話で話題にした本だけでできたずれは除く。毎回同じ結果になるよう、種類ごとに
+    棚の上・左から順に並べ、種類を順番に1つずつ取る。"""
+    unit = "行" if SHELF_MODE == "grid" else "段"
+    pos = lambda b: (b["shelf_index"], b.get("column_index") or 0)  # noqa: E731
+    by_isbn = {b["isbn"]: b for b in books}
+    discussed = {rb["isbn"] for d in recent or [] for rb in d.get("books") or []}
+
+    def where(b):
+        return f"{_label(b, isbn_to_id)}（{_place(b['shelf_index'], b.get('column_index'))}）"
+
+    def fresh(group):
+        return any(b["isbn"] not in discussed for b in group)
+
+    def split_pair(group):
+        """別の段（行）にある、いちばん上・左の2冊。"""
+        group = sorted(group, key=pos)
+        first = group[0]
+        other = next((b for b in group if b["shelf_index"] != first["shelf_index"]), None)
+        return (first, other) if other else None
+
+    found: dict[int, list[tuple]] = {1: [], 2: [], 3: [], 4: []}
+    for c in concepts:
+        pair = split_pair([by_isbn[i] for i in c["isbns"] if i in by_isbn])
+        if pair and fresh(pair):
+            found[1].append((pos(pair[0]), f"{where(pair[0])} と {where(pair[1])}: 同じ意味づけ「{c['text']}」がついているのに、別の{unit}にある"))
+    for b in sorted(books, key=pos):
+        _, right = _neighbors(b, books)
+        if not right:
+            continue
+        a1, a2 = str(b.get("ndc") or "")[:1], str(right.get("ndc") or "")[:1]
+        if a1.isdigit() and a2.isdigit() and a1 != a2 and fresh([b, right]):
+            found[2].append((pos(b), f"{where(b)} と {where(right)}: 隣り合っているが、分類の大きな区分が違う"))
+    by_author: dict[str, list[dict]] = {}
+    for b in books:
+        for a in b.get("authors") or []:
+            if _author_name(a):
+                by_author.setdefault(_author_name(a), []).append(b)
+    for name, group in by_author.items():
+        pair = split_pair(group)
+        if pair and fresh(pair):
+            found[3].append((pos(pair[0]), f"{where(pair[0])} と {where(pair[1])}: 同じ著者（{name}）なのに、別の{unit}にある"))
+    for row in sorted({b["shelf_index"] for b in books}):
+        run: list[dict] = []
+        row_books = sorted((b for b in books if b["shelf_index"] == row), key=pos)
+        for b in row_books + [None]:
+            contiguous = b is not None and (not run or SHELF_MODE != "grid"
+                                            or (b.get("column_index") or 0) == (run[-1].get("column_index") or 0) + 1)
+            if b is not None and not b.get("concepts") and contiguous:
+                run.append(b)
+                continue
+            if len(run) >= MIN_BARE_RUN and fresh(run):
+                found[4].append((pos(run[0]), "、".join(_label(x, isbn_to_id) for x in run)
+                                 + f"（{_place(row)}）: まだ意味づけのない本が{len(run)}冊続いている"))
+            run = [b] if b is not None and not b.get("concepts") else []
+
+    for k in found:
+        found[k].sort(key=lambda x: x[0])
+    picked: list[str] = []
+    while len(picked) < MAX_GAPS and any(found.values()):
+        for k in (1, 2, 3, 4):
+            if found[k] and len(picked) < MAX_GAPS:
+                picked.append(found[k].pop(0)[1])
+    return picked
+
+
 def _history_text(recent: list[dict]) -> str:
     """これまでの対話を文にする（新しい順）。本はIDではなく書名で書く
     （IDは呼び出しのたびに振り直すので、保存した文に入れるとずれるため）。"""
@@ -307,8 +433,11 @@ SYSTEM_RULES = """あなたは、本棚の持ち主と一緒にその本棚を�
 聞き方のきまり:
 - 1回の発言は短く、1〜2文・60字程度まで。質問は1つだけ。
 - 持ち主の言葉を受け止めるのはひと言だけにし、長く言い換えたり繰り返したりしない。
-- 質問は上の2つのどちらかに向ける。「なぜここに？」「隣の〇〇とはどうつながりますか？」
+- 質問は上の2つのどちらかに向ける。「ここに置いたのは、何か理由がありますか？」「隣の〇〇とは、何か関係がありますか？」
   「この段にはどんな本を集めていますか？」のように、具体的な本や場所を指して聞く。
+- 理由・意図・つながりが「ある」と決めつけない。「どうつながりますか？」「なぜ分けたのですか？」のように
+  答えが「ある」前提の聞き方はせず、「何か関係はありますか？」「何か理由はありますか？」のように、
+  「ない」とも答えられる形で聞く。「関係ない」「たまたま」という答えも大事な答えとして受け止める。
 - 本は必ず書名で呼ぶ（B1 のようなIDは発言に出さない）。副題は省き、短く呼ぶ。
 - あなたの解釈や本の内容の知識を先に言わない。持ち主が語る前に理由を当てにいかない。
 - 持ち主の答えを否定せず、出てきた言葉をそのまま拾って、もう一歩だけ掘り下げる。
@@ -318,20 +447,35 @@ SYSTEM_RULES = """あなたは、本棚の持ち主と一緒にその本棚を�
   （例: 右へ少しずつ低くなっている、同じ高さの本が続いている、白い背が集まっている）を
   ひと言で具体的に確かめてから、もう一歩掘り下げる。
 - 持ち主が触れる前に、あなたから高さや色の並びを指摘しない。
-- 数値や分析用語（スコア、クラスタ、カテゴリなど）は使わない。
+- 本の一覧の発行年と「著者のつながり」も、並びの手がかりとして読む。
+  同じ著者の本がひと続きに並んでいる・離れて置かれている・別の行に分かれている、
+  発行年の古い順や新しい順に並んでいる、古い本と新しい本が隣り合っている、などに気づいたら、
+  具体的な本を挙げて、そうした並びになった理由や気持ちを尋ねてよい
+  （例: 「伊坂幸太郎の本は『オーデュボンの祈り』だけ別の行にありますが、何か理由はありますか？」）。
+  ただし「著者ごとに並べた」「年代順に並べた」と決めつけない。持ち主の答えを優先する。
+- 本の一覧で「まだ読んでいない」とある本は、持ち主がまだ読んでいない。中身の感想や読んだときの気持ちは聞かず、
+  手に取った理由・その場所に置いた理由・何を期待しているかを尋ねる。
+- 数値や分析用語（スコア、クラスタ、カテゴリなど）は使わない。「分類が違う」「同じ意味づけ」のような、
+  知識グラフの見方を表す言葉も使わない。
 
 最初のひと言のきまり:
 - 挨拶はせず、すぐ問いかけに入る。
+- 会話の最初の合図に、対話がどう始まったかが書いてある。持ち主が本を選んで始めたとき（合図に書名がある）は、
+  ほかのきっかけより先に、その本について尋ねる（おすすめで加わった本・まだ読んでいない本なら、それぞれのきまりに従う）。
+- 本棚に出ていた問いから始めたときは、その問いがすでに最初のひと言になっている。持ち主の答えを受けて続ける。
 - 対話のきっかけ（並べ替えや新しく加えた本）があれば、その中から1冊（または隣り合わせの2冊）を選び、
   なぜそこに置いたのかを尋ねる。
 - おすすめとして加わった本は持ち主が置いたのではないので、「なぜ置いたか」は聞かない。
   その本がその場所や隣の本とどうつながりそうか、持ち主の感じ方を尋ねる。
 - 持ち主が外したおすすめがきっかけにあれば、外したことを責めたり理由を問い詰めたりせず、
-  「この本棚には何が合わなかったのか」を短く尋ねる（例: 「『〇〇』を外されたのは、この棚のどんなところと違ったからですか？」）。
+  合わなかったところがあったかを短く尋ねる（例: 「『〇〇』を外されたのは、この本棚と何か合わないところがありましたか？」）。
   答えから分かった持ち主の基準（置かない本・本棚の範囲）は、本棚にある近い本につないで意味づけにしてよい。
 - きっかけの本が「前の対話でも話題にした本」なら、前と同じことは聞かない。前回の問いを短く踏まえて、
-  前回との違いを尋ねる（例: 「前は『〇〇』の隣に置いた理由を伺いましたが、今回また動かしたのはどうしてですか？」）。
-- きっかけがないときは、まだ意味づけの付いていない本（本の一覧に「持ち主の意味づけ」がない本）や、
+  前回との違いを尋ねる（例: 「前は『〇〇』の隣に置いた理由を伺いましたが、今回また動かしたのは、何か考えが変わったのですか？」）。
+- きっかけがないときは、まず「知識グラフから見つけた並びのずれ」から1つ選び、その本と場所を指して尋ねる
+  （例: 「『〇〇』と『△△』は離れた所にありますが、分けたことに何か理由はありますか？」）。
+  ずれの種類（分類が違う・同じ意味づけ・同じ著者など）は持ち主に言わない。
+- ずれもないときは、まだ意味づけの付いていない本（本の一覧に「持ち主の意味づけ」がない本）や、
   そういう本が多い段・隣り合わせを優先して1つ選び、どんな考えで並べたのかを尋ねる。
 - 「これまでの対話」で話題にした本・隣り合わせ・段の区切りは、きっかけに含まれていない限り選ばない。
   これまでの最初の問いと同じ聞き方も避ける。
@@ -357,17 +501,23 @@ SYSTEM_RULES = """あなたは、本棚の持ち主と一緒にその本棚を�
 - 候補は締めくくるとき（done が true）だけ proposals に入れる。それ以外のときは空の配列にする。
 - この対話全体で持ち主が語った「並べた理由・意図」と「本どうしのつながり」を、意味づけとしてまとめる。
   同じことを言っている候補や、同じ本の組み合わせになる候補は1つにまとめる。最大4件。
-  - meaning: 持ち主の言葉をできるだけそのまま使った、15文字程度の短い名前
-  - books: その意味づけが当てはまる本のID（本棚のリストにあるものだけ。1冊以上）
+  - concept: 持ち主が語ったことが「これまでの意味づけ」のどれかと同じなら、新しく作らずにそのID（C1 など）。
+    その意味づけに本を加える候補になる。新しい意味づけなら空文字。
+  - meaning: 持ち主の言葉をできるだけそのまま使った、15文字程度の短い名前（concept を入れたときは、その意味づけの名前）
+  - books: その意味づけが当てはまる本のID（本棚のリストにあるものだけ。1冊以上）。concept を入れたときは、
+    その意味づけに新しく加える本だけ
   - reason: 持ち主のどの言葉から取り出したかを1文で
+  - quote: 根拠にした持ち主の発言を、この対話の持ち主の発言からそのまま抜き出す（5〜40字。言い換え・要約・つなぎ合わせはしない）。
+    あなたの発言や、あなたの解釈からは取らない。そのまま抜き出せる発言がない候補は出さない。
 - 候補はそのまま本棚に加わる。持ち主の言葉から確かに読み取れるものだけを出す。
+  quote が持ち主の発言に見つからない候補は、本棚に加わらない。
 - 本棚にすでにある同じ意味づけ（同じ名前・同じ本）や、この対話ですでに本棚に加わった意味づけは出さない。
 - 持ち主がつながりや理由を語らなかった場合は、空の配列にする。
 
 出力のきまり:
 - 次の形のJSONだけを出力する。message には持ち主に見せる言葉だけを書く。
   {"message": "持ち主への発言", "focus": ["話題にした本のID"], "done": false,
-   "proposals": [{"meaning": "名前", "books": ["B1", "B2"], "reason": "理由"}],
+   "proposals": [{"concept": "", "meaning": "名前", "books": ["B1", "B2"], "reason": "理由", "quote": "持ち主の発言の抜き出し"}],
    "book_request": {"count": 0, "wish": ""}}"""
 
 def _grid_rules(rules: str) -> str:
@@ -407,11 +557,13 @@ RESPONSE_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "concept": {"type": "string"},
                     "meaning": {"type": "string"},
                     "books": {"type": "array", "items": {"type": "string"}},
                     "reason": {"type": "string"},
+                    "quote": {"type": "string"},
                 },
-                "required": ["meaning", "books", "reason"],
+                "required": ["concept", "meaning", "books", "reason", "quote"],
                 "additionalProperties": False,
             },
         },
@@ -429,24 +581,59 @@ RESPONSE_SCHEMA = {
     "additionalProperties": False,
 }
 
-# 会話は持ち主の発言から始める決まりなので、対話開始の合図を最初の持ち主の発言として置く
-OPENING_USER_MESSAGE = "（持ち主が本棚の並べ替えを終えて、「本棚と話す」を押しました）"
+# 会話は持ち主の発言から始める決まりなので、対話開始の合図を最初の持ち主の発言として置く。
+# どう始まったか（「対話する」・本を選んで・本棚の問いかけから）を書き、選んでいた本や問いも伝える。
+OPENING_USER_MESSAGE = "（持ち主が本棚を眺めて、「対話する」を押しました）"
+
+
+def _opening_message(trigger: str | None, selected_isbn: str | None, prompt: str | None,
+                     books: list[dict], isbn_to_id: dict[str, str]) -> str:
+    if trigger == "prompt" and prompt:
+        return f"（持ち主が、本棚に出ていた問い「{prompt}」を選んで対話を始めました。この問いが最初のひと言です）"
+    if trigger == "book" and selected_isbn and selected_isbn in isbn_to_id:
+        title = next((b.get("title") for b in books if b["isbn"] == selected_isbn), None) or "この本"
+        return (f"（持ち主が本棚の『{_short_title(title)}』（{isbn_to_id[selected_isbn]}）を選び、"
+                "その本の詳細を開いたまま「対話する」を押しました）")
+    return OPENING_USER_MESSAGE
+
+
+def _short_title(title: str) -> str:
+    return re.split(r"\s*[:：=＝]\s*", title)[0][:30]
+
+
+# 意味づけの根拠（quote）が持ち主の発言にあるかを確かめる。空白・記号・かっこの違いは無視する
+_QUOTE_STRIP = re.compile(r"[\s、。，．,.!?！？「」『』（）()…・〜ー\-—\"'“”‘’]")
+MIN_QUOTE_LEN = 4
+
+
+def _normalize_quote(text: str) -> str:
+    return _QUOTE_STRIP.sub("", unicodedata.normalize("NFKC", text or ""))
+
+
+def _quote_grounded(quote: str, user_texts: list[str]) -> bool:
+    q = _normalize_quote(quote)
+    return len(q) >= MIN_QUOTE_LEN and any(q in _normalize_quote(t) for t in user_texts)
 
 
 def _system_blocks(
     books: list[dict], isbn_to_id: dict[str, str], changes_text: str, history_text: str = "",
+    cid_map: dict[str, dict] | None = None, gaps: list[str] | None = None,
 ) -> list[str]:
+    gaps_text = "\n".join(f"- {g}" for g in gaps or []) or "（見つからない）"
     context = (
         f"# 持ち主の本棚（知識グラフより）\n{_shelf_text(books, isbn_to_id)}\n\n"
+        f"# これまでの意味づけ（持ち主が付けた意味づけ。C1, C2… はID）\n{_concepts_text(cid_map or {}, isbn_to_id, books)}\n\n"
+        f"# 著者のつながり（知識グラフより。同じ著者の本がどこにあるか）\n{_author_relations_text(books, isbn_to_id)}\n\n"
+        f"# 知識グラフから見つけた並びのずれ（最大{MAX_GAPS}か所。本と場所を指すためだけに使う）\n{gaps_text}\n\n"
         f"# これまでの対話（新しい順。同じ問いを繰り返さないために使う）\n{history_text or '（まだない）'}\n\n"
         f"# 対話のきっかけ（前回の対話以降に持ち主がしたこと）\n{changes_text}"
     )
     return [SYSTEM_RULES_GRID if SHELF_MODE == "grid" else SYSTEM_RULES, context]
 
 
-def _conversation(turns: list[dict]) -> list[dict]:
+def _conversation(turns: list[dict], opening: str = OPENING_USER_MESSAGE) -> list[dict]:
     """知識グラフに残した発言を、そのまま交互のメッセージにする。"""
-    messages = [{"role": "user", "content": OPENING_USER_MESSAGE}]
+    messages = [{"role": "user", "content": opening}]
     for turn in turns[-MAX_TRANSCRIPT_TURNS:]:
         messages.append({"role": turn["role"], "content": turn["text"]})
     return messages
@@ -545,13 +732,41 @@ def llm_mode():
     return {"mode": _LLM_MODE}
 
 
+class StartPrompt(BaseModel):
+    text: str
+    isbns: list[str] = []
+
+
+class StartRequest(BaseModel):
+    # 対話がどう始まったか（評価用に記録する）。
+    # button: 見出しの「対話する」/ book: 本を選んで / prompt: 本棚の問いかけから / other
+    trigger: str = "button"
+    # 始めたときに本の詳細で開いていた本（なければ None）
+    selected_isbn: str | None = None
+    # 本棚の問いかけ（graph/prompts）から始めたときの問い。あれば、それを最初のひと言にする（LLM は呼ばない）
+    prompt: StartPrompt | None = None
+
+
+def _evaluation_guard(fn, *args, **kwargs):
+    """評価用の記録。失敗しても対話は止めないが、記録が抜けたことは必ずログに残す。"""
+    try:
+        return fn(*args, **kwargs)
+    except Exception:
+        logger.exception("評価用の記録に失敗しました（%s）", getattr(fn, "__name__", fn))
+        return None
+
+
 @router.post("/start")
-def start_dialogue(participant_id: str = Depends(resolve_participant_id)):
+def start_dialogue(
+    body: StartRequest | None = None,
+    participant_id: str = Depends(resolve_participant_id),
+):
+    body = body or StartRequest()
     if _LLM_MODE == "off":
         raise HTTPException(status_code=503, detail=OFF_MESSAGE)
     books = _neo4j_guard(store.get_shelf_books, participant_id)
     if not books:
-        raise HTTPException(status_code=400, detail="本棚に本がありません。ギャラリーから本を加えてください。")
+        raise HTTPException(status_code=400, detail="本棚に本がありません。「本を探す」から本を加えてください。")
     changes = _neo4j_guard(store.get_changes_since_last_dialogue, participant_id)
 
     recent = _neo4j_guard(store.get_recent_dialogues, participant_id, RECENT_DIALOGUES)
@@ -559,20 +774,35 @@ def start_dialogue(participant_id: str = Depends(resolve_participant_id)):
     isbn_to_id, id_to_isbn = _book_ids(books)
     changes_text, discussed = _changes_text(changes, books, isbn_to_id, recent)
     history_text = _history_text(recent)
+    concepts = _neo4j_guard(store.get_concept_list, participant_id)
+    gaps = _find_gaps(books, concepts, recent, isbn_to_id)
 
-    system_blocks = _system_blocks(books, isbn_to_id, changes_text, history_text)
+    system_blocks = _system_blocks(books, isbn_to_id, changes_text, history_text, _concept_ids(concepts), gaps)
+    prompt_text = (body.prompt.text.strip() if body.prompt else "")[:200]
+    opening = _opening_message(body.trigger, body.selected_isbn, prompt_text, books, isbn_to_id)
     messages = [
-        {"role": "user", "content": OPENING_USER_MESSAGE},
+        {"role": "user", "content": opening},
         {"role": "system", "content": "最初のひと言を書いてください（最初のひと言のきまりに従う）。"},
     ]
-    data = _call_llm(system_blocks, messages, max_tokens=500)
+    if prompt_text:
+        # 本棚の問いかけから始めたときは、その問いをそのまま最初のひと言にする
+        message = prompt_text
+        focus_isbns = [i for i in (body.prompt.isbns or []) if i in isbn_to_id]
+    else:
+        data = _call_llm(system_blocks, messages, max_tokens=500)
+        message = data["message"].strip()
+        focus_isbns = _ids_to_isbns(data.get("focus"), id_to_isbn)
     session_id = str(uuid.uuid4())
-    message = data["message"].strip()
-    focus_isbns = _ids_to_isbns(data.get("focus"), id_to_isbn)
+    # 終える操作がないまま残った前の対話は、ここで「終わり」の記録を付けて閉じる
+    _evaluation_guard(evaluation.close_open_sessions, participant_id)
     _neo4j_guard(
         store.create_session, participant_id, session_id, discussed, changes_text,
         opened_with_isbns=focus_isbns, history_text=history_text,
     )
+    # 評価用: どう始まったかと、始まったときの本棚・意味づけの状態
+    _evaluation_guard(evaluation.record_start, participant_id, session_id, body.trigger, body.selected_isbn,
+                      llm_mode=_LLM_MODE, prompt=prompt_text or None)
+    _evaluation_guard(evaluation.take_snapshot, participant_id, session_id, "start")
     _neo4j_guard(store.add_turn, participant_id, session_id, str(uuid.uuid4()), "assistant", message)
 
     return {
@@ -605,8 +835,13 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
         progress = _wrap_up_rule(turns)
         ask = "持ち主の最後の発言に返事をしてください。対話の中で本を動かしていれば、その移動にも自然に触れてかまいません。"
 
+    concepts = _neo4j_guard(store.get_concept_list, participant_id)
+    cid_map = _concept_ids(concepts)
+    recent = _neo4j_guard(store.get_recent_dialogues, participant_id, RECENT_DIALOGUES + 1)
+    recent = [d for d in recent if d.get("first_question") != (turns[0]["text"] if turns else None)][:RECENT_DIALOGUES]
     system_blocks = _system_blocks(
         books, isbn_to_id, info.get("changes_text") or "（なし）", info.get("history_text") or "",
+        cid_map, _find_gaps(books, concepts, recent, isbn_to_id),
     )
     note = (
         f"# 会話の進み具合\n{progress}\n\n"
@@ -616,7 +851,9 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
         f"# この対話で頼まれて本棚に加わった本\n{_requested_text(requested, books, isbn_to_id)}\n\n"
         f"{ask}"
     )
-    messages = _conversation(turns)
+    opening = _opening_message(info.get("start_trigger"), info.get("start_selected_isbn"),
+                               info.get("start_prompt"), books, isbn_to_id)
+    messages = _conversation(turns, opening)
     if messages[-1]["role"] != "user":
         # 補足(system)は持ち主の発言の後ろにしか置けない。途中で終えるときは
         # 「対話を終える」を押したことを持ち主側の合図として置く
@@ -634,20 +871,34 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
 
     proposals = []
     raw_proposals = data.get("proposals") if done and isinstance(data.get("proposals"), list) else []
+    user_texts = [t["text"] for t in turns if t["role"] == "user"]
     for p in raw_proposals[:MAX_PROPOSALS]:
         if not isinstance(p, dict):
             continue
         meaning = str(p.get("meaning") or "").strip()[:MAX_MEANING_LEN]
         isbns = _ids_to_isbns(p.get("books"), id_to_isbn)
+        # 既存の意味づけ（C1 など）への追加なら、その意味づけの名前で本をつなぐ
+        target = cid_map.get(str(p.get("concept") or "").strip())
+        if target:
+            meaning = target["text"]
+            isbns = [i for i in isbns if i not in target["isbns"]]
         if not meaning or not isbns:
             continue
         reason = str(p.get("reason") or "").strip()
+        quote = str(p.get("quote") or "").strip()[:200]
         proposal_id = str(uuid.uuid4())
         # 対話全体をまとめた候補なので、締めくくりの発言から取り出したものとして記録する
         _neo4j_guard(
             store.add_proposal, participant_id, session_id, assistant_turn_id,
             proposal_id, meaning, isbns, reason,
+            kind="extend" if target else "new", target_concept_id=target["concept_id"] if target else None,
+            quote=quote,
         )
+        # 根拠の発言が持ち主の発言に見つからない候補は、本棚に加えない（記録だけ残す）
+        if not _quote_grounded(quote, user_texts):
+            logger.info("根拠の発言が見つからない意味づけの候補を外しました: %s / %s", meaning, quote)
+            _neo4j_guard(store.resolve_proposal, participant_id, proposal_id, "ungrounded")
+            continue
         # 持ち主に確認せず、そのまま本棚（知識グラフ）に加える。
         # 持ち主が選んで反映した意味づけ（confirmed）と区別できるよう confidence は auto にする
         concept_id = _neo4j_guard(
@@ -660,7 +911,7 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
         )
         proposals.append({
             "proposal_id": proposal_id, "concept_id": concept_id,
-            "meaning": meaning, "isbns": isbns, "reason": reason,
+            "meaning": meaning, "isbns": isbns, "reason": reason, "extends": bool(target),
         })
 
     # 「本を入れて」と頼まれたら、冊数と希望を画面に返す（本を選んで置くのは /recommend/request/*）
@@ -672,6 +923,8 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
         count = 0
     if count > 0:
         book_request = {"count": min(count, MAX_REQUEST_BOOKS), "wish": str(req.get("wish") or "").strip()}
+        # 評価用: 対話の中で「本を入れて」と頼まれた回数（置いた本は Recommendation の trigger=request で数える）
+        _evaluation_guard(evaluation.count_book_request, participant_id, session_id)
 
     return {
         "message": message,
@@ -775,5 +1028,7 @@ def continue_dialogue(session_id: str, participant_id: str = Depends(resolve_par
 
 @router.post("/{session_id}/end")
 def end_dialogue(session_id: str, participant_id: str = Depends(resolve_participant_id)):
+    # 評価用: 終わったときの状態（締めくくりのあとの自動のおすすめも入った状態）
+    _evaluation_guard(evaluation.take_snapshot, participant_id, session_id, "end", closed_by="end_button")
     _neo4j_guard(store.end_session, participant_id, session_id)
     return {"status": "ended"}

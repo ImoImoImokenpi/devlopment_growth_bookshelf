@@ -12,6 +12,7 @@ from graph.main_kg.neo4j_crud import (
 )
 from graph.dialogue.store import get_session_info as get_dialogue_session_info
 from graph.recommendation.store import normalize_recommended_for
+from graph.main_kg.reading import unread_cond
 from graph.recommendation.store import mark_removed_by_isbn as mark_recommendation_removed
 from graph.placement_analysis.profile import compute_and_save_placement_profile
 import logging
@@ -183,20 +184,23 @@ def fetch_bookshelf(
     # 前回の対話より後に加わった本（画面で「新」の印を付ける）。次の対話が始まると消える。
     # 対話をまだしていないうちは、それまでの追加は整理なので印を付けない（対話のきっかけと同じ決まり）。
     new_isbns: set[str] = set()
+    # まだ読んでいない本（graph/main_kg/reading.py。おすすめの根拠にしない）
+    unread_isbns: set[str] = set()
     # possessedSince（OWNS）は「今、実際に持っている本棚」を前提にした研究データ
     # なので、period="present" のときだけNeo4jから引く。「過去」の棚は仮の並びで
     # 実際の所有関係を表さないため、常に未設定（褪せ演出なし）として扱う。
     if period == PRESENT:
         with get_session() as session:
             result = session.run(
-                """
+                f"""
                 MATCH (b:Book) WHERE b.isbn IN $isbns
-                OPTIONAL MATCH (:Participant {participantId: $pid})-[own:OWNS]->(b)
-                OPTIONAL MATCH (s:DialogueSession {participantId: $pid})
+                OPTIONAL MATCH (:Participant {{participantId: $pid}})-[own:OWNS]->(b)
+                OPTIONAL MATCH (s:DialogueSession {{participantId: $pid}})
                 WITH b, own, max(s.startedAt) AS since
                 RETURN b.isbn AS isbn, b.title AS title, toString(own.possessedSince) AS possessed_since,
                        own.addedBy AS added_by, own.recommendedFor AS recommended_for,
-                       since IS NOT NULL AND own.addedAt > since AS is_new
+                       since IS NOT NULL AND own.addedAt > since AS is_new,
+                       own IS NOT NULL AND {unread_cond('own')} AS unread
                 """,
                 isbns=list(layout_map.keys()),
                 pid=participant_id,
@@ -208,6 +212,8 @@ def fetch_bookshelf(
                     recommended_map[r["isbn"]] = normalize_recommended_for(r["recommended_for"])
                 if r["is_new"]:
                     new_isbns.add(r["isbn"])
+                if r["unread"]:
+                    unread_isbns.add(r["isbn"])
 
     reg_books = db.query(RegisteredBook).filter(RegisteredBook.isbn.in_(list(layout_map.keys()))).all()
     # period="past" ではNeo4jを引かないので、タイトルはRegisteredBook（登録時に
@@ -248,6 +254,7 @@ def fetch_bookshelf(
             "recommended":     l.isbn in recommended_map,
             "recommended_for": recommended_map.get(l.isbn),
             "is_new":          l.isbn in new_isbns,
+            "unread":          l.isbn in unread_isbns,
         })
 
     return {
@@ -261,7 +268,13 @@ def _run_placement_analysis_sync(participant_id: str) -> None:
     """配置完了イベントを受けて本棚の物理配置分析（高さ・色・著者・ジャンル×配置・
     孤立本・デザイン根拠）を再計算する（バックグラウンド実行）。
     update_shelf_layout_chain がすでにSHELF_NEXT/ShelfPositionをNeo4jへ反映済みの
-    前提で動くため、この関数の直前で呼ぶこと。失敗しても本棚の保存自体は無関係。"""
+    前提で動くため、この関数の直前で呼ぶこと。失敗しても本棚の保存自体は無関係。
+
+    グリッドの本棚では計算しない。指標の多く（高さ・色・本の間隔）は背表紙の本棚の
+    見た目を前提にしていて、グリッドでは意味をなさないうえ、結果はアプリのどこでも使っていない
+    （読むのは研究用の scripts/kg_to_text.py だけ）。背表紙の本棚に戻せば、また計算する。"""
+    if SHELF_MODE == "grid":
+        return
     try:
         compute_and_save_placement_profile(participant_id)
     except Exception as e:
@@ -383,11 +396,14 @@ def remove_book_from_shelf(
         ShelfLayout.period == PRESENT,
         ShelfLayout.isbn == isbn,
     ).count()
-    if remaining == 0:
-        remove_book_ownership(isbn, participant_id=participant_id)
-        # おすすめで加わった本なら、受け入れられなかった記録として残す（次のおすすめと対話に生かす）
-        try:
+    try:
+        if remaining == 0:
+            remove_book_ownership(isbn, participant_id=participant_id)
+            # おすすめで加わった本なら、受け入れられなかった記録として残す（次のおすすめと対話に生かす）
             mark_recommendation_removed(participant_id, isbn)
-        except Exception as e:
-            logger.warning("外したおすすめを記録できませんでした: %s", e)
+        # 外したあとの並び（隣どうし）を知識グラフに写す
+        _sync_chain_from_db(db, participant_id)
+    except Exception as e:
+        # SQLite からは外れているので、知識グラフに残った分は次の本棚の読み込み（reconcile）で直る
+        logger.warning("本を外したことを知識グラフに反映できませんでした isbn=%s: %s", isbn, e)
     return {"status": "deleted", "isbn": isbn}

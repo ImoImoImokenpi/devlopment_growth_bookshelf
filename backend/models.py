@@ -144,3 +144,5 @@ class Bookshelf(Base):
     name = Column(String, nullable=False)
     sort_order = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    # 試し用の本棚（操作の練習・動作確認）。ここでの対話は評価の書き出しから外す
+    is_trial = Column(Boolean, nullable=False, default=False)

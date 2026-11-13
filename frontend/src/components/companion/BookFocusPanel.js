@@ -8,13 +8,22 @@ import { useCallback, useContext, useEffect, useState } from "react";
 import { NDC_L1 } from "../../utils/ndc";
 import { useShelfWorkspace } from "../../context/ShelfWorkspaceContext";
 import { MyBookshelfContext } from "../../context/MyBookshelfContext";
-import { useShelves } from "../../context/ShelvesContext";
 
 const API = "http://localhost:8000";
 const DESCRIPTION_PREVIEW_CHARS = 120;
 
 export default function BookFocusPanel() {
-  const { focusIsbn, setFocusIsbn, refreshGrowth } = useShelfWorkspace();
+  const {
+    focusIsbn, setFocusIsbn, refreshGrowth,
+    connections, showConnections, clearConnections,
+  } = useShelfWorkspace();
+  const connectionsOn = !!connections;
+
+  // つながりを表示中に別の本を開いたら、その本のつながりに切り替える。詳細を閉じたら消す
+  useEffect(() => {
+    if (!focusIsbn) { clearConnections(); return; }
+    if (connectionsOn && connections.isbn !== focusIsbn) showConnections(focusIsbn);
+  }, [focusIsbn]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [book, setBook] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -30,6 +39,11 @@ export default function BookFocusPanel() {
   const [impression, setImpression] = useState("");
   // 意味づけからのおすすめで加わった本なら、その記録（意味づけ・理由・置き場所）
   const [recommendation, setRecommendation] = useState(null);
+  // 本の概要（LLMが書誌の内容紹介文からまとめたもの。持ち主の意味づけとは別に持つ）
+  const [summary, setSummary] = useState(null);
+  // 読んだ（"read"）・まだ読んでいない（"unread"）。まだ読んでいない本はおすすめの根拠にしない
+  const [readStatus, setReadStatus] = useState(null);
+  const { fetchBookshelf } = useContext(MyBookshelfContext);
   const [isSaving, setIsSaving] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
 
@@ -52,6 +66,8 @@ export default function BookFocusPanel() {
     setIsSaved(false);
     setImpression("");
     setRecommendation(null);
+    setSummary(null);
+    setReadStatus(null);
     setLoading(true);
     fetchBook().finally(() => setLoading(false));
 
@@ -62,6 +78,8 @@ export default function BookFocusPanel() {
         if (cancelled) return;
         setImpression(basic?.impression || "");
         setRecommendation(basic?.recommendation || null);
+        setSummary(basic?.summary || null);
+        setReadStatus(basic?.read_status || null);
       })
       .catch(err => console.error(err));
     return () => { cancelled = true; };
@@ -110,6 +128,23 @@ export default function BookFocusPanel() {
       setBusy(false);
     }
   }, [focusIsbn, fetchBook]);
+
+  const changeReadStatus = useCallback(async (status) => {
+    const before = readStatus;
+    setReadStatus(status);
+    try {
+      const res = await fetch(`${API}/knowledge_graph/book/${focusIsbn}/read-status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      if (!res.ok) throw new Error("読んだかどうかを保存できませんでした");
+      fetchBookshelf(); // 本棚の「未読」の印を更新する
+    } catch (err) {
+      setReadStatus(before);
+      setError(err.message);
+    }
+  }, [focusIsbn, readStatus, fetchBookshelf]);
 
   const saveImpression = useCallback(async () => {
     setIsSaving(true);
@@ -170,10 +205,36 @@ export default function BookFocusPanel() {
             <div style={s.titleBlock}>
               <div style={s.title}>{book.title || "（書名不明）"}</div>
               {book.authors?.length > 0 && <div style={s.authors}>{book.authors.join("、")}</div>}
+              <button
+                style={{ ...s.connBtn, ...(connectionsOn ? s.connBtnOn : {}) }}
+                onClick={() => (connectionsOn ? clearConnections() : showConnections(focusIsbn))}
+                title="知識グラフの上でこの本とつながっている本を、本棚の上に線で示します"
+              >
+                {connectionsOn ? "つながりを閉じる" : "つながりを棚で見る"}
+              </button>
             </div>
           </div>
 
+          {readStatus && (
+            <div style={s.readRow}>
+              <div style={s.readSeg} role="group" aria-label="読んだかどうか">
+                {[["read", "読んだ"], ["unread", "まだ読んでいない"]].map(([v, label]) => (
+                  <button
+                    key={v}
+                    style={{ ...s.readBtn, ...(readStatus === v ? s.readBtnOn : {}) }}
+                    onClick={() => readStatus !== v && changeReadStatus(v)}
+                    aria-pressed={readStatus === v}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {readStatus === "unread" && <div style={s.readHint}>まだ読んでいない本は、おすすめの手がかりにしません</div>}
+            </div>
+          )}
+
           {recommendation && <RecommendationNote rec={recommendation} />}
+          {summary && <SummaryNote summary={summary} />}
 
           <dl style={s.rows}>
             <Row label="出版社">{book.publisher || "—"}</Row>
@@ -252,62 +313,46 @@ export default function BookFocusPanel() {
             </button>
           </div>
 
-          <MoveToShelf isbn={focusIsbn} title={book.title} onMoved={() => setFocusIsbn(null)} />
         </div>
       )}
     </div>
   );
 }
 
-// この本を別の本棚へ移す（本は1冊につきどれか1つの本棚に置く）。
-// 移した先の本棚では新しく加わった本として扱い、この本棚の意味づけ・対話はこの本棚に残る。
-function MoveToShelf({ isbn, title, onMoved }) {
-  const { shelves, activeScopeId, moveBookToShelf } = useShelves();
-  const { fetchBookshelf } = useContext(MyBookshelfContext);
-  const { flushLayoutSync } = useShelfWorkspace();
-  const others = shelves.filter(sh => sh.scope_id !== activeScopeId);
-  const [toId, setToId] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-
-  if (!others.length) return null;
-
-  const move = async () => {
-    const target = others.find(sh => String(sh.id) === String(toId));
-    if (!target || busy) return;
-    const ok = window.confirm(
-      `『${title || "この本"}』を「${target.name}」へ移します。
-` +
-      "この本棚で付けた意味づけや対話の記録は、この本棚に残ります。よろしいですか？"
-    );
-    if (!ok) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await flushLayoutSync(); // まだ保存していない並べ替えを先に保存する
-      await moveBookToShelf(isbn, target.id);
-      await fetchBookshelf();
-      onMoved();
-    } catch (err) {
-      setError(err.message);
-      setBusy(false);
-    }
-  };
-
+// 本の概要。自動でまとめたものだと分かるように、持ち主の意味づけ・感想とは見た目を分ける
+function SummaryNote({ summary }) {
+  const from = {
+    bibliographic: "書誌の内容紹介", openbd: "openBD の内容紹介", google_books: "Google Books の内容紹介",
+    web_search: "ウェブ検索で見つけた紹介ページ",
+  }[summary.source];
   return (
-    <>
-      <div style={s.sectionTitle}>別の本棚へ移す</div>
-      <div style={s.moveRow}>
-        <select style={s.moveSelect} value={toId} onChange={e => setToId(e.target.value)}>
-          <option value="">移す先の本棚を選ぶ</option>
-          {others.map(sh => <option key={sh.id} value={sh.id}>{sh.name}（{sh.book_count}冊）</option>)}
-        </select>
-        <button style={{ ...s.saveBtn, ...(!toId || busy ? { opacity: 0.5 } : {}) }} onClick={move} disabled={!toId || busy}>
-          {busy ? "移しています…" : "移す"}
-        </button>
+    <div style={s.summary}>
+      <div style={s.summaryHead}>
+        概要<span style={s.summaryAuto}>自動でまとめたもの</span>
       </div>
-      {error && <div style={s.statusError}>{error}</div>}
-    </>
+      {summary.insufficient ? (
+        <div style={s.summaryEmpty}>内容紹介の情報が足りず、まとめられませんでした。</div>
+      ) : (
+        <>
+          <div style={s.summaryText}>{summary.summary}</div>
+          {summary.keywords?.length > 0 && (
+            <div style={s.summaryKeywords}>
+              {summary.keywords.map(k => <span key={k} style={s.summaryKeyword}>{k}</span>)}
+            </div>
+          )}
+        </>
+      )}
+      {from && <div style={s.summaryFrom}>{from}からまとめました</div>}
+      {summary.source_urls?.length > 0 && (
+        <div style={s.summaryFrom}>
+          {summary.source_urls.map((u, i) => {
+            let host = u;
+            try { host = new URL(u).hostname; } catch { /* URLとして読めなければそのまま出す */ }
+            return <a key={u} href={u} target="_blank" rel="noreferrer" style={s.summaryLink}>{i > 0 ? "・" : ""}{host}</a>;
+          })}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -347,6 +392,20 @@ function Row({ label, children }) {
 }
 
 const s = {
+  summary: {
+    margin: "12px 0 4px", padding: "10px 12px", borderRadius: 10,
+    background: "#f6f7f9", border: "1px solid #e6e9ee",
+  },
+  summaryHead: { fontSize: 12, fontWeight: 700, color: "#5a6270", display: "flex", alignItems: "center", gap: 8 },
+  summaryAuto: {
+    fontSize: 10.5, fontWeight: 600, color: "#7d8695", background: "#e9ecf1", borderRadius: 999, padding: "1px 8px",
+  },
+  summaryText: { fontSize: 12.5, color: "#3a3f48", lineHeight: 1.7, marginTop: 6 },
+  summaryEmpty: { fontSize: 12, color: "#8a919c", marginTop: 6 },
+  summaryKeywords: { display: "flex", flexWrap: "wrap", gap: 4, marginTop: 8 },
+  summaryKeyword: { fontSize: 11, color: "#4f5a6a", background: "#fff", border: "1px solid #dfe3ea", borderRadius: 999, padding: "1px 8px" },
+  summaryFrom: { fontSize: 10.5, color: "#9aa1ac", marginTop: 6 },
+  summaryLink: { color: "#7d8695", textDecoration: "underline" },
   // 右ペイン全体が1つのスクロールになっている（CompanionPanel を参照）
   wrap: { background: "#fff", flexShrink: 0 },
   head: { display: "flex", justifyContent: "flex-end", padding: "12px 14px 0" },
@@ -370,6 +429,19 @@ const s = {
   titleBlock: { minWidth: 0, paddingTop: 2 },
   title: { fontFamily: "serif", fontSize: 17, fontWeight: 700, color: "#2a1f0e", lineHeight: 1.5 },
   authors: { fontSize: 13, color: "#6b5c47", marginTop: 6, lineHeight: 1.6 },
+  connBtn: {
+    marginTop: 12, padding: "6px 14px", borderRadius: 999, border: "1px solid #e8b57a",
+    background: "#fff7ec", color: "#a8622a", fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+  },
+  connBtnOn: { background: "#ff9d3d", borderColor: "#ff9d3d", color: "#fff" },
+  readRow: { margin: "0 0 14px" },
+  readSeg: { display: "inline-flex", borderRadius: 999, background: "#f2ede0", padding: 3, gap: 2 },
+  readBtn: {
+    padding: "5px 14px", borderRadius: 999, border: "none", background: "transparent",
+    color: "#8a7a62", fontSize: 12.5, fontWeight: 600, cursor: "pointer", fontFamily: "inherit",
+  },
+  readBtnOn: { background: "#fff", color: "#4a3728", boxShadow: "0 1px 3px rgba(60,40,10,0.18)" },
+  readHint: { fontSize: 11.5, color: "#9a8b76", marginTop: 6 },
 
   rec: {
     margin: "0 0 16px", padding: "10px 12px", borderRadius: 8,
@@ -423,11 +495,6 @@ const s = {
   textarea: {
     width: "100%", minHeight: 72, padding: 10, borderRadius: 8, border: "1px solid #e5ded0",
     fontSize: 13.5, lineHeight: 1.7, fontFamily: "inherit", resize: "vertical", boxSizing: "border-box",
-  },
-  moveRow: { display: "flex", gap: 8, alignItems: "center" },
-  moveSelect: {
-    flex: 1, minWidth: 0, padding: "7px 8px", borderRadius: 8, border: "1px solid #e0d8c0",
-    fontSize: 12.5, fontFamily: "inherit", background: "#fff", color: "#4a3728",
   },
   saveRow: { display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 10, marginTop: 8 },
   savedHint: { fontSize: 12, color: "#7ab893" },

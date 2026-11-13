@@ -27,7 +27,9 @@ LLMには知識グラフから読んだ次の材料を渡す（組み立ては r
 """
 from __future__ import annotations
 
+from graph.main_kg.authors import AUTHOR_NAMES
 from graph.main_kg.neo4j_driver import get_session
+from graph.main_kg.reading import unread_cond
 from graph.recommendation.store import normalize_recommended_for
 
 MAX_CHANGED_BOOKS = 8
@@ -37,17 +39,19 @@ def get_shelf_books(participant_id: str) -> list[dict]:
     """今の本棚にある本を、段→左からの順に返す。"""
     with get_session() as session:
         result = session.run(
-            """
-            MATCH (:Participant {participantId: $pid})-[:OWNS]->(b:Book)
-                  <-[:LOCATES]-(pos:ShelfPosition {participantId: $pid})
-            OPTIONAL MATCH (b)-[:WRITTEN_BY]->(a:Author)
-            WITH b, pos, collect(DISTINCT a.name) AS authors
-            OPTIONAL MATCH (b)-[:HAS_THEME {participantId: $pid}]->(t:Theme {participantId: $pid})
-            WITH b, pos, authors, collect(DISTINCT t.name) AS themes
-            OPTIONAL MATCH (b)-[:CONCEPT {participantId: $pid}]->(c:Concept {participantId: $pid})
-            WITH b, pos, authors, themes, collect(DISTINCT c.text) AS concepts
-            RETURN b.isbn AS isbn, b.title AS title,
-                   b.height_mm AS height_mm, b.spine_color AS spine_color,
+            f"""
+            MATCH (:Participant {{participantId: $pid}})-[own:OWNS]->(b:Book)
+                  <-[:LOCATES]-(pos:ShelfPosition {{participantId: $pid}})
+            WITH b, pos, {unread_cond('own')} AS unread
+            WITH b, pos, unread, {AUTHOR_NAMES} AS authors
+            OPTIONAL MATCH (b)-[:HAS_THEME {{participantId: $pid}}]->(t:Theme {{participantId: $pid}})
+            WITH b, pos, unread, authors, collect(DISTINCT t.name) AS themes
+            OPTIONAL MATCH (b)-[:CONCEPT {{participantId: $pid}}]->(c:Concept {{participantId: $pid}})
+            WITH b, pos, unread, authors, themes, collect(DISTINCT c.text) AS concepts
+            OPTIONAL MATCH (b)-[:CLASSIFIED_AS]->(n:NDC)
+            WITH b, pos, unread, authors, themes, concepts, head(collect(n.code)) AS ndc
+            RETURN b.isbn AS isbn, b.title AS title, ndc, unread,
+                   b.height_mm AS height_mm, b.spine_color AS spine_color, b.published_year AS published_year,
                    pos.shelfIndex AS shelf_index, pos.columnIndex AS column_index,
                    authors, themes, concepts
             ORDER BY shelf_index, column_index
@@ -254,6 +258,8 @@ def get_session_info(participant_id: str, session_id: str) -> dict | None:
             OPTIONAL MATCH (s)-[:DISCUSSED_BOOK]->(b:Book)
             RETURN s.status AS status, s.changesText AS changes_text,
                    coalesce(s.historyText, '') AS history_text,
+                   s.startTrigger AS start_trigger, s.startSelectedIsbn AS start_selected_isbn,
+                   s.startPrompt AS start_prompt,
                    collect(b.isbn) AS discussed_isbns
             """,
             pid=participant_id, sid=session_id,
@@ -313,7 +319,10 @@ def get_accepted_meanings(participant_id: str, session_id: str) -> list[dict]:
 def add_proposal(
     participant_id: str, session_id: str, turn_id: str,
     proposal_id: str, meaning: str, isbns: list[str], reason: str,
+    kind: str = "new", target_concept_id: str | None = None, quote: str | None = None,
 ) -> None:
+    """kind: new（新しい意味づけ）/ extend（既存の意味づけ target_concept_id に本を加える）。
+    quote: 根拠にした持ち主の発言（そのまま抜き出したもの）。"""
     with get_session() as session:
         session.run(
             """
@@ -321,7 +330,8 @@ def add_proposal(
             MATCH (t:DialogueTurn {turnId: $tid})
             CREATE (m:MeaningProposal {
                 proposalId: $prid, participantId: $pid,
-                text: $meaning, reason: $reason, isbns: $isbns,
+                text: $meaning, reason: $reason, quote: $quote, isbns: $isbns,
+                kind: $kind, targetConceptId: $target,
                 status: 'pending', createdAt: datetime()
             })
             MERGE (m)-[:PROPOSED_IN]->(s)
@@ -332,7 +342,7 @@ def add_proposal(
             MERGE (m)-[:SUGGESTS]->(b)
             """,
             pid=participant_id, sid=session_id, tid=turn_id, prid=proposal_id,
-            meaning=meaning, reason=reason, isbns=isbns,
+            meaning=meaning, reason=reason, isbns=isbns, kind=kind, target=target_concept_id, quote=quote,
         )
 
 
@@ -353,7 +363,8 @@ def resolve_proposal(
     final_text: str | None = None, final_isbns: list[str] | None = None,
     concept_id: str | None = None,
 ) -> None:
-    """提案の結果を記録する。status は accepted / rejected。
+    """提案の結果を記録する。status は accepted / rejected /
+    ungrounded（根拠にした発言が持ち主の発言に見つからず、本棚に加えなかった）。
     採用時はユーザーが直した文言・冊を final_* に残し、できた Concept へ BECAME を張る。"""
     with get_session() as session:
         session.run(
@@ -381,3 +392,21 @@ def end_session(participant_id: str, session_id: str) -> None:
             """,
             pid=participant_id, sid=session_id,
         )
+
+
+def get_concept_list(participant_id: str) -> list[dict]:
+    """持ち主の意味づけの一覧（古い順）と、つながっている本棚の本。
+    対話のLLMに C1, C2… のIDつきで渡し、既存の意味づけに本を加える候補を出せるようにする。
+    戻り値: [{concept_id, text, isbns}]"""
+    with get_session() as session:
+        result = session.run(
+            """
+            MATCH (:Participant {participantId: $pid})-[:OWNS]->(b:Book)
+                  -[:CONCEPT {participantId: $pid}]->(c:Concept {participantId: $pid})
+            WITH c, collect(DISTINCT b.isbn) AS isbns
+            RETURN c.conceptId AS concept_id, c.text AS text, isbns
+            ORDER BY c.createdAt, c.text
+            """,
+            pid=participant_id,
+        )
+        return [dict(r) for r in result]

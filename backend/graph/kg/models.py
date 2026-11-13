@@ -1,0 +1,370 @@
+"""知識グラフ（書誌層・配置層・意味づけ層・推薦）の入出力の型。
+
+ノードと関係は docs/knowledge_graph_schema.md の「確定スキーマ」と1対1に対応する。
+日時はすべて UTC の aware な datetime にそろえる（タイムゾーンのないものは受けない）。
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+from datetime import date, datetime, timezone
+from enum import Enum
+from typing import Annotated, Literal
+
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+
+
+def _to_utc(v: datetime) -> datetime:
+    return v.astimezone(timezone.utc)
+
+
+UtcDatetime = Annotated[AwareDatetime, AfterValidator(_to_utc)]
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=False, use_enum_values=True)
+
+
+# ============================================================ 列挙
+class Condition(str, Enum):
+    BASELINE = "baseline"
+    PROPOSED = "proposed"
+
+
+class Speaker(str, Enum):
+    USER = "user"
+    SYSTEM = "system"
+
+
+class MeaningKind(str, Enum):
+    CONNECTION = "connection"   # 本2冊・テーマ0
+    EVOCATION = "evocation"     # 本1冊・テーマ1
+    VALUE = "value"             # 本0冊・テーマ1
+
+
+class MeaningStatus(str, Enum):
+    PROPOSED = "proposed"
+    CONFIRMED = "confirmed"
+    REJECTED = "rejected"
+
+
+class ThemeKind(str, Enum):
+    PERIOD = "period"
+    EVENT = "event"
+    EMOTION = "emotion"
+    VALUE = "value"
+    TASTE = "taste"
+
+
+class RecommendationResponse(str, Enum):
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    MOVED = "moved"
+
+
+class ContributorRole(str, Enum):
+    TRANSLATOR = "translator"
+    EDITOR = "editor"
+    ILLUSTRATOR = "illustrator"
+    SUPERVISOR = "supervisor"
+    OTHER = "other"
+
+
+# kind ごとの ABOUT_BOOK・EXPRESSES の本数（ルール3）
+MEANING_SHAPE: dict[str, tuple[int, int]] = {
+    MeaningKind.CONNECTION.value: (2, 0),
+    MeaningKind.EVOCATION.value: (1, 1),
+    MeaningKind.VALUE.value: (0, 1),
+}
+
+# VIA で経由できる書誌ノードと、その一意キー
+VIA_KEYS: dict[str, str] = {"Subject": "ndl_auth_id", "Person": "ndl_auth_id", "NDC": "code", "Series": "id"}
+
+
+def fallback_key(prefix: str, text: str) -> str:
+    """典拠 ID がないときの仮の一意キー（例: "name:村上春樹"）。表記ゆれをそろえてから付ける。"""
+    from graph.main_kg.book_features import normalize_creator_name
+    return f"{prefix}:{normalize_creator_name(unicodedata.normalize('NFKC', text))}"
+
+
+# ============================================================ 書誌層
+class PersonIn(_Model):
+    name: str = Field(min_length=1)
+    ndl_auth_id: str | None = None      # NDL 典拠 ID。なければ "name:名前" を使う
+    yomi: str | None = None
+    wikidata_id: str | None = None
+
+    @property
+    def key(self) -> str:
+        return self.ndl_auth_id or fallback_key("name", self.name)
+
+
+class AuthorIn(_Model):
+    person: PersonIn
+    order: int = Field(ge=0)            # 書誌に載っている順（0から）
+
+
+class ContributorIn(_Model):
+    person: PersonIn
+    role: ContributorRole
+    order: int = Field(ge=0)
+
+
+class SubjectIn(_Model):
+    label: str = Field(min_length=1)
+    ndl_auth_id: str | None = None      # NDLSH の典拠 ID。なければ "label:件名"
+
+    @property
+    def key(self) -> str:
+        return self.ndl_auth_id or fallback_key("label", self.label)
+
+
+class PublisherIn(_Model):
+    name: str = Field(min_length=1)
+    ndl_auth_id: str | None = None
+
+    @property
+    def key(self) -> str:
+        return self.ndl_auth_id or fallback_key("name", self.name)
+
+
+class SeriesIn(_Model):
+    title: str = Field(min_length=1)
+    id: str | None = None               # なければ "title:シリーズ名"
+    ordinal: int | None = Field(default=None, ge=0)
+
+    @property
+    def key(self) -> str:
+        return self.id or fallback_key("title", self.title)
+
+
+class NdcIn(_Model):
+    code: str = Field(min_length=1)     # NDC9 の分類記号（例 "913.6"）
+    label: str | None = None
+
+
+class BookIn(_Model):
+    """upsert_book に渡す書誌データ一式。"""
+    isbn: str = Field(pattern=r"^\d{13}$")
+    title: str = Field(min_length=1)
+    ndl_bib_id: str | None = None
+    pub_date: date | str | None = None  # 日付に直せれば date、直せなければ NDL の文字列のまま
+    edition: str | None = None
+    pages: int | None = Field(default=None, ge=1)
+    authors: list[AuthorIn] = []
+    contributors: list[ContributorIn] = []
+    subjects: list[SubjectIn] = []
+    ndc: NdcIn | None = None
+    publisher: PublisherIn | None = None
+    series: SeriesIn | None = None
+
+    @field_validator("pub_date", mode="before")
+    @classmethod
+    def _parse_pub_date(cls, v):
+        return parse_pub_date(v)
+
+
+def parse_pub_date(v):
+    """NDL の発行日（"2013.12" / "2013-12-01" / "2013"）を date に。直せなければ文字列のまま。"""
+    if v is None or isinstance(v, date):
+        return v
+    s = unicodedata.normalize("NFKC", str(v)).strip()
+    m = re.fullmatch(r"(\d{4})(?:[.\-/](\d{1,2}))?(?:[.\-/](\d{1,2}))?", s)
+    if not m:
+        return s or None
+    y, mo, d = int(m.group(1)), int(m.group(2) or 1), int(m.group(3) or 1)
+    try:
+        return date(y, mo, d)
+    except ValueError:
+        return s
+
+
+def ndc_chain(code: str) -> list[dict]:
+    """NDC の分類記号を上位から並べる（"913.6" → 9(1), 91(2), 913(3), 913.6(4)）。BROADER は下から上へ張る。"""
+    code = code.strip()
+    chain = []
+    digits = code.split(".")[0]
+    for n in (1, 2, 3):
+        if len(digits) >= n and digits[:n].isdigit():
+            chain.append({"code": digits[:n], "level": n})
+    if code not in [c["code"] for c in chain]:
+        chain.append({"code": code, "level": len(chain) + 1})
+    return chain
+
+
+# ============================================================ 配置層
+class GroupIn(_Model):
+    id: str = Field(min_length=1)
+    label: str | None = None
+    isbns: list[str] = Field(min_length=1)
+
+
+class ShelfStateIn(_Model):
+    """update_shelf_state の入力。tiers は段ごとの並び（左から、空きマスは None）。"""
+    user_id: str
+    shelf_id: str
+    tiers: list[list[str | None]]
+    groups: list[GroupIn] = []
+    at: UtcDatetime | None = None
+
+
+class ShelfStateResult(_Model):
+    placed_closed: int
+    placed_created: int
+    adjacent_closed: int
+    adjacent_created: int
+    group_closed: int
+    group_created: int
+
+
+# ============================================================ 意味づけ層
+class ThemeIn(_Model):
+    label: str = Field(min_length=1)
+    kind: ThemeKind
+    id: str | None = None               # 既存のテーマを使うときは id を渡す
+    embedding: list[float] | None = None
+
+
+class MeaningIn(_Model):
+    """create_meaning / revise_meaning の入力。"""
+    kind: MeaningKind
+    utterance_ids: list[str]            # DERIVED_FROM（1つ以上。空ならルール2の例外）
+    book_isbns: list[str] = []          # ABOUT_BOOK
+    themes: list[ThemeIn] = []          # EXPRESSES
+    reason_text: str | None = None
+    polarity: Literal[1, -1] = 1
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    status: MeaningStatus = MeaningStatus.PROPOSED
+    valid_from: UtcDatetime | None = None
+
+
+class MeaningOut(_Model):
+    id: str
+    user_id: str
+    kind: MeaningKind
+    reason_text: str | None = None
+    polarity: int
+    confidence: float
+    status: MeaningStatus
+    valid_from: UtcDatetime
+    invalid_at: UtcDatetime | None = None
+    created_at: UtcDatetime
+    decided_at: UtcDatetime | None = None
+    book_isbns: list[str] = []
+    theme_ids: list[str] = []
+    utterance_ids: list[str] = []
+    supersedes: str | None = None
+
+
+class SessionOut(_Model):
+    id: str
+    user_id: str
+    started_at: UtcDatetime
+    ended_at: UtcDatetime | None = None
+    condition: Condition
+
+
+class UtteranceOut(_Model):
+    id: str
+    session_id: str
+    speaker: Speaker
+    text: str
+    turn: int
+    created_at: UtcDatetime
+
+
+class AskedAboutIn(_Model):
+    isbn: str
+    explainability: float
+
+
+# ============================================================ 問い・候補・推薦
+class QuestionTarget(_Model):
+    isbn_a: str
+    isbn_b: str
+    shelf_id: str
+    explainability: float
+    shared_authors: int
+    shared_subjects: int
+    shared_series: int
+
+
+class ViaNode(_Model):
+    label: Literal["Subject", "Person", "NDC", "Series"]
+    key: str
+
+
+class Candidate(_Model):
+    isbn: str
+    title: str | None = None
+    source_isbn: str                    # 起点の手持ちの本
+    meaning_id: str                     # 使った Meaning（confirmed・有効）
+    via_rel: Literal["HAS_SUBJECT", "WRITTEN_BY", "PART_OF_SERIES"]
+    via: ViaNode
+
+
+class RecommendationIn(_Model):
+    user_id: str
+    isbn: str
+    rank: int = Field(ge=1)
+    score: float
+    reason_text: str
+    quoted_text: str | None = None
+    anchor_isbn: str | None = None      # 本棚で仮置きする隣の本
+    meaning_ids: list[str] = Field(min_length=1)   # GROUNDED_IN（confirmed・有効なものだけ）
+    via: list[ViaNode] = []
+    condition: Condition | None = None  # なければ利用者の condition を写す
+    created_at: UtcDatetime | None = None
+
+
+class ResponseIn(_Model):
+    response: RecommendationResponse | None
+    rating_interest: int | None = Field(default=None, ge=1, le=5)
+    rating_convincing: int | None = Field(default=None, ge=1, le=5)
+    at: UtcDatetime | None = None
+
+
+class RecommendationOut(_Model):
+    id: str
+    user_id: str
+    isbn: str
+    rank: int
+    score: float
+    reason_text: str
+    quoted_text: str | None = None
+    condition: Condition
+    created_at: UtcDatetime
+    response: RecommendationResponse | None = None
+    rating_interest: int | None = None
+    rating_convincing: int | None = None
+    responded_at: UtcDatetime | None = None
+
+
+# ============================================================ 時点指定
+class PlacementOut(_Model):
+    isbn: str
+    shelf_id: str
+    tier: int
+    position: int
+
+
+class AdjacencyOut(_Model):
+    isbn_a: str
+    isbn_b: str
+    shelf_id: str
+
+
+class GroupMemberOut(_Model):
+    isbn: str
+    group_id: str
+    label: str | None = None
+
+
+class GraphSnapshot(_Model):
+    user_id: str
+    as_of: UtcDatetime
+    owned_isbns: list[str]
+    placements: list[PlacementOut]
+    adjacencies: list[AdjacencyOut]
+    groups: list[GroupMemberOut]
+    meanings: list[MeaningOut]

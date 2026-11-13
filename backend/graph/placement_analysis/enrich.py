@@ -42,12 +42,15 @@ def enrich_positions(participant_id: str) -> dict:
             """
             MATCH (:Participant {participantId: $pid})-[:OWNS]->(b:Book)
                   <-[:LOCATES]-(pos:ShelfPosition {participantId: $pid})
-            OPTIONAL MATCH (b)-[:WRITTEN_BY]->(a:Author)
             OPTIONAL MATCH (b)-[:CLASSIFIED_AS]->(:NDC)-[:BROADER*0..6]->(l1:NDC {level: 1})
+            WITH pos, b, head(collect(DISTINCT l1.code)) AS ndc_l1
             RETURN pos.posId AS pos_id, b.isbn AS isbn, b.height_mm AS height_mm,
                    b.spine_color AS spine_color,
-                   collect(DISTINCT {name: a.name, canonical: a.canonicalName})[0] AS author,
-                   head(collect(DISTINCT l1.code)) AS ndc_l1
+                   // 書誌の順で最初の著者（graph/main_kg/authors.py）
+                   head(COLLECT { MATCH (b)-[w:WRITTEN_BY]->(a:Author)
+                                  RETURN {name: a.name, canonical: a.canonicalName}
+                                  ORDER BY coalesce(w.order, 999), a.name }) AS author,
+                   ndc_l1
             """,
             pid=participant_id,
         ).data()

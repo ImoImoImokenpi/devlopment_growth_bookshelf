@@ -29,6 +29,10 @@ import CompanionPanel from "../components/companion/CompanionPanel";
 import ShelfSwitcher from "../components/shelves/ShelfSwitcher";
 import { ShelvesProvider, useShelves } from "../context/ShelvesContext";
 import DialoguePanel from "../components/dialogue/DialoguePanel";
+import HelpGuide, { useFirstVisitHelp } from "../components/HelpGuide";
+import GrowthReplay from "../components/growth/GrowthReplay";
+import ShelfPrompt from "../components/prompts/ShelfPrompt";
+import { FEATURES } from "../config/features";
 import {
   ShelfWorkspaceProvider,
   useShelfWorkspace,
@@ -43,13 +47,27 @@ function HomeWorkspace() {
   const { focusIsbn, setFocusIsbn, shelfWidthPct, growth } = useShelfWorkspace();
   const { activeShelf } = useShelves();
   const [isDialogueOpen, setIsDialogueOpen] = useState(false);
+  // 対話がどう始まったか（評価用）。本の詳細を開いたまま「対話する」を押したら "book"
+  const [dialogueOrigin, setDialogueOrigin] = useState(null);
   // 背表紙⇄グリッドの切り替えは「棚の設定」の中にある。デフォルトは背表紙表示。
   const [viewMode, setViewMode] = useState("spine");
+  // 使い方の案内（初めて開いたときは自動で出す）
+  const [helpOpen, openHelp, closeHelp] = useFirstVisitHelp();
+  // 本棚の育ちの振り返り
+  const [growthOpen, setGrowthOpen] = useState(false);
 
   const isDetailOpen = !isDialogueOpen && !!focusIsbn;
   const panelWidth = isDialogueOpen ? DIALOGUE_PANEL_W : isDetailOpen ? SIDE_PANEL_W : 0;
 
   const openDialogue = () => {
+    setDialogueOrigin({ trigger: focusIsbn ? "book" : "button", selectedIsbn: focusIsbn || null });
+    setFocusIsbn(null);
+    setIsDialogueOpen(true);
+  };
+  // 本棚からの問いかけ（試しの機能）から対話を始める。問いがそのまま最初のひと言になる
+  const [promptKey, setPromptKey] = useState(0);
+  const openDialogueFromPrompt = (prompt) => {
+    setDialogueOrigin({ trigger: "prompt", selectedIsbn: null, prompt: { text: prompt.text, isbns: prompt.isbns } });
     setFocusIsbn(null);
     setIsDialogueOpen(true);
   };
@@ -71,6 +89,8 @@ function HomeWorkspace() {
           right={
             <div style={s.actions}>
               <ShelfSwitcher />
+              <button style={s.helpBtn} onClick={() => setGrowthOpen(true)} title="本棚がどう育ってきたかを見る">🌱 育ちを見る</button>
+              <button style={s.helpBtn} onClick={openHelp} title="使い方を見る">？ 使い方</button>
               {SHELF_VIEW === "spine" && (
                 <ShelfSettingsMenu viewMode={viewMode} onViewModeChange={setViewMode} />
               )}
@@ -97,6 +117,9 @@ function HomeWorkspace() {
         <div style={s.stage}>
           {SHELF_VIEW === "grid" ? (
             <div className="shelf-stage" style={s.gridCol}>
+              {FEATURES.shelfPrompts && !isDialogueOpen && (
+                <ShelfPrompt onTalk={openDialogueFromPrompt} refreshKey={promptKey} />
+              )}
               <GridShelfView />
             </div>
           ) : viewMode === "spine" ? (
@@ -124,13 +147,15 @@ function HomeWorkspace() {
           >
             <div style={{ ...s.sideInner, width: panelWidth || SIDE_PANEL_W }}>
               {isDialogueOpen
-                ? <DialoguePanel onClose={() => setIsDialogueOpen(false)} />
+                ? <DialoguePanel origin={dialogueOrigin} onClose={() => { setIsDialogueOpen(false); setPromptKey(k => k + 1); }} />
                 : <CompanionPanel />}
             </div>
           </aside>
         </div>
       </div>
 
+      <HelpGuide open={helpOpen} onClose={closeHelp} />
+      <GrowthReplay open={growthOpen} onClose={() => setGrowthOpen(false)} />
     </div>
   );
 }
@@ -158,6 +183,10 @@ const s = {
     background: "#c9a84c", color: "#fff", fontSize: 13.5, fontWeight: 700,
     cursor: "pointer", fontFamily: "inherit",
     boxShadow: "0 2px 8px rgba(160,120,30,0.25)", transition: "background 0.15s",
+  },
+  helpBtn: {
+    height: 40, padding: "0 16px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff",
+    color: "#6b5a3e", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
   },
   talkBtnActive: {
     background: "#f5efdd", color: "#8a7030", boxShadow: "none", cursor: "default",

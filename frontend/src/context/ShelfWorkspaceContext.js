@@ -19,6 +19,39 @@ export function useShelfWorkspace() {
   return ctx;
 }
 
+// つながりの種類。意味づけは持ち主が付けたものなので最初から出し、
+// 分類・年代は広く当たりやすいので、最初は消しておく（凡例で切り替えられる）。
+const CONCEPT_COLORS = ["#ff9d3d", "#e8577e", "#a26be0", "#d9c43a"];
+const KIND_STYLE = {
+  keywords: { label: "概要のキーワード", color: "#2bb3a6", on: true },
+  author:   { label: "同じ著者", color: "#4a9ae8", on: true },
+  year:     { label: "近い年代", color: "#c79a5b", on: false },
+  ndc:      { label: "同じ分類", color: "#6cc070", on: false },
+};
+
+function buildConnections(data, prev) {
+  // 同じ本を開き直したときは、凡例のオン・オフをそのまま残す
+  const wasOn = {};
+  (prev?.kinds || []).forEach(k => { wasOn[k.key] = k.on; });
+  const kinds = [];
+  (data.concepts || []).forEach((c, i) => {
+    kinds.push({
+      key: `concept:${c.concept_id}`, label: `「${c.text}」`, color: CONCEPT_COLORS[i % CONCEPT_COLORS.length],
+      on: true, concept: true,
+      items: (c.books || []).map(b => ({ isbn: b.isbn, note: `意味づけ「${c.text}」` })),
+    });
+  });
+  const add = (key, items) => kinds.push({ key, ...KIND_STYLE[key], items });
+  add("keywords", (data.shared_keywords || []).map(b => ({ isbn: b.isbn, note: `キーワード: ${b.keywords.join("・")}` })));
+  add("author", (data.same_author || []).map(b => ({ isbn: b.isbn, note: `同じ著者: ${(b.authors || []).join("・")}` })));
+  add("year", (data.close_year || []).map(b => ({
+    isbn: b.isbn, note: `${b.year}年${b.diff ? `（${b.diff}年差）` : "（同じ年）"}`,
+  })));
+  add("ndc", (data.same_ndc || []).filter(b => b.level >= 2).map(b => ({ isbn: b.isbn, note: `分類 ${b.ndc}` })));
+  kinds.forEach(k => { if (data.isbn === prev?.isbn && k.key in wasOn) k.on = wasOn[k.key]; });
+  return { isbn: data.isbn, title: data.title, year: data.year, kinds: kinds.filter(k => k.items.length || k.concept) };
+}
+
 export function ShelfWorkspaceProvider({ children }) {
   // 1冊タップで右パネルに詳細を出す本
   const [focusIsbn, setFocusIsbn] = useState(null);
@@ -40,6 +73,38 @@ export function ShelfWorkspaceProvider({ children }) {
       return { ...prev, hover: entry };
     });
   }, []);
+
+  // 「つながりを棚で見る」: 1冊を中心に、知識グラフ上でつながる本を棚の上に線で示す。
+  // { isbn, title, kinds: [{key, label, color, on, items: [{isbn, note}]}] } または null。
+  // 作るのは本の詳細パネル、描くのは GridShelfView。
+  const [connections, setConnections] = useState(null);
+  const connectionsReqRef = useRef(0);
+  const showConnections = useCallback(async (isbn) => {
+    const req = ++connectionsReqRef.current;
+    try {
+      const res = await fetch(`${API}/knowledge_graph/book/${isbn}/related`);
+      if (!res.ok) throw new Error(`つながりを読み込めませんでした（${res.status}）`);
+      const data = await res.json();
+      if (req !== connectionsReqRef.current) return; // 途中で別の本に切り替わった
+      setConnections(prev => buildConnections(data, prev));
+    } catch (err) {
+      console.error(err);
+      if (req === connectionsReqRef.current) setConnections(null);
+    }
+  }, []);
+  const clearConnections = useCallback(() => { connectionsReqRef.current++; setConnections(null); }, []);
+  const toggleConnectionKind = useCallback((key) => {
+    setConnections(prev => prev && {
+      ...prev,
+      kinds: prev.kinds.map(k => (k.key === key ? { ...k, on: !k.on } : k)),
+    });
+  }, []);
+
+  // おすすめの本を探している途中と、加わった直後の演出。作るのは対話パネル、描くのは GridShelfView。
+  //   探し中: { id, phase: "seeking", pct, next, label, basisIsbns }
+  //   加わる: { id, phase: "growing", basisIsbns, newIsbn }（根拠の本から芽が伸びて、新しい本が育つ）
+  // おすすめは1冊ずつ置くので、同時に1つだけ持つ。
+  const [recFx, setRecFx] = useState(null);
 
   // 冊数など（/knowledge_graph/growth）
   const [growth, setGrowth] = useState({ level: 0 });
@@ -75,11 +140,14 @@ export function ShelfWorkspaceProvider({ children }) {
     focusIsbn, setFocusIsbn,
     highlightIsbns, setHighlightIsbns,
     conceptHighlights, setConceptHighlight,
+    connections, showConnections, clearConnections, toggleConnectionKind,
+    recFx, setRecFx,
     growth, refreshGrowth,
     shelfWidthPct, setShelfWidthPct,
     flushLayoutSyncRef, flushLayoutSync, dialogueSessionIdRef,
   }), [
     focusIsbn, highlightIsbns, conceptHighlights, setConceptHighlight,
+    connections, showConnections, clearConnections, toggleConnectionKind, recFx,
     growth, refreshGrowth, shelfWidthPct, flushLayoutSync,
   ]);
 

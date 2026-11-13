@@ -2,10 +2,14 @@
 //
 //   - 本をドラッグして空いたマスに落とすと移動、ほかの本のマスに落とすとその本を押しのけて入る
 //   - 下のゴミ箱に落とすと本棚から外す
-//   - クリックすると右パネルに本の詳細
-//   - Shift/Ctrl/⌘ を押しながらクリック（または「まとめて選ぶ」）で何冊か選び、まとめて動かせる。
-//     選んだ本のどれかをドラッグすると、落としたマスから読む順に並べて入れる（そこにあった本は後ろへ押す）。
-//     選んだ本は、まとめて別の本棚へ移したり、外したりもできる
+//   - 動かした・外した直後は、画面の下に「元に戻す」が出る（外すのは、それが消えてから本当に外す）
+//   - 並べ替えは自動で保存する。保存待ち・保存したかは本棚の上に小さく出す
+//   - クリックすると右パネルに本の詳細。詳細の「つながりを棚で見る」で、知識グラフ上で
+//     つながる本（同じ意味づけ・概要のキーワード・同じ著者・近い年代・同じ分類）へ線を引く
+//   - 本のない所からマウスでなぞると、囲んだ本をまとめて選べる（Shift/Ctrl/⌘ を押しながらなぞると足していく）。
+//     Shift/Ctrl/⌘ を押しながらクリックでも1冊ずつ選べる。選べるのは1つの段の中だけ。選んだ本はまとめて動かせる。
+//     選んだ本のどれかをドラッグすると、落としたマスから読む順のひと続きで入れる（置き方は placeGroup）。
+//     選んだ本は、まとめて外すこともできる
 //   - いちばん下には常に空いた行を1つ出しておき、そこへ置けば行が増える
 //
 // 保存の形は背表紙の本棚（SpineShelfView.js、今は使っていないが残してある）と同じ ShelfLayout:
@@ -14,10 +18,12 @@
 // （backend/graph/main_kg/neo4j_crud.py、SHELF_MODE="grid" のとき）。
 // 1行のマス数は持ち主ごとに変えられる（本棚の上の「1行の冊数」。保存先は ShelfDesign.grid_cols）。
 // 寸法は backend/utils/shelf_geometry.py の GRID_COLS・GRID_MIN_COLS・GRID_MAX_COLS・grid_x と合わせること。
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { REC_PROGRESS_CSS, SEEK_GREEN, SeekRing, useCreepingPct } from "./recommend/RecProgress";
+import { useNavigate } from "react-router-dom";
 import { MyBookshelfContext } from "../context/MyBookshelfContext";
+import { MyHandContext } from "../context/MyHandContext";
 import { useShelfWorkspace } from "../context/ShelfWorkspaceContext";
-import { useShelves } from "../context/ShelvesContext";
 
 const API = "http://localhost:8000";
 export const GRID_COLS = 8;               // 1行のマス数の既定値
@@ -26,6 +32,7 @@ const GRID_MAX_COLS = 12;
 const INNER_X = (400 - 40) / 1.2;         // 本棚の幅（x_pos の単位）
 const SYNC_DELAY_MS = 10_000;            // 並べ替えは少し待ってからまとめて保存する（背表紙の本棚と同じ）
 const ARRIVAL_GLOW_MS = 6_000;            // 新しく加わった本を光らせておく時間
+const UNDO_MS = 10_000;                   // 動かした・外したあと「元に戻す」を出しておく時間
 
 const PALETTES = [
   { bg: "#1a1a2e", text: "#e8d5a3" }, { bg: "#2d1b33", text: "#f0e6d3" },
@@ -63,86 +70,73 @@ function assignCells(books, cols) {
   return placed;
 }
 
-// 本 id を (row, col) に置き、そこにいた本を押しのけた並びを返す（元の cells は変えない）。
-//   - 置きたいマスが空いていればそのまま置く
-//   - ふさがっていれば、同じ行で近いほうの空きマスへ向けて、間の本を1マスずつずらす
-//   - 行に空きがなければ右へずらし、右端からあふれた本を次の行の先頭へ押し込む（空きに届くまで続く）
-// 動かす本は先に元のマスから抜くので、元のマスも空きとして使われる。
-function pushInto(cells, id, row, col, cols, allowLeft = true) {
-  const next = { ...cells };
-  delete next[id];
-  const occ = new Map(Object.entries(next).map(([bid, c]) => [key(c.row, c.col), bid]));
-  const moveTo = (bid, r, c) => { next[bid] = { row: r, col: c }; occ.set(key(r, c), bid); };
+// 本 id の並び ids を、(row, col) から読む順のひと続きで入れた並びを返す（元の cells は変えない）。
+// 1冊でも何冊でも同じ決まりで、変わるのは落とした行だけ（あふれたときは、そのすぐ下に新しい行を足す）。
+//   1. 動かす本を元のマスから抜く（元のマスも空きとして使える）
+//   2. 落とした行に、入れる冊数ぶんの空きがあれば:
+//      落としたマスに近い空きから順に使う。右の空きを使うときは間の本を右へ、
+//      左の空きを使うときは間の本を左へ1マスずつずらす（ずれる本が少ないほうを先に使う）。
+//      ほかの行は動かない
+//   3. 空きが足りなければ: その行の本を左から詰めて並べ、入れた本を挟み、
+//      行からあふれた本（右端のほう）は、すぐ下に足した新しい行へ左から並べる。下の行はそのぶん下がる
+//   4. 動かした本を全部持ち出して空になった行は詰める（落としたときだけ）
+function placeGroup(cells, ids, row, col, cols, collapse = true) {
+  const moving = new Set(ids.map(String));
+  const next = {};
+  Object.entries(cells).forEach(([id, c]) => { if (!moving.has(id)) next[id] = c; });
 
-  const insert = (bid, r, c, allowLeft) => {
-    if (!occ.has(key(r, c))) { moveTo(bid, r, c); return; }
-    let right = null;
-    for (let x = c + 1; x < cols; x++) if (!occ.has(key(r, x))) { right = x; break; }
-    let left = null;
-    if (allowLeft) for (let x = c - 1; x >= 0; x--) if (!occ.has(key(r, x))) { left = x; break; }
+  // 落とした行の並び（空きは null）
+  const line = Array(cols).fill(null);
+  Object.entries(next).forEach(([id, c]) => { if (c.row === row && c.col < cols) line[c.col] = id; });
+  const left = line.slice(0, col);
+  const right = line.slice(col);
+  const k = ids.length;
+  const free = line.filter(x => x == null).length;
 
-    if (right != null && (left == null || right - c <= c - left)) {
-      for (let x = right; x > c; x--) moveTo(occ.get(key(r, x - 1)), r, x);
-      moveTo(bid, r, c);
-    } else if (left != null) {
-      for (let x = left; x < c; x++) moveTo(occ.get(key(r, x + 1)), r, x);
-      moveTo(bid, r, c);
-    } else {
-      // 行がいっぱい: 右端の本を次の行の先頭へ送り出す
-      const carry = occ.get(key(r, cols - 1));
-      occ.delete(key(r, cols - 1));
-      for (let x = cols - 1; x > c; x--) moveTo(occ.get(key(r, x - 1)), r, x);
-      moveTo(bid, r, c);
-      insert(carry, r + 1, 0, false);
+  let rowSeq;
+  let overflow = [];
+  if (free >= k) {
+    // 近い空きから使う。右の空き j を使うとずれるのは j-col 冊、左の空き i なら col-1-i 冊
+    const rightFree = right.map((x, j) => (x == null ? j : -1)).filter(j => j >= 0);           // 近い順
+    const leftFree = left.map((x, i) => (x == null ? i : -1)).filter(i => i >= 0).reverse();   // 近い順
+    const useRight = new Set();
+    const useLeft = new Set();
+    let a = 0, b = 0;
+    for (let n = 0; n < k; n++) {
+      const costR = a < rightFree.length ? rightFree[a] : Infinity;
+      const costL = b < leftFree.length ? col - 1 - leftFree[b] : Infinity;
+      if (costR <= costL) useRight.add(rightFree[a++]); else useLeft.add(leftFree[b++]);
     }
-  };
-  insert(String(id), row, col, allowLeft);
-  return next;
-}
-
-// 何冊かをまとめて入れる。入れた本どうしは離れずに、読む順のひと続きになる。
-//   - 落としたマスから右に、入れる冊数ぶんの空きがその行にあれば（または左にも足りなければ）、
-//     落としたマスから右へ並べ、そこにあった本は後ろ（右・次の行）へ押す
-//   - 右に足りず左に足りるなら、落としたマスで終わるように左へ並べ、そこにあった本は左へ押す
-//     （同じ行の中で右へ動かしたとき、空いた元のマスを詰めて使う。1冊のときと同じ考え方）
-function pushGroup(cells, ids, row, col, cols) {
-  if (ids.length === 1) return pushInto(cells, ids[0], row, col, cols);
-  let next = { ...cells };
-  ids.forEach(id => { delete next[id]; });
-  const taken = new Set(Object.values(next).map(c => key(c.row, c.col)));
-  let emptyRight = 0;
-  let emptyLeft = 0;
-  for (let x = 0; x < cols; x++) {
-    if (taken.has(key(row, x))) continue;
-    if (x >= col) emptyRight += 1; else emptyLeft += 1;
+    rowSeq = [
+      ...left.filter((_, i) => !useLeft.has(i)),
+      ...ids.map(String),
+      ...right.filter((_, j) => !useRight.has(j)),
+    ];
+  } else {
+    const all = [...left.filter(x => x != null), ...ids.map(String), ...right.filter(x => x != null)];
+    rowSeq = all.slice(0, cols);
+    overflow = all.slice(cols);
   }
 
-  if (emptyRight >= ids.length || emptyLeft < ids.length) {
-    let r = row;
-    let c = col;
-    ids.forEach(id => {
-      next = pushInto(next, id, r, c, cols, false);
-      c += 1;
-      if (c >= cols) { c = 0; r += 1; }
-    });
-    return next;
-  }
-
-  // 左へ並べる: この行だけ左右を反転して「右へ並べる」と同じ手順で入れ、元に戻す
-  const flip = (cellsMap) => {
-    const out = {};
-    Object.entries(cellsMap).forEach(([id, c]) => {
-      out[id] = c.row === row ? { row, col: cols - 1 - c.col } : c;
-    });
-    return out;
-  };
-  next = flip(next);
-  let c = cols - 1 - col;
-  [...ids].reverse().forEach(id => {
-    next = pushInto(next, id, row, c, cols, false);
-    c += 1;
+  const added = Math.ceil(overflow.length / cols); // 足す行の数
+  const out = {};
+  Object.entries(next).forEach(([id, c]) => {
+    if (c.row === row) return;
+    out[id] = { row: c.row > row ? c.row + added : c.row, col: c.col };
   });
-  return flip(next);
+  rowSeq.forEach((id, x) => { if (id != null) out[id] = { row, col: x }; });
+  overflow.forEach((id, i) => { out[id] = { row: row + 1 + Math.floor(i / cols), col: i % cols }; });
+
+  // 動かした本を全部持ち出して空になった行は詰める（下の行を1つずつ上げる）。
+  // ドラッグ中の見本では詰めない（行が上がるとマウスの下のマスが変わって、見本がちらつくため）
+  if (!collapse) return out;
+  const shift = (r) => (r > row ? r + added : r);
+  const used = new Set(Object.values(out).map(c => c.row));
+  const emptied = [...new Set(ids.map(id => cells[id]).filter(Boolean).map(c => shift(c.row)))]
+    .filter(r => !used.has(r))
+    .sort((x, y) => y - x);
+  emptied.forEach(r => Object.values(out).forEach(c => { if (c.row > r) c.row -= 1; }));
+  return out;
 }
 
 // 読む順（上の行から、左から）に並べる
@@ -154,8 +148,13 @@ export default function GridShelfView() {
   const {
     focusIsbn, setFocusIsbn,
     highlightIsbns, conceptHighlights,
-    flushLayoutSyncRef, dialogueSessionIdRef,
+    connections, toggleConnectionKind, clearConnections,
+    flushLayoutSyncRef, dialogueSessionIdRef, recFx,
   } = useShelfWorkspace();
+  const shelfRef = useRef(null);
+  // つながりの表示中にマウスを乗せている本（その本への線を太くし、理由を横に出す）
+  const [hoverIsbn, setHoverIsbn] = useState(null);
+  useEffect(() => { if (!connections) setHoverIsbn(null); }, [connections]);
 
   const books = useMemo(
     () => (myBookshelf?.shelves || []).flatMap(s => s.books || []),
@@ -172,10 +171,9 @@ export default function GridShelfView() {
   const [overTrash, setOverTrash] = useState(false);
   // まとめて動かすために選んだ本（ShelfLayoutの行id）。「まとめて選ぶ」がオンならクリックで選ぶ
   const [selectedIds, setSelectedIds] = useState(new Set());
-  const [selectMode, setSelectMode] = useState(false);
-  const [bulkBusy, setBulkBusy] = useState(false);
-  const { shelves, activeScopeId, moveBookToShelf } = useShelves();
-  const otherShelves = shelves.filter(sh => sh.scope_id !== activeScopeId);
+  // なぞって選んでいる範囲（本棚の外枠 wrap からの位置）。{ x, y, w, h } または null
+  const [marquee, setMarquee] = useState(null);
+  const wrapRef = useRef(null);
 
   // 画面を開いてから本棚に現れた本（行id）。しばらく光らせて、どこに加わったかを見せる
   const seenIdsRef = useRef(null);
@@ -215,7 +213,7 @@ export default function GridShelfView() {
   }, [books]);
   // Esc で選択をやめる
   useEffect(() => {
-    const onKey = (e) => { if (e.key === "Escape") { setSelectedIds(new Set()); setSelectMode(false); } };
+    const onKey = (e) => { if (e.key === "Escape") setSelectedIds(new Set()); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
@@ -231,7 +229,7 @@ export default function GridShelfView() {
   const shownCells = useMemo(() => {
     if (!dragGroup.length || overCell == null) return cells;
     const [r, c] = overCell.split(":").map(Number);
-    return pushGroup(cells, dragGroup, r, c, cols);
+    return placeGroup(cells, dragGroup, r, c, cols, false);
   }, [cells, dragGroup, overCell, cols]);
 
   const visibleBooks = useMemo(
@@ -253,10 +251,14 @@ export default function GridShelfView() {
   );
 
   // ── 保存 ──
+  // 並べ替えの保存の状態（本棚の上に出す）: null | "pending" | "saving" | "saved" | "error"
+  const [saveState, setSaveState] = useState(null);
+  const savedTimerRef = useRef(null);
   const handleSyncLayout = useCallback(async (layoutData) => {
     const movedIsbns = [...movedIsbnsRef.current];
     movedIsbnsRef.current = new Set();
     pendingLayoutRef.current = null;
+    setSaveState("saving");
     try {
       await fetch(`${API}/bookshelf/sync-layout?period=${period}`, {
         method: "POST",
@@ -267,8 +269,15 @@ export default function GridShelfView() {
           dialogue_session_id: dialogueSessionIdRef.current,
         }),
       });
-    } catch (err) { console.error("Sync failed", err); }
+      setSaveState("saved");
+      clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = setTimeout(() => setSaveState(st => (st === "saved" ? null : st)), 4000);
+    } catch (err) {
+      console.error("Sync failed", err);
+      setSaveState("error");
+    }
   }, [period, dialogueSessionIdRef]);
+  useEffect(() => () => clearTimeout(savedTimerRef.current), []);
 
   // 対話の開始時などに、待ち中の並べ替えを今すぐ保存する
   useEffect(() => {
@@ -291,6 +300,7 @@ export default function GridShelfView() {
         x_pos: gridX(nextCells[b.id].col, cols),
       }));
     pendingLayoutRef.current = layout;
+    setSaveState("pending");
     if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
     syncTimerRef.current = setTimeout(() => {
       syncTimerRef.current = null;
@@ -346,7 +356,8 @@ export default function GridShelfView() {
     if (!group.length) return;
     const from = cells[group[0]];
     if (group.length === 1 && from.row === row && from.col === col) return;
-    const next = pushGroup(cells, group, row, col, cols); // ふさがっていれば押しのける
+    const next = placeGroup(cells, group, row, col, cols); // ふさがっていれば押しのける
+    const before = { cells, moved: new Set(movedIsbnsRef.current) };
     setCells(next);
     // 記録するのは持ち主が動かした本だけ（まとめて動かした本はすべて）
     group.forEach(id => {
@@ -354,63 +365,227 @@ export default function GridShelfView() {
       if (moved) movedIsbnsRef.current.add(moved.isbn);
     });
     scheduleSync(next);
+    showUndo({
+      text: group.length > 1 ? `${group.length}冊を動かしました` : "本を動かしました",
+      undo: () => {
+        setCells(before.cells);
+        movedIsbnsRef.current = before.moved;
+        scheduleSync(before.cells);
+      },
+    });
   };
 
-  // 本棚から外す（何冊でも）。外すと本棚を取り直すので、まだ保存していない並べ替えを先に保存する
-  const removeIds = async (ids) => {
+  // ── 元に戻す ──
+  // 動かしたあと・外したあとに、画面の下へ出す。外すときは、これが消えてから本当に外す
+  // （元に戻すなら何もしない）。次の操作をしたら、前の「外す」はその場で確定させる。
+  const [undoInfo, setUndoInfo] = useState(null); // { id, text, undo, commit }
+  const undoRef = useRef(null);
+  const undoTimerRef = useRef(null);
+  const settleUndo = useCallback(() => {
+    clearTimeout(undoTimerRef.current);
+    const cur = undoRef.current;
+    undoRef.current = null;
+    setUndoInfo(null);
+    if (cur?.commit) cur.commit();
+  }, []);
+  const showUndo = (info) => {
+    settleUndo();
+    const item = { ...info, id: Date.now() };
+    undoRef.current = item;
+    setUndoInfo(item);
+    undoTimerRef.current = setTimeout(settleUndo, UNDO_MS);
+  };
+  const runUndo = () => {
+    clearTimeout(undoTimerRef.current);
+    const cur = undoRef.current;
+    undoRef.current = null;
+    setUndoInfo(null);
+    if (cur) cur.undo();
+  };
+  // 画面を離れるときは、待っている「外す」を確定させる
+  useEffect(() => () => settleUndo(), [settleUndo]);
+
+  // 本棚から外す（何冊でも）。すぐ見えなくして「元に戻す」を出し、それが消えたら本当に外す。
+  // 外すと本棚を取り直すので、まだ保存していない並べ替えを先に保存する
+  const removeIds = (ids) => {
     setDeletedIds(prev => new Set([...prev, ...ids]));
-    if (flushLayoutSyncRef.current) await flushLayoutSyncRef.current();
-    for (const id of ids) await removeBook(id);
     setSelectedIds(new Set());
+    showUndo({
+      text: ids.length > 1 ? `${ids.length}冊を本棚から外しました` : "本を本棚から外しました",
+      undo: () => setDeletedIds(prev => new Set([...prev].filter(id => !ids.includes(id)))),
+      commit: async () => {
+        if (flushLayoutSyncRef.current) await flushLayoutSyncRef.current();
+        for (const id of ids) await removeBook(id);
+      },
+    });
   };
 
-  const dropOnTrash = async () => {
+  const dropOnTrash = () => {
     const group = dragGroup;
     endDrag();
-    if (!group.length) return;
-    if (group.length > 1 && !window.confirm(`選んだ${group.length}冊を本棚から外します。よろしいですか？`)) return;
-    await removeIds(group);
+    if (group.length) removeIds(group);
   };
 
   // ── 選んだ本をまとめて扱う ──
+  // 選べるのは1つの段の中だけ。別の段の本を足そうとしたら、その本から選び直す
   const toggleSelect = (id) => setSelectedIds(prev => {
-    const next = new Set(prev);
+    const row = cells[id]?.row;
+    const sameRow = [...prev].every(x => cells[x]?.row === row);
+    const next = new Set(sameRow ? prev : []);
     if (next.has(id)) next.delete(id); else next.add(id);
     return next;
   });
-  const clearSelection = () => { setSelectedIds(new Set()); setSelectMode(false); };
+  const clearSelection = () => setSelectedIds(new Set());
+
+  // 本のない所から押してなぞると、囲んだ本（少しでも重なった本）を選ぶ。
+  // 選べるのは、なぞり始めた段（段の外から始めたら、いちばん近い段）の本だけ。枠もその段の高さに収める。
+  // 動かさずに離したら、ただのクリックとして選択を解く。
+  const startMarquee = (e) => {
+    if (e.button !== 0 || dragId != null) return;
+    if (e.target.closest("[data-isbn], button, select, input, textarea, a, [data-no-marquee]")) return;
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    e.preventDefault(); // 文字が選択されないように
+    const x0 = e.clientX, y0 = e.clientY;
+    // なぞり始めた段
+    let rowEl = null;
+    let best = Infinity;
+    wrap.querySelectorAll("[data-row]").forEach(el => {
+      const rr = el.getBoundingClientRect();
+      const d = y0 < rr.top ? rr.top - y0 : y0 > rr.bottom ? y0 - rr.bottom : 0;
+      if (d < best) { best = d; rowEl = el; }
+    });
+    if (!rowEl) return;
+    const row = Number(rowEl.dataset.row);
+    const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+    // 足していくのは、今の選択が同じ段のときだけ
+    const keep = additive && [...selectedIds].every(id => cells[id]?.row === row);
+    const base = keep ? new Set(selectedIds) : new Set();
+    let moved = false;
+    const onMove = (ev) => {
+      const l = Math.min(x0, ev.clientX), r = Math.max(x0, ev.clientX);
+      if (!moved && r - l < 5 && Math.abs(ev.clientY - y0) < 5) return;
+      moved = true;
+      const rr = rowEl.getBoundingClientRect();
+      const t = rr.top, b = rr.bottom;
+      const wb = wrap.getBoundingClientRect();
+      setMarquee({ x: l - wb.left, y: t - wb.top, w: r - l, h: b - t });
+      const next = new Set(base);
+      rowEl.querySelectorAll("[data-layout-id]").forEach(el => {
+        const tr = el.getBoundingClientRect();
+        const id = Number(el.dataset.layoutId);
+        if (tr.right > l && tr.left < r && cells[id]?.row === row) next.add(id);
+      });
+      setSelectedIds(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      setMarquee(null);
+      if (!moved && !additive) setSelectedIds(new Set());
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
   const selectedBooks = visibleBooks.filter(b => selectedIds.has(b.id));
 
-  const moveSelectedToShelf = async (shelfId) => {
-    const target = otherShelves.find(sh => String(sh.id) === String(shelfId));
-    if (!target || !selectedBooks.length || bulkBusy) return;
-    if (!window.confirm(
-      `選んだ${selectedBooks.length}冊を「${target.name}」へ移します。\n` +
-      "この本棚で付けた意味づけや対話の記録は、この本棚に残ります。よろしいですか？"
-    )) return;
-    setBulkBusy(true);
-    try {
-      if (flushLayoutSyncRef.current) await flushLayoutSyncRef.current();
-      for (const b of selectedBooks) await moveBookToShelf(b.isbn, target.id);
-      setSelectedIds(new Set());
-      setSelectMode(false);
-    } catch (err) {
-      window.alert(`移せなかった本があります（${err.message}）`);
-    } finally {
-      await fetchBookshelf();
-      setBulkBusy(false);
-    }
+  const removeSelected = () => {
+    if (!selectedBooks.length) return;
+    removeIds(selectedBooks.map(b => b.id));
   };
 
-  const removeSelected = async () => {
-    if (!selectedBooks.length || bulkBusy) return;
-    if (!window.confirm(`選んだ${selectedBooks.length}冊を本棚から外します。よろしいですか？`)) return;
-    setBulkBusy(true);
-    try { await removeIds(selectedBooks.map(b => b.id)); } finally { setBulkBusy(false); }
+  // ── つながり（本の詳細の「つながりを棚で見る」）──
+  // 凡例でオンにした種類だけ、{ [isbn]: [{key, color, note}] }
+  const connLinks = useMemo(() => {
+    if (!connections) return null;
+    const m = {};
+    connections.kinds.filter(k => k.on).forEach(k => k.items.forEach(it => {
+      if (it.isbn === connections.isbn) return;
+      (m[it.isbn] = m[it.isbn] || []).push({ key: k.key, color: k.color, note: it.note });
+    }));
+    return m;
+  }, [connections]);
+
+  // 線を引くために、中心の本とつながる本の表紙の位置を測る（本棚の枠からの位置）
+  const [lineGeom, setLineGeom] = useState(null);
+  const [measureTick, setMeasureTick] = useState(0);
+  useEffect(() => {
+    const el = shelfRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setMeasureTick(t => t + 1));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    const el = shelfRef.current;
+    if (!connections || !connLinks || !el || dragId != null) { setLineGeom(null); return; }
+    // 線の SVG は枠（左右の側板）の内側に置くので、枠の太さの分をずらす
+    const box = el.getBoundingClientRect();
+    const base = { left: box.left + el.clientLeft, top: box.top + el.clientTop, width: el.clientWidth, height: el.clientHeight };
+    const at = (isbn) => {
+      const t = el.querySelector(`[data-isbn="${isbn}"]`);
+      if (!t) return null;
+      const r = t.getBoundingClientRect();
+      return { x: r.left - base.left + r.width / 2, y: r.top - base.top + r.height / 2 };
+    };
+    const center = at(connections.isbn);
+    if (!center) { setLineGeom(null); return; }
+    const lines = [];
+    const pos = {};
+    Object.entries(connLinks).forEach(([isbn, links]) => {
+      const p = at(isbn);
+      if (!p) return;
+      pos[isbn] = p;
+      links.forEach((l, i) => lines.push({ id: `${isbn}:${l.key}`, isbn, to: p, color: l.color, bend: i - (links.length - 1) / 2 }));
+    });
+    setLineGeom({ w: base.width, h: base.height, center, lines, pos });
+  }, [connections, connLinks, shownCells, cols, visibleBooks, dragId, measureTick]);
+
+  // ── おすすめの本が加わるときの演出 ──
+  // 探し中は根拠の本をうっすら緑に光らせ、見つかったら根拠の本から新しい本へ芽（つる）を伸ばし、
+  // 新しい本がその先で育つように現れる。
+  const seedIsbns = useMemo(() => new Set(recFx?.basisIsbns || []), [recFx]);
+  // 芽から育った本。いつもの「加わった本」の光り方の代わりに、育つ動きにする（光っている間ずっと）
+  const sproutedRef = useRef(new Set());
+  if (recFx?.phase === "growing" && recFx.newIsbn) sproutedRef.current.add(recFx.newIsbn);
+  const [growGeom, setGrowGeom] = useState(null);
+  const scrolledFxRef = useRef(null);
+  useLayoutEffect(() => {
+    const el = shelfRef.current;
+    if (recFx?.phase !== "growing" || !el || dragId != null) { setGrowGeom(null); return; }
+    const box = el.getBoundingClientRect();
+    const base = { left: box.left + el.clientLeft, top: box.top + el.clientTop };
+    // 育つ本は縮んだところから大きくなるので、本そのものではなく入っているマスを測る
+    const at = (isbn, cell) => {
+      const t = el.querySelector(`[data-isbn="${isbn}"]`);
+      const r = t && (cell ? t.parentElement : t).getBoundingClientRect();
+      return r ? { x: r.left - base.left + r.width / 2, y: r.top - base.top + r.height / 2, el: t } : null;
+    };
+    const target = at(recFx.newIsbn, true);
+    if (!target) { setGrowGeom(null); return; }
+    if (scrolledFxRef.current !== recFx.id) {
+      scrolledFxRef.current = recFx.id;
+      target.el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+    // 根拠の本が多いときは、近い本から8冊まで
+    const roots = (recFx.basisIsbns || [])
+      .filter(i => i !== recFx.newIsbn)
+      .map(i => ({ isbn: i, p: at(i, false) }))
+      .filter(r => r.p)
+      .sort((a, b) => Math.hypot(a.p.x - target.x, a.p.y - target.y) - Math.hypot(b.p.x - target.x, b.p.y - target.y))
+      .slice(0, 8);
+    setGrowGeom({ w: el.clientWidth, h: el.clientHeight, target, roots });
+  }, [recFx, shownCells, cols, visibleBooks, dragId, measureTick]);
+
+  const tileFx = (isbn, arrived) => {
+    if (sproutedRef.current.has(isbn) && (arrived || recFx?.newIsbn === isbn)) return "sprout";
+    if (seedIsbns.has(isbn)) return recFx?.phase === "growing" ? "root" : "seed";
+    return null;
   };
 
   // ── 強調（背表紙の本棚と同じ決まり）──
-  // 意味づけの強調があればそれだけを光らせてほかを沈める。なければ
+  // 意味づけの強調があればそれだけを光らせてほかを沈める。次に、つながりの表示中なら
+  // 中心の本とつながる本を光らせてほかを沈める。どちらもなければ
   // 詳細を開いている本 → 対話で話題にした本 の順に印を付ける。
   const { marks, dimOthers } = useMemo(() => {
     const layers = Object.values(conceptHighlights || {});
@@ -419,11 +594,18 @@ export default function GridShelfView() {
       layers.forEach(l => (l.isbns || []).forEach(i => { if (!m[i]) m[i] = { color: l.color, dashed: false, width: 3 }; }));
       return { marks: m, dimOthers: true };
     }
+    if (connections && connLinks) {
+      const m = { [connections.isbn]: { color: "#fff", dashed: false, width: 3, center: true } };
+      Object.entries(connLinks).forEach(([i, links]) => {
+        m[i] = { color: links[0].color, dashed: false, width: 3, note: links.map(l => l.note).join("\n") };
+      });
+      return { marks: m, dimOthers: true };
+    }
     if (focusIsbn) return { marks: { [focusIsbn]: { color: "#ff9d3d", dashed: false, width: 2 } }, dimOthers: false };
     const m = {};
     (highlightIsbns || []).forEach(i => { m[i] = { color: "#ff9d3d", dashed: true, width: 3 }; });
     return { marks: m, dimOthers: false };
-  }, [conceptHighlights, focusIsbn, highlightIsbns]);
+  }, [conceptHighlights, connections, connLinks, focusIsbn, highlightIsbns]);
 
   // 1行ずつ、マスの並びの下に棚板を敷く
   const rowsView = [];
@@ -453,10 +635,12 @@ export default function GridShelfView() {
               dimmed={dimOthers && !marks[tb.isbn]}
               dragging={ghost}
               arrived={arrivedIds.has(tb.id)}
+              fx={tileFx(tb.isbn, arrivedIds.has(tb.id))}
               hidden={ghost && tiles.length > 1}
               selected={selectedIds.has(tb.id)}
+              onHover={connections ? (on) => setHoverIsbn(on ? tb.isbn : (h => (h === tb.isbn ? null : h))) : undefined}
               onClick={(e) => {
-                if (selectMode || e.shiftKey || e.ctrlKey || e.metaKey) toggleSelect(tb.id);
+                if (e.shiftKey || e.ctrlKey || e.metaKey) toggleSelect(tb.id);
                 else setFocusIsbn(tb.isbn);
               }}
               onDragStart={e => {
@@ -471,7 +655,7 @@ export default function GridShelfView() {
       );
     }
     rowsView.push(
-      <div key={`row-${row}`} style={s.row}>
+      <div key={`row-${row}`} style={s.row} data-row={row}>
         <div style={{ ...s.grid, gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>{cellsGrid}</div>
         <div style={s.board} />
       </div>
@@ -479,7 +663,10 @@ export default function GridShelfView() {
   }
 
   return (
-    <div style={{ ...s.wrap, maxWidth: Math.min(1100, cols * 112 + 40) }}>
+    <div ref={wrapRef} style={{ ...s.wrap, maxWidth: Math.min(1100, cols * 112 + 40) }} onMouseDown={startMarquee}>
+      {marquee && (
+        <div style={{ ...s.marquee, left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }} />
+      )}
       <style>{`
         @keyframes gridBookArrive {
           0%   { transform: scale(0.6); box-shadow: 0 0 0 0 rgba(255,190,70,0.95); }
@@ -493,36 +680,64 @@ export default function GridShelfView() {
         .grid-book-arrived {
           animation: gridBookArrive 0.7s ease-out, gridBookGlow 1.4s ease-in-out 0.7s infinite;
         }
+        ${REC_PROGRESS_CSS}
+        /* 探し中: 根拠の本がうっすら緑に脈打つ */
+        @keyframes gridSeed {
+          0%, 100% { box-shadow: 0 0 0 2px rgba(120,200,90,0.55), 0 0 8px 2px rgba(120,200,90,0.25); }
+          50%      { box-shadow: 0 0 0 3px rgba(150,220,110,0.95), 0 0 18px 6px rgba(120,200,90,0.55); }
+        }
+        .grid-book-seed { animation: gridSeed 1.6s ease-in-out infinite; }
+        /* 見つかった: 根拠の本から芽が出る瞬間に、根元が一度強く光る */
+        @keyframes gridRoot {
+          0%   { box-shadow: 0 0 0 3px rgba(150,220,110,1), 0 0 22px 8px rgba(120,200,90,0.7); }
+          100% { box-shadow: 0 0 0 0 rgba(120,200,90,0), 0 0 0 0 rgba(120,200,90,0); }
+        }
+        .grid-book-root { animation: gridRoot 2.4s ease-out both; }
+        /* 芽の先で、新しい本が下から育つ（つるが届くまでは見せない） */
+        @keyframes gridSprout {
+          0%   { transform: scale(0.05, 0.1); opacity: 0; box-shadow: 0 0 0 0 rgba(120,200,90,0.9); }
+          45%  { transform: scale(0.55, 0.75); opacity: 1; }
+          75%  { transform: scale(1.08); box-shadow: 0 0 0 7px rgba(140,210,100,0.55); }
+          100% { transform: scale(1); box-shadow: 0 0 14px 4px rgba(255,190,70,0.55); }
+        }
+        .grid-book-sprout {
+          transform-origin: 50% 100%;
+          animation: gridSprout 1.1s cubic-bezier(.25,.8,.3,1.15) 1.05s both, gridBookGlow 1.4s ease-in-out 2.15s infinite;
+        }
+        @keyframes gridVineDraw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+        @keyframes gridVineFade { to { opacity: 0; } }
+        .grid-vines { animation: gridVineFade 0.8s ease-in 2.6s forwards; }
+        .grid-vine { stroke-dasharray: 1; stroke-dashoffset: 1; animation: gridVineDraw 1.1s cubic-bezier(.4,0,.2,1) forwards; }
+        @keyframes gridLeaf { from { transform: scale(0); } to { transform: scale(1); } }
+        .grid-leaf { transform-box: fill-box; transform-origin: 0% 50%; transform: scale(0); animation: gridLeaf 0.35s ease-out forwards; }
+        @keyframes gridBurst { 0% { r: 4; opacity: 0.9; } 100% { r: 46; opacity: 0; } }
+        .grid-burst { opacity: 0; animation: gridBurst 0.9s ease-out 1.0s forwards; }
+        @keyframes gridUndoBar { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+        .grid-undo-bar { transform-origin: left; animation: gridUndoBar ${UNDO_MS}ms linear forwards; }
+        @keyframes gridConnDraw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+        .grid-conn-line {
+          stroke-dasharray: 1; stroke-dashoffset: 0;
+          animation: gridConnDraw 0.6s ease-out;
+        }
       `}</style>
-      <div style={s.toolbar}>
-        <button
-          style={{ ...s.selectBtn, ...(selectMode ? s.selectBtnOn : {}) }}
-          onClick={() => (selectMode ? clearSelection() : setSelectMode(true))}
-          title="クリックで本を選び、まとめて動かす（Shift / Ctrl / ⌘ を押しながらクリックでも選べます）"
-        >
-          {selectMode ? "選ぶのをやめる" : "まとめて選ぶ"}
-        </button>
+      <div style={s.toolbar} data-no-marquee>
+        {selectedBooks.length === 0 && visibleBooks.length > 1 && (
+          <span style={s.selectHint}>本のない所から横になぞると、同じ段の本をまとめて選べます</span>
+        )}
         {selectedBooks.length > 0 && (
           <div style={s.bulkBar}>
             <span style={s.bulkCount}>{selectedBooks.length}冊を選択中</span>
             <span style={s.bulkHint}>選んだ本をドラッグすると、まとめて動きます</span>
-            {otherShelves.length > 0 && (
-              <select
-                style={s.bulkSelect}
-                value=""
-                onChange={e => moveSelectedToShelf(e.target.value)}
-                disabled={bulkBusy}
-                title="選んだ本をまとめて別の本棚へ移す"
-              >
-                <option value="">別の本棚へ移す…</option>
-                {otherShelves.map(sh => <option key={sh.id} value={sh.id}>{sh.name}</option>)}
-              </select>
-            )}
-            <button style={s.bulkBtn} onClick={removeSelected} disabled={bulkBusy}>外す</button>
-            <button style={s.bulkBtn} onClick={clearSelection} disabled={bulkBusy}>選択を解除</button>
+            <button style={s.bulkBtn} onClick={removeSelected}>外す</button>
+            <button style={s.bulkBtn} onClick={clearSelection}>選択を解除</button>
           </div>
         )}
         <span style={{ flex: 1 }} />
+        {saveState && (
+          <span style={{ ...s.saveState, ...(saveState === "error" ? s.saveStateError : {}) }} title="並べ替えは自動で保存されます">
+            {{ pending: "保存待ち…", saving: "保存しています…", saved: "並びを保存しました ✓", error: "保存できませんでした" }[saveState]}
+          </span>
+        )}
         <span style={s.toolLabel}>1行の冊数</span>
         <button
           style={{ ...s.stepBtn, ...(cols <= GRID_MIN_COLS || changingCols ? s.stepBtnOff : {}) }}
@@ -540,10 +755,57 @@ export default function GridShelfView() {
           aria-label="1行の冊数を増やす"
         >＋</button>
       </div>
-      {visibleBooks.length === 0 && (
-        <div style={s.empty}>本棚に本がありません。登録した本がここに並びます。</div>
+      <div ref={shelfRef} style={s.shelf}>
+        {rowsView}
+        {myBookshelf && visibleBooks.length === 0 && <EmptyShelf />}
+        {lineGeom && (
+          <svg style={s.lines} width={lineGeom.w} height={lineGeom.h} aria-hidden="true">
+            {/* マウスを乗せた本への線は最後に描いて、いちばん上に出す */}
+            {[...lineGeom.lines].sort((a, b) => (a.isbn === hoverIsbn) - (b.isbn === hoverIsbn)).map(l => {
+              const hot = hoverIsbn && l.isbn === hoverIsbn;
+              const cold = hoverIsbn && hoverIsbn !== connections?.isbn && !hot;
+              const { x: x1, y: y1 } = lineGeom.center;
+              const { x: x2, y: y2 } = l.to;
+              // 同じ本へ何種類もつながるときは、少しずつ曲げて重ならないようにする
+              const dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy) || 1;
+              const off = 18 + l.bend * 26;
+              const cx = (x1 + x2) / 2 - (dy / len) * off;
+              const cy = (y1 + y2) / 2 + (dx / len) * off;
+              return (
+                <g key={l.id} style={{ opacity: cold ? 0.18 : 1, transition: "opacity 0.15s" }}>
+                  <path d={`M${x1},${y1} Q${cx},${cy} ${x2},${y2}`} fill="none" stroke="rgba(0,0,0,0.45)" strokeWidth={hot ? 8 : 5} strokeLinecap="round" />
+                  <path d={`M${x1},${y1} Q${cx},${cy} ${x2},${y2}`} fill="none" stroke={l.color} strokeWidth={hot ? 4.5 : 2.5} strokeLinecap="round" pathLength={1} className="grid-conn-line" />
+                  <circle cx={x2} cy={y2} r={hot ? 6 : 4.5} fill={l.color} stroke="#fff" strokeWidth={1.5} />
+                </g>
+              );
+            })}
+            <circle cx={lineGeom.center.x} cy={lineGeom.center.y} r={6} fill="#fff" stroke="#ff9d3d" strokeWidth={2.5} />
+          </svg>
+        )}
+        {growGeom && <GrowVines key={recFx?.id} geom={growGeom} />}
+        {lineGeom && hoverIsbn && lineGeom.pos[hoverIsbn] && connLinks?.[hoverIsbn] && (
+          <ConnectionTip
+            pos={lineGeom.pos[hoverIsbn]}
+            shelfWidth={lineGeom.w}
+            title={visibleBooks.find(b => b.isbn === hoverIsbn)?.title}
+            links={connLinks[hoverIsbn]}
+          />
+        )}
+      </div>
+      {recFx?.phase === "seeking" && dragId == null && (
+        <SeekingBadge fx={recFx} raised={!!connections} />
       )}
-      <div style={s.shelf}>{rowsView}</div>
+      {connections && dragId == null && (
+        <ConnectionLegend connections={connections} onToggle={toggleConnectionKind} onClose={clearConnections} />
+      )}
+
+      {undoInfo && (
+        <div key={undoInfo.id} style={s.undo} role="status" data-no-marquee>
+          <span>{undoInfo.text}</span>
+          <button style={s.undoBtn} onClick={runUndo}>元に戻す</button>
+          <span style={s.undoBar} className="grid-undo-bar" />
+        </div>
+      )}
 
       {/* ゴミ箱（ドラッグ中だけ出す） */}
       <div
@@ -569,8 +831,197 @@ export default function GridShelfView() {
   );
 }
 
+// 本棚が空のとき、真ん中に出す入口。書名を入れればそのまま「本を探す」で結果が出る。
+// 手元に取っておいた本があれば、ここからまとめて並べられる
+function EmptyShelf() {
+  const navigate = useNavigate();
+  const { myHand, refreshMyHand } = useContext(MyHandContext);
+  const { fetchBookshelf, period } = useContext(MyBookshelfContext);
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState(false);
+  const go = (e) => {
+    e.preventDefault();
+    navigate(q.trim() ? `/Search?q=${encodeURIComponent(q.trim())}` : "/Search");
+  };
+  const shelveHand = async () => {
+    if (busy || !myHand.length) return;
+    setBusy(true);
+    try {
+      await fetch(`${API}/books/add_from_hand?period=${period}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isbns: myHand.map(b => b.isbn) }),
+      });
+      await Promise.all([fetchBookshelf(), refreshMyHand()]);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div style={s.emptyWrap} data-no-marquee>
+      <div style={s.emptyCard}>
+        <div style={s.emptyIcon}>📚</div>
+        <div style={s.emptyTitle}>まだ本がありません</div>
+        <div style={s.emptyText}>好きな本を入れて、本棚を育てはじめましょう</div>
+        <form onSubmit={go} style={s.emptyForm}>
+          <input
+            style={s.emptyInput}
+            value={q}
+            onChange={e => setQ(e.target.value)}
+            placeholder="本の名前・著者・ISBN"
+            autoFocus
+          />
+          <button type="submit" style={s.emptyBtn}>本を探す</button>
+        </form>
+        {myHand.length > 0 && (
+          <button style={s.emptyHandBtn} onClick={shelveHand} disabled={busy}>
+            {busy ? "並べています…" : `手元の本 ${myHand.length}冊を並べる`}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// 根拠の本から新しい本へ伸びるつる。少し曲げて伸ばし、途中に葉を付け、届いたところで光が弾ける
+function GrowVines({ geom }) {
+  const { w, h, target, roots } = geom;
+  return (
+    <svg style={s.lines} width={w} height={h} aria-hidden="true">
+      <g className="grid-vines">
+        {roots.map((r, i) => {
+          const { x: x1, y: y1 } = r.p;
+          const { x: x2, y: y2 } = target;
+          const dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy) || 1;
+          const off = Math.min(60, len * 0.28) * (i % 2 ? -1 : 1);
+          const cx = (x1 + x2) / 2 - (dy / len) * off;
+          const cy = (y1 + y2) / 2 + (dx / len) * off;
+          const d = `M${x1},${y1} Q${cx},${cy} ${x2},${y2}`;
+          // 2次ベジェの途中の点と向き（葉を付ける）
+          const leaf = (t, side) => {
+            const px = (1 - t) ** 2 * x1 + 2 * (1 - t) * t * cx + t * t * x2;
+            const py = (1 - t) ** 2 * y1 + 2 * (1 - t) * t * cy + t * t * y2;
+            const tx = 2 * (1 - t) * (cx - x1) + 2 * t * (x2 - cx);
+            const ty = 2 * (1 - t) * (cy - y1) + 2 * t * (y2 - cy);
+            const ang = (Math.atan2(ty, tx) * 180) / Math.PI + side * 50;
+            return { px, py, ang };
+          };
+          const delay = i * 0.08;
+          return (
+            <g key={r.isbn}>
+              <path d={d} fill="none" stroke="rgba(20,40,10,0.5)" strokeWidth={6} strokeLinecap="round" pathLength={1}
+                className="grid-vine" style={{ animationDelay: `${delay}s` }} />
+              <path d={d} fill="none" stroke={SEEK_GREEN} strokeWidth={3} strokeLinecap="round" pathLength={1}
+                className="grid-vine" style={{ animationDelay: `${delay}s` }} />
+              {[[0.38, 1], [0.66, -1]].map(([t, side]) => {
+                const { px, py, ang } = leaf(t, side);
+                return (
+                  <g key={t} transform={`translate(${px} ${py}) rotate(${ang})`}>
+                    <path d="M0,0 Q6,-6 13,0 Q6,6 0,0" fill="#8fd16f" stroke="#3f7d2e" strokeWidth={1}
+                      className="grid-leaf" style={{ animationDelay: `${delay + 0.3 + t * 0.7}s` }} />
+                  </g>
+                );
+              })}
+              <circle cx={x1} cy={y1} r={4.5} fill={SEEK_GREEN} stroke="#fff" strokeWidth={1.5} />
+            </g>
+          );
+        })}
+        <circle cx={target.x} cy={target.y} r={4} fill="none" stroke="#b6ea8f" strokeWidth={3} className="grid-burst" />
+      </g>
+    </svg>
+  );
+}
+
+// おすすめの本を探している間、本棚の下に浮かべる「本を探し中」の札
+function SeekingBadge({ fx, raised }) {
+  const shown = useCreepingPct(fx.pct, fx.next);
+  const done = shown >= 100;
+  return (
+    <div style={{ ...s.seek, ...(raised ? { bottom: 78 } : {}) }} role="status" data-no-marquee>
+      <SeekRing pct={shown} size={40} />
+      <div style={s.seekBody}>
+        <div style={s.seekHead}>
+          <span style={s.seekTitle}>{done ? "見つかりました" : "本を探し中"}</span>
+          <span style={s.seekPct}>{Math.floor(shown)}%</span>
+        </div>
+        <div style={s.seekBar}><div style={{ ...s.seekFill, width: `${shown}%` }} /></div>
+        <div style={s.seekLabel}>
+          {done ? "根拠の本から育てます" : fx.label}
+          {!done && fx.basis ? `（${fx.basis}から）` : ""}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// つながっている本にマウスを乗せたときの、つながりの理由の札（本の横に出す）
+function ConnectionTip({ pos, shelfWidth, title, links }) {
+  const right = pos.x > shelfWidth * 0.6; // 右寄りの本は左側に出す
+  return (
+    <div
+      style={{
+        ...s.tip,
+        top: pos.y,
+        ...(right ? { right: shelfWidth - pos.x + 46 } : { left: pos.x + 46 }),
+      }}
+    >
+      {title && <div style={s.tipTitle}>{title}</div>}
+      {links.map(l => (
+        <div key={l.key} style={s.tipRow}>
+          <span style={{ ...s.legendDot, background: l.color, borderColor: l.color }} />
+          {l.note}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// 「つながりを棚で見る」の凡例。本棚を押し下げないよう、画面の下に小さく浮かべておき、
+// マウスを乗せると種類の一覧が開く。種類ごとに押すと線を出したり消したりできる
+function ConnectionLegend({ connections, onToggle, onClose }) {
+  const [open, setOpen] = useState(false);
+  const total = new Set(connections.kinds.flatMap(k => k.items.map(i => i.isbn))).size;
+  return (
+    <div style={s.legend} data-no-marquee onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+      {open && (
+        <>
+          <div style={s.legendChips}>
+            {connections.kinds.map(k => (
+              <button
+                key={k.key}
+                onClick={() => onToggle(k.key)}
+                style={{ ...s.legendChip, ...(k.on ? { borderColor: k.color } : s.legendChipOff) }}
+                title={k.on ? "押すと線を消します" : "押すと線を出します"}
+              >
+                <span style={{ ...s.legendDot, background: k.on ? k.color : "transparent", borderColor: k.color }} />
+                {k.concept ? <><span style={s.legendKind}>意味づけ</span>{k.label}</> : k.label}
+                <span style={s.legendNum}>{k.items.length ? `${k.items.length}冊` : "この本だけ"}</span>
+              </button>
+            ))}
+          </div>
+          {!connections.kinds.some(k => k.concept) && (
+            <div style={s.legendHint}>この本にはまだ意味づけがありません。対話で話すと、意味づけのつながりが増えます。</div>
+          )}
+        </>
+      )}
+      <div style={s.legendHead}>
+        <span style={s.legendDots}>
+          {connections.kinds.filter(k => k.on && k.items.length).map(k => (
+            <span key={k.key} style={{ ...s.legendDot, background: k.color, borderColor: k.color }} />
+          ))}
+        </span>
+        <span style={s.legendTitle}>『{connections.title}』のつながり</span>
+        <span style={s.legendCount}>{total ? `${total}冊` : "つながりなし"}</span>
+        {!open && <span style={s.legendMore}>種類を選ぶ ▴</span>}
+        <button style={s.legendClose} onClick={onClose} aria-label="つながりを閉じる">✕</button>
+      </div>
+    </div>
+  );
+}
+
 // 1冊の表紙。表紙が取れなければ書名入りの札にする
-function BookTile({ book, mark, dimmed, dragging, hidden, arrived, selected, onClick, onDragStart, onDragEnd }) {
+// fx: おすすめの演出。"seed"（探し中の根拠の本）/ "root"（芽が出る根拠の本）/ "sprout"（芽から育つ新しい本）
+function BookTile({ book, mark, dimmed, dragging, hidden, arrived, fx, selected, onHover, onClick, onDragStart, onDragEnd }) {
   const proxy = `${API}/register/cover/${book.isbn}`;
   const [src, setSrc] = useState(book.cover || proxy);
   const [failed, setFailed] = useState(false);
@@ -584,18 +1035,26 @@ function BookTile({ book, mark, dimmed, dragging, hidden, arrived, selected, onC
   return (
     <div
       draggable
-      className={arrived ? "grid-book-arrived" : undefined}
+      data-isbn={book.isbn}
+      data-layout-id={book.id}
+      onMouseEnter={onHover && (() => onHover(true))}
+      onMouseLeave={onHover && (() => onHover(false))}
+      className={
+        fx === "sprout" ? "grid-book-sprout"
+          : arrived ? "grid-book-arrived"
+          : fx ? `grid-book-${fx}` : undefined
+      }
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
       onClick={onClick}
-      title={tip}
+      title={onHover ? undefined : tip}
       style={{
         ...s.tile,
         opacity: hidden ? 0 : dragging ? 0.35 : dimmed ? 0.22 : 1,
         ...(mark ? {
           outline: `${mark.width}px ${mark.dashed ? "dashed" : "solid"} ${mark.color}`,
           outlineOffset: 3,
-          boxShadow: `0 0 10px ${mark.color}99`,
+          boxShadow: mark.center ? "0 0 0 6px #ff9d3d, 0 0 22px 6px rgba(255,157,61,0.8)" : `0 0 10px ${mark.color}99`,
         } : {}),
         ...(selected ? s.tileSelected : {}),
       }}
@@ -613,6 +1072,7 @@ function BookTile({ book, mark, dimmed, dragging, hidden, arrived, selected, onC
       )}
       {book.recommended && <span style={s.badge}>✦</span>}
       {book.is_new && <span style={s.newBadge}>新</span>}
+      {book.unread && <span style={s.unreadBadge} title="まだ読んでいない本">未読</span>}
       {selected && <span style={s.checkBadge}>✓</span>}
     </div>
   );
@@ -624,21 +1084,30 @@ const s = {
     display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap",
     margin: "0 0 10px",
   },
-  selectBtn: {
-    height: 30, padding: "0 14px", borderRadius: 999, border: "1px solid #e0d8c0",
-    background: "#fff", color: "#6b5a3e", fontSize: 12, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+  saveState: { fontSize: 11.5, color: "#8a9a7a", marginRight: 6, whiteSpace: "nowrap" },
+  saveStateError: { color: "#b3261e" },
+  undo: {
+    position: "fixed", left: "50%", bottom: 28, transform: "translateX(-50%)", zIndex: 2500,
+    display: "flex", alignItems: "center", gap: 14, padding: "10px 12px 10px 18px", overflow: "hidden",
+    borderRadius: 12, background: "#3a2f22", color: "#fff", fontSize: 13.5,
+    boxShadow: "0 8px 28px rgba(0,0,0,0.3)", whiteSpace: "nowrap",
   },
-  selectBtnOn: { background: "#3a7bd5", borderColor: "#3a7bd5", color: "#fff" },
+  undoBtn: {
+    padding: "5px 14px", borderRadius: 999, border: "none", background: "#f1d98a", color: "#3a2f22",
+    fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+  },
+  undoBar: { position: "absolute", left: 0, bottom: 0, height: 3, width: "100%", background: "#f1d98a" },
+  selectHint: { fontSize: 11.5, color: "#a08a66" },
+  marquee: {
+    position: "absolute", zIndex: 20, pointerEvents: "none",
+    border: "1.5px solid #3a7bd5", background: "rgba(58,123,213,0.12)", borderRadius: 4,
+  },
   bulkBar: {
     display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap",
     padding: "4px 6px 4px 12px", borderRadius: 999, background: "#eaf2fd", border: "1px solid #c7dbf7",
   },
   bulkCount: { fontSize: 12, fontWeight: 700, color: "#2a5ea8" },
   bulkHint: { fontSize: 11, color: "#5a7fb5" },
-  bulkSelect: {
-    height: 26, borderRadius: 999, border: "1px solid #c7dbf7", background: "#fff", color: "#2a5ea8",
-    fontSize: 12, fontFamily: "inherit", padding: "0 8px",
-  },
   bulkBtn: {
     height: 26, padding: "0 10px", borderRadius: 999, border: "1px solid #c7dbf7", background: "#fff",
     color: "#2a5ea8", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit",
@@ -659,10 +1128,88 @@ const s = {
   },
   stepBtnOff: { opacity: 0.4, cursor: "default" },
   colsValue: { minWidth: 34, textAlign: "center", fontSize: 13, fontWeight: 700, color: "#4a3728" },
-  empty: { textAlign: "center", color: "#9a8a6a", fontSize: 13, padding: "12px 0 16px" },
+  emptyWrap: {
+    position: "absolute", inset: 0, zIndex: 8, display: "flex", alignItems: "center", justifyContent: "center",
+    padding: 16, boxSizing: "border-box",
+  },
+  emptyCard: {
+    width: "min(420px, 100%)", boxSizing: "border-box", padding: "24px 24px 20px", borderRadius: 18,
+    background: "rgba(253,250,242,0.97)", boxShadow: "0 12px 36px rgba(0,0,0,0.35)", textAlign: "center",
+  },
+  emptyIcon: { fontSize: 30, marginBottom: 6 },
+  emptyTitle: { fontFamily: "serif", fontSize: 18, fontWeight: 700, color: "#2a1f0e" },
+  emptyText: { fontSize: 13, color: "#8a7a5a", margin: "4px 0 16px" },
+  emptyForm: { display: "flex", gap: 8 },
+  emptyInput: {
+    flex: 1, minWidth: 0, padding: "11px 14px", borderRadius: 999, border: "1px solid #d0c4a8",
+    fontSize: 14, background: "#fff", outline: "none", fontFamily: "inherit",
+  },
+  emptyBtn: {
+    padding: "11px 20px", borderRadius: 999, border: "none", background: "#c9a84c", color: "#fff",
+    fontSize: 14, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
+  },
+  emptyHandBtn: {
+    marginTop: 12, padding: "8px 16px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff",
+    color: "#6b5a3e", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+  },
   // 本棚の外枠（暗い奥板と左右の側板）。中の行ごとに棚板で仕切る
+  // 画面の下に浮かべる（ドラッグ中はゴミ箱が同じ場所に出るので隠す）
+  legend: {
+    position: "sticky", bottom: 22, zIndex: 1500, margin: "14px auto 0", width: "fit-content",
+    maxWidth: "min(720px, 100%)", boxSizing: "border-box",
+    padding: "8px 10px 8px 14px", borderRadius: 18,
+    background: "rgba(255,250,242,0.96)", border: "1px solid #f0d9b5",
+    boxShadow: "0 6px 24px rgba(60,40,10,0.22)", backdropFilter: "blur(6px)",
+  },
+  legendHead: { display: "flex", alignItems: "center", gap: 10, whiteSpace: "nowrap" },
+  legendDots: { display: "inline-flex", gap: 3 },
+  legendMore: { fontSize: 11, color: "#b8963a" },
+  legendTitle: {
+    fontFamily: "serif", fontSize: 13.5, fontWeight: 700, color: "#4a3728",
+    overflow: "hidden", textOverflow: "ellipsis", minWidth: 0,
+  },
+  tip: {
+    position: "absolute", transform: "translateY(-50%)", zIndex: 6, pointerEvents: "none",
+    maxWidth: 260, padding: "8px 11px", borderRadius: 10,
+    background: "rgba(255,252,246,0.97)", boxShadow: "0 6px 20px rgba(0,0,0,0.35)",
+    fontSize: 12, color: "#3d3020", lineHeight: 1.6,
+  },
+  tipTitle: { fontFamily: "serif", fontWeight: 700, fontSize: 13, color: "#2a1f0e", marginBottom: 4 },
+  tipRow: { display: "flex", alignItems: "flex-start", gap: 6 },
+  legendCount: { fontSize: 12, color: "#9a7a52" },
+  legendClose: {
+    width: 24, height: 24, borderRadius: "50%", border: "none", background: "#f2e6d2",
+    color: "#6b5a3e", cursor: "pointer", fontSize: 11, lineHeight: 1,
+  },
+  legendChips: { display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 },
+  legendChip: {
+    display: "inline-flex", alignItems: "center", gap: 6, height: 28, padding: "0 10px",
+    borderRadius: 999, border: "2px solid", background: "#fff", color: "#4a3728",
+    fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", maxWidth: "100%",
+  },
+  legendChipOff: { borderColor: "#e5ded0", color: "#a99c86" },
+  legendDot: { width: 10, height: 10, borderRadius: "50%", border: "2px solid", flexShrink: 0 },
+  legendKind: { fontSize: 10.5, color: "#9a7a52", fontWeight: 700 },
+  legendNum: { fontSize: 11, color: "#9a8b76", fontWeight: 500 },
+  legendHint: { fontSize: 11.5, color: "#9a7a52", marginBottom: 8 },
+  seek: {
+    position: "sticky", bottom: 22, zIndex: 1500, margin: "14px auto 0", width: "min(360px, 100%)",
+    display: "flex", alignItems: "center", gap: 10, boxSizing: "border-box",
+    padding: "8px 14px 8px 8px", borderRadius: 18,
+    background: "rgba(248,252,244,0.97)", border: "1px solid #cfe5c2",
+    boxShadow: "0 6px 24px rgba(40,70,20,0.22)", backdropFilter: "blur(6px)",
+  },
+  seekBody: { flex: 1, minWidth: 0 },
+  seekHead: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8 },
+  seekTitle: { fontSize: 13, fontWeight: 700, color: "#3f6e34" },
+  seekPct: { fontSize: 12.5, fontWeight: 700, color: SEEK_GREEN, fontVariantNumeric: "tabular-nums" },
+  seekBar: { height: 5, borderRadius: 999, background: "#e3eedb", overflow: "hidden", margin: "5px 0 4px" },
+  seekFill: { height: "100%", borderRadius: 999, background: SEEK_GREEN, transition: "width 0.15s linear" },
+  seekLabel: { fontSize: 11.5, color: "#7d8f72", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
+  lines: { position: "absolute", left: 0, top: 0, pointerEvents: "none", zIndex: 5, overflow: "visible" },
   shelf: {
-    padding: "14px 0 0", borderRadius: 6, overflow: "hidden",
+    position: "relative",
+    padding: "14px 0 0", borderRadius: 6, overflow: "visible", // つながりの理由の札を枠の外まで出す
     background: "linear-gradient(rgba(0,0,0,0.28), rgba(0,0,0,0.28)), url(/sources/dark_wood_texture.jpg) center / 500px",
     borderLeft: "14px solid #8a6238", borderRight: "14px solid #8a6238",
     boxShadow: "0 14px 30px rgba(60,40,10,0.22)",
@@ -703,6 +1250,12 @@ const s = {
     position: "absolute", top: 3, left: 3, padding: "1px 5px", borderRadius: 999,
     background: "#e0533d", color: "#fff", fontSize: 10, fontWeight: 700, lineHeight: 1.4,
     boxShadow: "0 1px 3px rgba(0,0,0,0.35)", pointerEvents: "none",
+  },
+  // まだ読んでいない本の印（本の詳細で「読んだ」にすると消える）
+  unreadBadge: {
+    position: "absolute", bottom: 3, left: 3, padding: "1px 5px", borderRadius: 999,
+    background: "rgba(40,30,20,0.72)", color: "#f5ead6", fontSize: 9.5, fontWeight: 700, lineHeight: 1.4,
+    pointerEvents: "none",
   },
   badge: {
     position: "absolute", top: 3, right: 4, fontSize: 12, color: RECOMMENDED.badge,

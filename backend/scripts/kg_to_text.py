@@ -40,13 +40,14 @@ def fetch(pid: str) -> dict:
         books = [dict(r) for r in s.run(
             """
             MATCH (:Participant {participantId: $pid})-[own:OWNS]->(b:Book)
-            OPTIONAL MATCH (b)-[:WRITTEN_BY]->(a:Author)
+            WITH own, b, COLLECT { MATCH (b)-[w:WRITTEN_BY]->(a:Author)
+                                   RETURN coalesce(a.canonicalName, a.name)
+                                   ORDER BY coalesce(w.order, 999), a.name } AS authors
             OPTIONAL MATCH (b)-[:PUBLISHED_BY]->(pub:Publisher)
             OPTIONAL MATCH (b)-[:CLASSIFIED_AS]->(n:NDC)
             RETURN b.isbn AS isbn, b.title AS title, b.published_year AS year,
                    b.height_mm AS height, b.pages AS pages, b.spine_color AS color,
-                   b.description AS description,
-                   collect(DISTINCT coalesce(a.canonicalName, a.name)) AS authors,
+                   b.description AS description, authors,
                    collect(DISTINCT pub.name) AS publishers,
                    collect(DISTINCT n.code) AS ndc,
                    toString(own.addedAt) AS added_at

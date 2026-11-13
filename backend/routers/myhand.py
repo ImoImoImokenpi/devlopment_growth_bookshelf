@@ -1,7 +1,7 @@
 import asyncio
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, Body, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Body, Query
 from schemas import AddFromHandRequest
 from sqlalchemy.orm import Session
 from database import get_db
@@ -9,6 +9,7 @@ from models import MyHand, RegisteredBook, ShelfLayout
 from participant import resolve_participant_id
 from shelf_period import PRESENT, normalize_period
 from graph.main_kg.neo4j_crud import add_book_with_meaning
+from graph.main_kg.summarize import schedule_summaries
 
 from utils.shelf_utils import add_to_shelf
 
@@ -147,6 +148,7 @@ def add_to_hand(
 @router.post("/add_from_hand")
 async def add_from_hand(
     req: AddFromHandRequest,
+    background_tasks: BackgroundTasks,
     period: str = "present",
     db: Session = Depends(get_db),
     participant_id: str = Depends(resolve_participant_id),
@@ -191,6 +193,13 @@ async def add_from_hand(
             print(f"コミットエラー [{isbn}]: {e}")
             skipped.append(isbn)
 
+    if period == PRESENT:
+        schedule_summaries(background_tasks, added)  # 本の概要（まだなければ）
+        if added:
+            # 加えた本の棚の位置・隣どうしを知識グラフにも写す（写さないと、本を動かすまで
+            # 対話やおすすめから本が見えない）
+            from routers.bookshelf import _sync_chain_from_db
+            _sync_chain_from_db(db, participant_id)
     return {
         "message": "Success",
         "added": added,

@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import uuid
 
+from graph.main_kg.authors import AUTHOR_NAMES
 from graph.main_kg.neo4j_driver import get_session
+from graph.main_kg.reading import unread_cond
 
 _CONSTRAINTS = [
     "CREATE CONSTRAINT rc_recommendation_id IF NOT EXISTS "
@@ -64,22 +66,23 @@ def normalize_recommended_for(value: str | None) -> str:
 
 # 根拠につながる本ごとに、著者・内容テーマ・意味づけ・NDCを集める（concept/theme/book 共通）
 _BOOK_DETAILS = """
-OPTIONAL MATCH (b)-[:WRITTEN_BY]->(a:Author)
-WITH b, collect(DISTINCT a.name) AS authors
+WITH b, """ + AUTHOR_NAMES + """ AS authors
 OPTIONAL MATCH (b)-[:HAS_THEME {participantId: $pid}]->(t:Theme {participantId: $pid})
 WITH b, authors, collect(DISTINCT t.name) AS themes
 OPTIONAL MATCH (b)-[:CONCEPT {participantId: $pid}]->(o:Concept {participantId: $pid})
 WITH b, authors, themes, collect(DISTINCT o.text) AS concepts
 OPTIONAL MATCH (b)-[:CLASSIFIED_AS]->(n:NDC)
 RETURN b.isbn AS isbn, b.title AS title, authors, themes, concepts AS other_concepts,
-       head(collect(n.code)) AS ndc
+       head(collect(n.code)) AS ndc, b.description AS description, b.published_year AS published_year
 ORDER BY b.title
 """
 
 
 def get_basis_context(participant_id: str, kind: str, key: str) -> dict | None:
     """根拠のノードと、それにつながる本を返す。
-    戻り値: {kind, key, text, label, books: [{isbn, title, authors, themes, other_concepts, ndc}]}"""
+    まだ読んでいない本（graph/main_kg/reading.py）は books に入れず、冊数だけ unread_count に残す
+    （読んでいない本からおすすめを探さない）。
+    戻り値: {kind, key, text, label, books: [{isbn, title, authors, themes, other_concepts, ndc}], unread_count}"""
     with get_session() as session:
         if kind == "concept":
             head = session.run(
@@ -87,9 +90,8 @@ def get_basis_context(participant_id: str, kind: str, key: str) -> dict | None:
                 pid=participant_id, key=key,
             ).single()
             match = """
-                MATCH (:Participant {participantId: $pid})-[:OWNS]->(b:Book)
+                MATCH (:Participant {participantId: $pid})-[own:OWNS]->(b:Book)
                       -[:CONCEPT {participantId: $pid}]->(:Concept {participantId: $pid, conceptId: $key})
-                WITH DISTINCT b
             """
         elif kind == "theme":
             head = session.run(
@@ -97,9 +99,8 @@ def get_basis_context(participant_id: str, kind: str, key: str) -> dict | None:
                 pid=participant_id, key=key,
             ).single()
             match = """
-                MATCH (:Participant {participantId: $pid})-[:OWNS]->(b:Book)
+                MATCH (:Participant {participantId: $pid})-[own:OWNS]->(b:Book)
                       -[:HAS_THEME {participantId: $pid}]->(:Theme {participantId: $pid, name: $key})
-                WITH DISTINCT b
             """
         elif kind == "book":
             head = session.run(
@@ -107,21 +108,26 @@ def get_basis_context(participant_id: str, kind: str, key: str) -> dict | None:
                 pid=participant_id, key=key,
             ).single()
             match = """
-                MATCH (:Participant {participantId: $pid})-[:OWNS]->(b:Book {isbn: $key})
-                WITH DISTINCT b
+                MATCH (:Participant {participantId: $pid})-[own:OWNS]->(b:Book {isbn: $key})
             """
         else:
             return None
         if not head:
             return None
-        books = [dict(r) for r in session.run(match + _BOOK_DETAILS, pid=participant_id, key=key)]
+        unread_count = session.run(
+            match + f"WHERE {unread_cond('own')} RETURN count(DISTINCT b) AS n", pid=participant_id, key=key,
+        ).single()["n"]
+        books = [dict(r) for r in session.run(
+            match + f"WHERE NOT {unread_cond('own')} WITH DISTINCT b" + _BOOK_DETAILS, pid=participant_id, key=key,
+        )]
 
     # 意味づけ以外が根拠のときは、本についている意味づけもそのまま「つながり」として使う
     if kind == "concept":
         for b in books:
             b["other_concepts"] = [c for c in b["other_concepts"] if c != head["text"]]
     text = head["text"] or ""
-    return {"kind": kind, "key": key, "text": text, "label": basis_label(kind, text), "books": books}
+    return {"kind": kind, "key": key, "text": text, "label": basis_label(kind, text), "books": books,
+            "unread_count": unread_count}
 
 
 def get_graph_overview(participant_id: str) -> dict:
@@ -344,19 +350,20 @@ def set_recommend_checkpoint(participant_id: str, links: int) -> None:
 def pick_auto_concepts(participant_id: str, min_books: int, prefer: list[str] | None = None,
                        limit: int = 3) -> list[dict]:
     """おすすめの根拠にできる意味づけを、ふさわしい順に返す。
-    - 持ち主の本が min_books 冊以上つながっている（手がかりが少ないと外れやすいため）
+    - 持ち主が読んだ本が min_books 冊以上つながっている（手がかりが少ないと外れやすいため。
+      まだ読んでいない本は数えない）
     - まだその意味づけからおすすめを出していない
     並びは、この対話で加わった・育った意味づけ（prefer）→ つながる本が多い → 新しい の順。
     戻り値: [{concept_id, text, books}]"""
     with get_session() as session:
         rows = session.run(
-            """
-            MATCH (:Participant {participantId: $pid})-[:OWNS]->(b:Book)
-                  -[r:CONCEPT {participantId: $pid}]->(c:Concept {participantId: $pid})
-            WHERE coalesce(r.origin, '') <> 'recommendation'
+            f"""
+            MATCH (:Participant {{participantId: $pid}})-[own:OWNS]->(b:Book)
+                  -[r:CONCEPT {{participantId: $pid}}]->(c:Concept {{participantId: $pid}})
+            WHERE coalesce(r.origin, '') <> 'recommendation' AND NOT {unread_cond('own')}
             WITH c, count(DISTINCT b) AS books
             WHERE books >= $min_books
-              AND NOT EXISTS { MATCH (:Recommendation {participantId: $pid})-[:FROM_CONCEPT]->(c) }
+              AND NOT EXISTS {{ MATCH (:Recommendation {{participantId: $pid}})-[:FROM_CONCEPT]->(c) }}
             RETURN c.conceptId AS concept_id, c.text AS text, books, c.createdAt AS created_at
             """,
             pid=participant_id, min_books=min_books,
@@ -400,9 +407,8 @@ def get_removed_recommendations(participant_id: str, limit: int = 8, since=None)
             OPTIONAL MATCH (r)-[:FROM_CONCEPT]->(c:Concept)
             OPTIONAL MATCH (r)-[:FROM_THEME]->(t:Theme)
             OPTIONAL MATCH (r)-[:FROM_BOOK]->(fb:Book)
-            OPTIONAL MATCH (b)-[:WRITTEN_BY]->(a:Author)
             WITH r, b, coalesce(r.basisKind, 'concept') AS kind, coalesce(c.text, t.name, fb.title) AS basis_text,
-                 collect(DISTINCT a.name) AS authors
+                 """ + AUTHOR_NAMES + """ AS authors
             RETURN b.isbn AS isbn, b.title AS title, authors, kind, basis_text,
                    r.reason AS reason, toString(date(r.removedAt)) AS removed_at
             ORDER BY r.removedAt DESC
@@ -428,3 +434,25 @@ def get_removed_isbns(participant_id: str) -> list[str]:
             """,
             pid=participant_id,
         )]
+
+
+def get_meaning_coverage(participant_id: str) -> dict:
+    """本棚の意味づけの行き渡り具合（おすすめを足してよいかの判断に使う）。
+    持ち主の意味づけ（おすすめが付けたもの以外）を1つでも持つ本を「意味づけのある本」と数える。
+    戻り値: {books, bare, bare_recommended}
+      bare: 意味づけのない本の数 / bare_recommended: そのうち、おすすめで加わった本の数"""
+    with get_session() as session:
+        row = session.run(
+            """
+            MATCH (:Participant {participantId: $pid})-[own:OWNS]->(b:Book)
+            WITH b, own, EXISTS {
+                MATCH (b)-[r:CONCEPT {participantId: $pid}]->(:Concept {participantId: $pid})
+                WHERE coalesce(r.origin, '') <> 'recommendation'
+            } AS has_meaning
+            RETURN count(b) AS books,
+                   sum(CASE WHEN has_meaning THEN 0 ELSE 1 END) AS bare,
+                   sum(CASE WHEN NOT has_meaning AND own.addedBy = 'recommendation' THEN 1 ELSE 0 END) AS bare_recommended
+            """,
+            pid=participant_id,
+        ).single()
+        return dict(row) if row else {"books": 0, "bare": 0, "bare_recommended": 0}

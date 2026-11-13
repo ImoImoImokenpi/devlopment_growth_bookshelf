@@ -1,33 +1,40 @@
-// 本を探す画面（/Search）。書名・著者・キーワード、またはISBNで本を探し、手元に加える。
-// 手元に集めた本は、見出しの「手元の本」から育つ本棚に加える（これまでと同じ流れ）。
+// 本を探す画面（/Search）。書名・著者・キーワード、またはISBNで本を探し、
+// 「本棚に加える」で1回で本棚に並べる（手元を通すのは裏側だけ）。
+// すぐ並べない本は「手元に置く」で取っておき、あとで右の「手元の本」からまとめて本棚に加えられる。
 //
 // 使うAPIはすでにあるもの:
 //   探す       GET  /books/search?q=…   … 国会図書館 SRU と Google Books（おすすめと同じ検索）
 //   書誌の取得 GET  /register/fetch/{isbn} … 国会図書館の詳しい書誌（高さ・ページ数・分類・内容）
 //   登録       POST /register/save        … 書誌を保存する（手元に加えるには登録が要る）
-//   手元に加える POST /books/add_to_hand
+//   手元に置く  POST /books/add_to_hand
+//   本棚に加える POST /books/add_from_hand（手元に置いてから呼ぶ）
 //
 // 以前の「本の登録」画面（背表紙の写真とISBNで登録）は pages/RegisterLegacy.js に残してある。
-import { useContext, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import axios from "axios";
 import PageHeader from "../components/PageHeader";
 import { MyHandContext } from "../context/MyHandContext";
+import { MyBookshelfContext } from "../context/MyBookshelfContext";
 
 const API = "http://localhost:8000";
 
 export default function Search() {
   const { myHand, refreshMyHand } = useContext(MyHandContext);
-  const [query, setQuery] = useState("");
+  const { fetchBookshelf, period } = useContext(MyBookshelfContext);
+  // 本棚が空のときの入口などから ?q=… で来たら、その言葉ですぐ探す
+  const [params] = useSearchParams();
+  const [query, setQuery] = useState(params.get("q") || "");
   const [searched, setSearched] = useState(null);   // 探した言葉
   const [results, setResults] = useState([]);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState(null);
-  // 本ごとの手元に加える処理の状態 { [isbn]: "adding" | "added" | エラー文 }
+  // 本ごとの処理の状態 { [isbn]: "adding" | "shelved" | "handed" | エラー文 }
   const [adding, setAdding] = useState({});
 
-  const search = async (e) => {
+  const search = async (e, text) => {
     e?.preventDefault();
-    const q = query.trim();
+    const q = (text ?? query).trim();
     if (!q || searching) return;
     setSearching(true);
     setError(null);
@@ -43,8 +50,17 @@ export default function Search() {
     }
   };
 
-  // 手元に加える: 未登録なら書誌を登録してから（国会図書館の詳しい書誌があればそちらを使う）
-  const addToHand = async (book) => {
+  const autoSearchedRef = useRef(false);
+  useEffect(() => {
+    const q = params.get("q");
+    if (q && !autoSearchedRef.current) {
+      autoSearchedRef.current = true;
+      search(null, q);
+    }
+  }, [params]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 本棚に加える（toShelf）／手元に置く。未登録なら書誌を登録してから（国会図書館の詳しい書誌があればそちらを使う）
+  const addBook = async (book, toShelf) => {
     setAdding(prev => ({ ...prev, [book.isbn]: "adding" }));
     try {
       if (!book.registered) {
@@ -69,18 +85,45 @@ export default function Search() {
         form.append("book_data", JSON.stringify({ ...data, isbn: book.isbn }));
         await axios.post(`${API}/register/save`, form, { headers: { "Content-Type": "multipart/form-data" } });
       }
-      await axios.post(`${API}/books/add_to_hand`, { isbn: book.isbn });
+      if (!book.in_hand) await axios.post(`${API}/books/add_to_hand`, { isbn: book.isbn });
+      if (toShelf) {
+        const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, { isbns: [book.isbn] });
+        if (!(res.data.added || []).includes(book.isbn)) throw new Error("本棚に加えられませんでした");
+        await fetchBookshelf();
+      }
       await refreshMyHand();
-      setResults(prev => prev.map(b => (b.isbn === book.isbn ? { ...b, registered: true, in_hand: true } : b)));
-      setAdding(prev => ({ ...prev, [book.isbn]: "added" }));
+      setResults(prev => prev.map(b => (b.isbn === book.isbn
+        ? { ...b, registered: true, in_hand: !toShelf, on_shelf: toShelf || b.on_shelf } : b)));
+      setAdding(prev => ({ ...prev, [book.isbn]: toShelf ? "shelved" : "handed" }));
     } catch (err) {
-      setAdding(prev => ({ ...prev, [book.isbn]: err.response?.data?.detail || "手元に加えられませんでした" }));
+      const what = toShelf ? "本棚に加えられませんでした" : "手元に置けませんでした";
+      setAdding(prev => ({ ...prev, [book.isbn]: err.response?.data?.detail || err.message || what }));
+    }
+  };
+
+  // 手元の本をまとめて本棚に加える
+  const [handBusy, setHandBusy] = useState(false);
+  const [handMsg, setHandMsg] = useState(null);
+  const shelveHand = async () => {
+    if (!myHand.length || handBusy) return;
+    setHandBusy(true);
+    setHandMsg(null);
+    try {
+      const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, { isbns: myHand.map(b => b.isbn) });
+      const added = res.data.added || [];
+      await Promise.all([fetchBookshelf(), refreshMyHand()]);
+      setResults(prev => prev.map(b => (added.includes(b.isbn) ? { ...b, in_hand: false, on_shelf: true } : b)));
+      setHandMsg(`${added.length}冊を本棚に加えました${res.data.skipped?.length ? `（${res.data.skipped.length}冊は加えられませんでした）` : ""}`);
+    } catch (err) {
+      setHandMsg(err.response?.data?.detail || "本棚に加えられませんでした");
+    } finally {
+      setHandBusy(false);
     }
   };
 
   return (
     <div style={s.page}>
-      <PageHeader title="本を探す" sub="書名・著者・ISBNで探して、手元に加えます。手元の本は見出しの「手元の本」から本棚に置けます" />
+      <PageHeader title="本を探す" sub="書名・著者・ISBNで探して、「本棚に加える」を押すと本棚に並びます" />
 
       <div style={s.columns}>
         <div style={s.mainCol}>
@@ -112,14 +155,26 @@ export default function Search() {
 
           <div style={s.results}>
             {results.map(book => (
-              <ResultCard key={book.isbn} book={book} state={adding[book.isbn]} onAdd={() => addToHand(book)} />
+              <ResultCard
+                key={book.isbn}
+                book={book}
+                state={adding[book.isbn]}
+                onShelf={() => addBook(book, true)}
+                onHand={() => addBook(book, false)}
+              />
             ))}
           </div>
         </div>
 
         <aside style={s.handCol}>
           <div style={s.handTitle}>手元の本（{myHand.length}冊）</div>
-          <p style={s.handNote}>見出しの右の「手元の本」を開くと、ここにある本を本棚に置けます。</p>
+          <p style={s.handNote}>「手元に置く」で取っておいた本です。まとめて本棚に加えられます。</p>
+          {myHand.length > 0 && (
+            <button style={{ ...s.handShelveBtn, ...(handBusy ? s.btnOff : {}) }} onClick={shelveHand} disabled={handBusy}>
+              {handBusy ? "加えています…" : `${myHand.length}冊をすべて本棚に加える`}
+            </button>
+          )}
+          {handMsg && <div style={s.handMsg}>{handMsg}</div>}
           {myHand.length === 0 ? (
             <div style={s.handEmpty}>まだありません</div>
           ) : (
@@ -141,19 +196,30 @@ export default function Search() {
   );
 }
 
-function ResultCard({ book, state, onAdd }) {
+function ResultCard({ book, state, onShelf, onHand }) {
   const meta = [
     (book.authors || []).join("、"),
     book.publisher,
     book.published_year,
     book.pages ? `${book.pages}ページ` : null,
   ].filter(Boolean).join(" ・ ");
-  const failed = state && state !== "adding" && state !== "added";
+  const failed = state && !["adding", "shelved", "handed"].includes(state);
 
   let action;
-  if (book.in_hand) action = <span style={{ ...s.badge, ...s.badgeHand }}>{state === "added" ? "手元に加えました ✓" : "手元にあります"}</span>;
-  else if (state === "adding") action = <button style={{ ...s.addBtn, ...s.btnOff }} disabled>加えています…</button>;
-  else action = <button style={s.addBtn} onClick={onAdd}>手元に追加</button>;
+  if (book.on_shelf) {
+    action = <span style={{ ...s.badge, ...s.badgeShelf }}>{state === "shelved" ? "本棚に加えました ✓" : "本棚にあります"}</span>;
+  } else if (state === "adding") {
+    action = <button style={{ ...s.addBtn, ...s.btnOff }} disabled>加えています…</button>;
+  } else {
+    action = (
+      <>
+        {book.in_hand
+          ? <span style={{ ...s.badge, ...s.badgeHand }}>{state === "handed" ? "手元に置きました ✓" : "手元にあります"}</span>
+          : <button style={s.subBtn} onClick={onHand} title="すぐには並べず、手元に取っておく">手元に置く</button>}
+        <button style={s.addBtn} onClick={onShelf}>本棚に加える</button>
+      </>
+    );
+  }
 
   return (
     <div style={s.card}>
@@ -164,7 +230,6 @@ function ResultCard({ book, state, onAdd }) {
         <div style={s.cardIsbn}>ISBN {book.isbn}</div>
         {book.description && <div style={s.cardDesc}>{book.description}</div>}
         <div style={s.cardFoot}>
-          {book.on_shelf && <span style={{ ...s.badge, ...s.badgeShelf }}>この本棚にあります</span>}
           <span style={{ flex: 1 }} />
           {action}
         </div>
@@ -240,6 +305,15 @@ const s = {
     padding: "8px 16px", borderRadius: 999, border: "none", background: "#c9a84c", color: "#fff",
     fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
   },
+  subBtn: {
+    padding: "7px 14px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff", color: "#6b5a3e",
+    fontSize: 12.5, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
+  },
+  handShelveBtn: {
+    width: "100%", padding: "9px 12px", marginBottom: 12, borderRadius: 999, border: "none",
+    background: "#c9a84c", color: "#fff", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+  },
+  handMsg: { fontSize: 12, color: "#2e7d32", margin: "-4px 0 10px" },
   badge: { fontSize: 12, fontWeight: 700, borderRadius: 999, padding: "5px 12px", whiteSpace: "nowrap" },
   badgeHand: { background: "#e8f5e9", color: "#2e7d32" },
   badgeShelf: { background: "#f5efdd", color: "#8a7030" },

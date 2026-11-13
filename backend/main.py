@@ -13,6 +13,8 @@ import routers.register as register_router
 import routers.dialogue as dialogue_router
 import routers.recommend as recommend_router
 import routers.shelves as shelves_router
+import routers.evaluation as evaluation_router
+import routers.prompts as prompts_router  # 本棚からの問いかけ（試し。やめるときはこの行と下の登録を消す）
 from graph.recommendation.store import ensure_recommendation_schema
 from routers.search import lifespan
 
@@ -68,6 +70,8 @@ app.include_router(recommend_router.router)
 app.include_router(bookshelf_router.router)
 app.include_router(register_router.router)
 app.include_router(shelves_router.router)
+app.include_router(evaluation_router.router)
+app.include_router(prompts_router.router)
 
 @app.get("/")
 def root():

@@ -11,7 +11,7 @@ X-Shelf-Id ヘッダで送る。ほかのAPIはそれを participant_id とし�
 import logging
 import re
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from graph.main_kg.neo4j_crud import add_book_with_meaning, remove_book_ownership
 from graph.main_kg.neo4j_driver import get_session
+from graph.main_kg.summarize import schedule_summaries
 from models import Bookshelf, GenreTag, MyHand, RegisteredBook, ShelfDesign, ShelfLayout
 from participant import resolve_base_participant_id, resolve_participant_id, shelf_scope_id
 from shelf_period import PRESENT
@@ -33,10 +34,9 @@ MAX_SHELVES = 10
 
 
 def _ensure_default(db: Session, participant_id: str) -> None:
-    """最初の本棚（スコープID = 持ち主のID、これまでのデータが入っている本棚）を用意する。"""
-    exists = db.query(Bookshelf.id).filter(
-        Bookshelf.participant_id == participant_id, Bookshelf.scope_id == participant_id,
-    ).first()
+    """本棚が1つもなければ、最初の本棚（スコープID = 持ち主のID、これまでのデータが入っている本棚）を用意する。
+    最初の本棚は、空でほかに本棚があれば一覧から消せる（delete_shelf）。消したあとは作り直さない。"""
+    exists = db.query(Bookshelf.id).filter(Bookshelf.participant_id == participant_id).first()
     if not exists:
         db.add(Bookshelf(participant_id=participant_id, scope_id=participant_id,
                          name=DEFAULT_SHELF_NAME, sort_order=0))
@@ -76,6 +76,7 @@ def _shelf_json(shelf: Bookshelf, counts: dict[str, int]) -> dict:
         "name": shelf.name,
         "book_count": counts.get(shelf.scope_id, 0),
         "is_default": shelf.scope_id == shelf.participant_id,
+        "is_trial": bool(shelf.is_trial),
         "created_at": shelf.created_at.isoformat() if shelf.created_at else None,
     }
 
@@ -106,6 +107,12 @@ def list_shelves(
 
 class ShelfName(BaseModel):
     name: str
+    is_trial: bool = False
+
+
+class ShelfUpdate(BaseModel):
+    name: str | None = None
+    is_trial: bool | None = None
 
 
 @router.post("/")
@@ -126,7 +133,7 @@ def create_shelf(
         number += 1
         scope_id = shelf_scope_id(participant_id, number)
     shelf = Bookshelf(
-        participant_id=participant_id, scope_id=scope_id, name=_clean_name(body.name),
+        participant_id=participant_id, scope_id=scope_id, name=_clean_name(body.name), is_trial=body.is_trial,
         sort_order=max([s.sort_order for s in shelves] + [0]) + 1,
     )
     db.add(shelf)
@@ -138,12 +145,16 @@ def create_shelf(
 @router.patch("/{shelf_id}")
 def rename_shelf(
     shelf_id: int,
-    body: ShelfName,
+    body: ShelfUpdate,
     db: Session = Depends(get_db),
     participant_id: str = Depends(resolve_base_participant_id),
 ):
+    """名前の変更と、試し用かどうかの切り替え（試し用の本棚での対話は評価の書き出しから外す）。"""
     shelf = _get_shelf(db, participant_id, shelf_id)
-    shelf.name = _clean_name(body.name)
+    if body.name is not None:
+        shelf.name = _clean_name(body.name)
+    if body.is_trial is not None:
+        shelf.is_trial = body.is_trial
     db.commit()
     return _shelf_json(shelf, _counts(db, [shelf.scope_id]))
 
@@ -155,13 +166,23 @@ def delete_shelf(
     participant_id: str = Depends(resolve_base_participant_id),
 ):
     """本が1冊もない本棚だけを消せる。その本棚の意味づけ・対話・おすすめの記録も消える。
-    最初の本棚（これまでのデータが入っている本棚）は消せない。"""
+    最初の本棚（スコープID = 持ち主のID）は、これまでのデータの土台なので中身は消さず、
+    空で、ほかに本棚があるときだけ一覧から外す（本棚が1つもなくなったら _ensure_default で戻る）。"""
     shelf = _get_shelf(db, participant_id, shelf_id)
     scope = shelf.scope_id
-    if scope == participant_id or not scope.startswith(f"{participant_id}-S"):
-        raise HTTPException(status_code=400, detail="最初の本棚は消せません")
-    if db.query(ShelfLayout.id).filter(ShelfLayout.participant_id == scope).first():
-        raise HTTPException(status_code=409, detail="本が残っている本棚は消せません。先に本をほかの本棚へ移してください")
+    if db.query(ShelfLayout.id).filter(ShelfLayout.participant_id == scope, ShelfLayout.period == PRESENT).first():
+        raise HTTPException(status_code=409, detail="本が残っている本棚は消せません。先に本棚の本をすべて外してください")
+    if scope == participant_id:
+        others = db.query(Bookshelf.id).filter(
+            Bookshelf.participant_id == participant_id, Bookshelf.id != shelf.id,
+        ).first()
+        if not others:
+            raise HTTPException(status_code=400, detail="本棚が1つだけのときは消せません")
+        db.delete(shelf)
+        db.commit()
+        return {"status": "hidden", "id": shelf_id}
+    if not scope.startswith(f"{participant_id}-S"):
+        raise HTTPException(status_code=400, detail="この本棚は消せません")
 
     # 知識グラフ: この本棚の範囲のノード・関係だけを消す（Book などの共有ノードは残る）
     try:
@@ -191,6 +212,7 @@ class MoveBookRequest(BaseModel):
 @router.post("/move-book")
 def move_book(
     body: MoveBookRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     base_id: str = Depends(resolve_base_participant_id),
     source: str = Depends(resolve_participant_id),
@@ -231,4 +253,5 @@ def move_book(
         _sync_chain_from_db(db, target)
     except Exception as e:
         logger.warning("本棚の移動を知識グラフへ写せませんでした: %s", e)
+    schedule_summaries(background_tasks, [body.isbn])  # 本の概要（まだなければ）
     return {"status": "moved", "isbn": body.isbn, "to_scope_id": target}

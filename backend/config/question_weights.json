@@ -1,0 +1,6 @@
+{
+  "_comment": "find_question_targets の説明可能度の重み。隣り合う2冊が共有する数 × 重み の合計（graph/kg/repository.py）",
+  "author": 3,
+  "subject": 2,
+  "series": 3
+}

@@ -175,6 +175,9 @@ def run_migrations(engine) -> None:
         _add_column_if_missing(conn, "registered_books", "spine_color", "VARCHAR")
         _add_column_if_missing(conn, "shelfdesign", "last_forced_concept_count", "INTEGER DEFAULT 0")
         _add_column_if_missing(conn, "shelfdesign", "grid_cols", "INTEGER")
+        # 試し用の本棚（評価の書き出しから外す）
+        if _table_exists(conn, "bookshelves"):
+            _add_column_if_missing(conn, "bookshelves", "is_trial", "BOOLEAN NOT NULL DEFAULT 0")
 
         # --- フェーズ1: 属性タグ基盤（高さ・色の手動補正の出所を記録） ---
         _add_column_if_missing(conn, "registered_books", "spine_color_source", "VARCHAR DEFAULT 'auto_colorthief'")

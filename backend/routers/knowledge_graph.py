@@ -5,11 +5,14 @@
 
 意味づけ(Concept)の追加は本棚対話（routers/dialogue.py）から行う。
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from graph.main_kg.neo4j_crud import get_book_basic, get_growth_stats, save_book_impression
 from graph.recommendation.store import get_book_recommendation
+from graph.main_kg.related import DEFAULT_YEARS, related_books
+from graph.main_kg.summaries import get_book_summary
+from graph.main_kg.reading import READ_STATUSES, get_read_status, set_read_status
 from participant import resolve_participant_id
 
 router = APIRouter(prefix="/knowledge_graph")
@@ -23,6 +26,9 @@ def get_book_basic_endpoint(isbn: str, participant_id: str = Depends(resolve_par
     if not data:
         raise HTTPException(status_code=404, detail="本が見つかりません")
     data["recommendation"] = get_book_recommendation(participant_id, isbn)
+    # 本の概要（LLMが書誌の内容紹介文からまとめたもの。持ち主の意味づけとは別）
+    data["summary"] = get_book_summary(isbn)
+    data["read_status"] = get_read_status(participant_id, isbn)
     return data
 
 
@@ -40,6 +46,38 @@ def save_book_impression_endpoint(
     上書きではなく追記なので、感想の変遷が履歴として残る。"""
     save_book_impression(isbn, body.text, participant_id=participant_id)
     return {"ok": True}
+
+
+class ReadStatusRequest(BaseModel):
+    status: str  # "read" / "unread"
+
+
+@router.post("/book/{isbn}/read-status")
+def save_read_status(
+    isbn: str,
+    body: ReadStatusRequest,
+    participant_id: str = Depends(resolve_participant_id),
+):
+    """読んだ・まだ読んでいないを記録する。まだ読んでいない本は、おすすめの根拠にしない。"""
+    if body.status not in READ_STATUSES:
+        raise HTTPException(status_code=400, detail="status は read か unread です")
+    if not set_read_status(participant_id, isbn, body.status):
+        raise HTTPException(status_code=404, detail="この本棚にその本はありません")
+    return {"ok": True, "status": body.status}
+
+
+@router.get("/book/{isbn}/related")
+def get_related_books(
+    isbn: str,
+    years: int = Query(DEFAULT_YEARS, ge=0, le=100),
+    participant_id: str = Depends(resolve_participant_id),
+):
+    """本棚の中で、この本と関係する本（同じ著者・同じ分類・年代が近い・隣り合う）。
+    保存せずにそのつど知識グラフから求める。years は「年代が近い」とみなす差（既定5年、ちょうどを含む）。"""
+    data = related_books(participant_id, isbn, years)
+    if data is None:
+        raise HTTPException(status_code=404, detail="この本棚にその本はありません")
+    return data
 
 
 @router.get("/growth")

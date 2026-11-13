@@ -1,6 +1,5 @@
-// アプリ共通の上部ナビバー。メインの3画面を行き来する。
+// アプリ共通の上部ナビバー。メインの2画面を行き来する。
 //   育つ本棚   (/)          : 自分の本棚（背表紙を自由に並べ替えられる）
-//   ギャラリー (/Gallery)   : 登録済みの本をすべて表示。ここから本を「手元」に追加する
 //   本を探す   (/Search)    : 書名・著者・ISBNで本を探して、手元に加える
 // 右端の「手元の本」から、手元に集めた本を育つ本棚へ加える(HandPanel)。
 import { useContext, useState } from "react";
@@ -16,14 +15,6 @@ const LINKS = [
     icon: (
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <rect x="3" y="3" width="4" height="18" /><rect x="8" y="5" width="4" height="16" /><path d="M14 6.5l3.8-1 3.7 14.5-3.8 1z" />
-      </svg>
-    ),
-  },
-  {
-    to: "/Gallery", label: "ギャラリー",
-    icon: (
-      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <rect x="3" y="3" width="7" height="7" /><rect x="14" y="3" width="7" height="7" /><rect x="3" y="14" width="7" height="7" /><rect x="14" y="14" width="7" height="7" />
       </svg>
     ),
   },

@@ -14,8 +14,30 @@
 from graph.main_kg.neo4j_driver import get_session
 from collections import defaultdict
 from utils.shelf_geometry import SHELF_MODE
+from graph.main_kg.book_features import derive_features, split_creators
+from graph.main_kg.authors import AUTHOR_NAMES
 from datetime import datetime
 import uuid
+
+
+def link_book_creators(session, isbn: str, creators: list[tuple[str, str]]) -> None:
+    """本と著者を、役割つきの WRITTEN_BY でつなぎ直す（前のつながりは外す）。
+
+    著者の持ち方は graph/main_kg/authors.py を参照（Book.authors は持たない。order は書誌の順）。"""
+    session.run(
+        """
+        MATCH (b:Book {isbn: $isbn})
+        OPTIONAL MATCH (b)-[old:WRITTEN_BY]->(:Author)
+        DELETE old
+        WITH DISTINCT b
+        UNWIND range(0, size($creators) - 1) AS i
+        WITH b, i, $creators[i] AS c
+        MERGE (a:Author {name: c.name})
+        MERGE (b)-[w:WRITTEN_BY]->(a)
+        SET w.role = c.role, w.order = i
+        """,
+        isbn=isbn, creators=[{"name": n, "role": r} for n, r in creators],
+    )
 
 
 class BookshelfNeo4j:
@@ -113,9 +135,10 @@ class BookshelfNeo4j:
             session.run(
                 """
                 MERGE (b:Book {isbn: $isbn})
+                // 著者は WRITTEN_BY だけで持つ（下の link_book_creators）。以前の文字列は外す
+                REMOVE b.authors
                 SET
                     b.title = $title,
-                    b.authors = $authors,
                     b.publisher = $publisher,
                     b.published_year = $published_year,
                     b.cover = $cover,
@@ -172,7 +195,6 @@ class BookshelfNeo4j:
                 pid=participant_id,
                 isbn=get_val("isbn"),
                 title=get_val("title"),
-                authors=authors_str,
                 publisher=get_val("publisher"),
                 published_year=get_val("published_year"),
                 cover=get_val("cover"),
@@ -188,17 +210,16 @@ class BookshelfNeo4j:
                 ndc_l3=ndc_l3,
             )
 
-            if author_list:
-                session.run(
-                    """
-                    MATCH (b:Book {isbn: $isbn})
-                    UNWIND $author_list AS author_name
-                    MERGE (a:Author {name: author_name})
-                    MERGE (b)-[:WRITTEN_BY]->(a)
-                    """,
-                    isbn=get_val("isbn"),
-                    author_list=author_list,
-                )
+            # 著者は「名前」と「役割」（書いた・訳した・編んだ…）に分けてつなぐ。
+            # 書誌の「村上春樹 [著]」をそのまま名前にすると、同じ人が別の著者ノードになるため。
+            creators = split_creators(author_list or authors_str)
+            link_book_creators(session, get_val("isbn"), creators)
+            features = derive_features(
+                title=get_val("title"), height_mm=get_val("height_mm"), pages=get_val("pages"),
+                spine_color=get_val("spine_color"), ndc=ndc_full, creators=creators,
+            )
+            session.run("MATCH (b:Book {isbn: $isbn}) SET b += $features",
+                        isbn=get_val("isbn"), features=features)
 
             if publisher:
                 session.run(
@@ -225,46 +246,65 @@ class BookshelfNeo4j:
             )
 
     def remove_book_ownership(self, isbn: str, participant_id: str) -> None:
-        """棚から本を外したときに所有関係と棚の位置を解除する。
-        Book ノード自体は他の被験者が持っている可能性があるので消さない。
-        （以前は OWNS だけを外していて、棚の位置 LOCATES が残っていた）"""
+        """棚から本を外したとき、この本棚（participant_id）の知識グラフからその本を外す。
+          - 所有関係 OWNS と棚の位置 LOCATES を消す
+          - 意味づけのつながり（CONCEPT）と内容テーマ（HAS_THEME）を消す
+            （外した本が意味づけの冊数・おすすめの根拠・つながりの表示に残らないように）
+          - 隣の本とのつながり（SHELF_NEXT）は消さずに「今は隣ではない」にする（並びの履歴として残す）
+          - どの本も指さなくなった棚の位置で、移動の記録から参照されていないものを消す
+        残すもの: Book ノードと概要（全参加者で共有）、感想（Impression）、
+        対話の記録（MeaningProposal）、おすすめの記録（Recommendation。外したことを次のおすすめに生かす）、
+        移動の記録（PlacementEvent）。"""
         with get_session() as session:
             session.run(
                 """
                 MATCH (b:Book {isbn: $isbn})
                 OPTIONAL MATCH (:Participant {participantId: $pid})-[own:OWNS]->(b)
                 OPTIONAL MATCH (:ShelfPosition {participantId: $pid})-[loc:LOCATES]->(b)
-                DELETE own, loc
+                OPTIONAL MATCH (b)-[c:CONCEPT {participantId: $pid}]->(:Concept)
+                OPTIONAL MATCH (b)-[t:HAS_THEME {participantId: $pid}]->(:Theme)
+                DELETE own, loc, c, t
                 """,
                 pid=participant_id,
                 isbn=isbn,
             )
+            session.run(
+                """
+                MATCH (b:Book {isbn: $isbn})-[r:SHELF_NEXT {participantId: $pid}]-(:Book)
+                WHERE coalesce(r.isCurrent, false) = true
+                SET r.isCurrent = false, r.separatedAt = datetime()
+                """,
+                pid=participant_id,
+                isbn=isbn,
+            )
+            session.run(
+                """
+                MATCH (pos:ShelfPosition {participantId: $pid})
+                WHERE NOT (pos)-[:LOCATES]->() AND NOT (pos)<-[:PLACED_AT|PREVIOUS_POSITION]-(:PlacementEvent)
+                DETACH DELETE pos
+                """,
+                pid=participant_id,
+            )
 
     def reconcile_shelf(self, participant_id: str, shelf_isbns: list[str]) -> dict:
-        """画面の本棚（SQLite の ShelfLayout, present）を正として、そこにない本の
-        所有関係(OWNS)と棚の位置(LOCATES)を外す。Book ノードや意味づけは消さない。
-        実験準備のスクリプトなどで SQLite 側だけが作り直されると、知識グラフに
-        棚にない本が残り、対話のLLMや冊数の表示に紛れ込むため。"""
+        """画面の本棚（SQLite の ShelfLayout, present）を正として、そこにない本を
+        remove_book_ownership と同じやり方で知識グラフから外す。
+        実験準備のスクリプトなどで SQLite 側だけが作り直されたり、外したときの反映が失敗したりすると、
+        知識グラフに棚にない本が残り、対話のLLMや冊数の表示に紛れ込むため。"""
         with get_session() as session:
-            owns = session.run(
+            stale = [r["isbn"] for r in session.run(
                 """
-                MATCH (:Participant {participantId: $pid})-[own:OWNS]->(b:Book)
+                MATCH (b:Book)
                 WHERE NOT b.isbn IN $isbns
-                DELETE own
-                RETURN count(own) AS c
+                  AND (EXISTS { (:Participant {participantId: $pid})-[:OWNS]->(b) }
+                       OR EXISTS { (:ShelfPosition {participantId: $pid})-[:LOCATES]->(b) })
+                RETURN b.isbn AS isbn
                 """,
                 pid=participant_id, isbns=shelf_isbns,
-            ).single()["c"]
-            locates = session.run(
-                """
-                MATCH (:ShelfPosition {participantId: $pid})-[loc:LOCATES]->(b:Book)
-                WHERE NOT b.isbn IN $isbns
-                DELETE loc
-                RETURN count(loc) AS c
-                """,
-                pid=participant_id, isbns=shelf_isbns,
-            ).single()["c"]
-        return {"owns_removed": owns, "locates_removed": locates}
+            )]
+        for isbn in stale:
+            self.remove_book_ownership(isbn, participant_id)
+        return {"books_removed": len(stale)}
 
     # ============================================================
     # NDCグルーピング
@@ -423,7 +463,7 @@ class BookshelfNeo4j:
                 WITH b, head(collect(i)) AS latest
                 OPTIONAL MATCH (:Participant {participantId: $pid})-[own:OWNS]->(b)
                 RETURN
-                    b.isbn AS isbn, b.title AS title, b.authors AS authors,
+                    b.isbn AS isbn, b.title AS title, """ + AUTHOR_NAMES + """ AS authors,
                     b.publisher AS publisher, b.published_year AS published_year,
                     b.cover AS cover, b.spine_image AS spine_image,
                     coalesce(b.description, '') AS description,

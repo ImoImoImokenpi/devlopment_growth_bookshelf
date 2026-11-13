@@ -54,6 +54,8 @@ class MockClient:
             return self._recommend(messages)
         if "plans" in props:
             return self._plan(messages)
+        if "keywords" in props:
+            return json.dumps({"keywords": []}, ensure_ascii=False)
         books = re.findall(r"- (B\d+)「(.+?)」", "\n".join(system_blocks))
         note = messages[-1]["content"] if messages and messages[-1]["role"] == "system" else ""
         user_texts = [
@@ -84,7 +86,7 @@ class MockClient:
             pair = next_books(2)
             names = "』と『".join(short(t) for _, t in pair) or "この本棚"
             return self._json(
-                f"（モック）『{names}』は、どんな考えで並べましたか？",
+                f"（モック）『{names}』をこう並べたのは、何か考えがありますか？",
                 focus=[i for i, _ in pair],
             )
 
@@ -101,9 +103,11 @@ class MockClient:
             for k, text in enumerate(user_texts[-4:]):
                 pair = [books[(k * 2 + j) % len(books)][0] for j in range(2)] if books else []
                 proposals.append({
+                    "concept": "",
                     "meaning": re.sub(r"[。、！？!?\s]+$", "", text)[:15] or "モックの意味づけ",
                     "books": pair,
                     "reason": f"「{text[:30]}」という言葉から（モック）",
+                    "quote": text[:40],
                 })
             return self._json("（モック）お話ありがとうございました。", done=True, proposals=proposals)
 
@@ -111,7 +115,7 @@ class MockClient:
         nxt = next_books(1)
         target = f"隣の『{short(nxt[0][1])}』" if nxt else "隣の本"
         return self._json(
-            f"（モック）「{last[:20]}」なんですね。{target}とはどうつながっていますか？",
+            f"（モック）「{last[:20]}」なんですね。{target}とは、何か関係がありますか？",
             focus=[i for i, _ in nxt],
         )
 

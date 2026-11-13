@@ -2,7 +2,9 @@
 //
 //   - 今開いている本棚の名前を押すと一覧が開き、別の本棚を開ける
 //   - 「＋ 新しい本棚」で名前を付けて本棚をつくり、そのまま開く
-//   - 「本棚の管理」で名前の変更・削除ができる（削除できるのは本が1冊もない本棚だけ）
+//   - 「試し用」の本棚は名前の横に印を出す。試し用の本棚での対話は評価の書き出しから外す
+//   - 「本棚の管理」で名前の変更・試し用の切り替え・削除ができる（削除できるのは本が1冊もない本棚だけ。
+//     最初の本棚は中身を残して一覧から外す。本棚が1つだけのときは消せない）
 import { useState } from "react";
 import { useShelves } from "../../context/ShelvesContext";
 
@@ -12,10 +14,11 @@ export default function ShelfSwitcher() {
   const [creating, setCreating] = useState(false);
   const [managing, setManaging] = useState(false);
   const [draft, setDraft] = useState("");
+  const [draftTrial, setDraftTrial] = useState(false);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
 
-  const close = () => { setOpen(false); setCreating(false); setDraft(""); setError(null); };
+  const close = () => { setOpen(false); setCreating(false); setDraft(""); setDraftTrial(false); setError(null); };
 
   const submitCreate = async (e) => {
     e.preventDefault();
@@ -23,7 +26,7 @@ export default function ShelfSwitcher() {
     setBusy(true);
     setError(null);
     try {
-      const shelf = await createShelf(draft);
+      const shelf = await createShelf(draft, draftTrial);
       openShelf(shelf.scope_id); // つくった本棚をそのまま開く
     } catch (err) {
       setError(err.message);
@@ -38,6 +41,7 @@ export default function ShelfSwitcher() {
           <rect x="3" y="3" width="18" height="18" rx="2" /><line x1="3" y1="9" x2="21" y2="9" /><line x1="3" y1="15" x2="21" y2="15" />
         </svg>
         <span style={s.currentName}>{activeShelf?.name || "本棚"}</span>
+        {activeShelf?.is_trial && <span style={s.trialTag} title="試し用の本棚。ここでの対話は評価の記録から外します">試し用</span>}
         <span style={s.caret}>▾</span>
       </button>
 
@@ -55,6 +59,7 @@ export default function ShelfSwitcher() {
               >
                 <span style={s.check}>{active ? "✓" : ""}</span>
                 <span style={s.itemName}>{shelf.name}</span>
+                {shelf.is_trial && <span style={s.trialTag}>試し用</span>}
                 <span style={s.count}>{shelf.book_count}冊</span>
               </button>
             );
@@ -71,6 +76,10 @@ export default function ShelfSwitcher() {
                 maxLength={30}
                 style={s.input}
               />
+              <label style={s.trialCheck}>
+                <input type="checkbox" checked={draftTrial} onChange={e => setDraftTrial(e.target.checked)} />
+                試し用にする（評価の記録に入れない）
+              </label>
               <div style={s.formRow}>
                 <button type="button" style={s.ghostBtn} onClick={() => { setCreating(false); setDraft(""); setError(null); }}>やめる</button>
                 <button type="submit" style={{ ...s.primaryBtn, ...(!draft.trim() || busy ? s.btnOff : {}) }} disabled={!draft.trim() || busy}>
@@ -93,7 +102,7 @@ export default function ShelfSwitcher() {
 
 // 本棚の管理（名前の変更・削除・開く）
 function ShelfManager({ onClose }) {
-  const { shelves, activeScopeId, renameShelf, deleteShelf, openShelf } = useShelves();
+  const { shelves, activeScopeId, renameShelf, setShelfTrial, deleteShelf, openShelf } = useShelves();
   const [editingId, setEditingId] = useState(null);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState(null);
@@ -115,10 +124,23 @@ function ShelfManager({ onClose }) {
     }
   };
 
+  const toggleTrial = async (shelf) => {
+    setBusyId(shelf.id);
+    setError(null);
+    try {
+      await setShelfTrial(shelf.id, !shelf.is_trial);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const remove = async (shelf) => {
-    const ok = window.confirm(
-      `「${shelf.name}」を消します。\n` +
-      "この本棚でした対話・意味づけ・おすすめの記録も一緒に消え、元に戻せません。よろしいですか？"
+    const ok = window.confirm(shelf.is_default
+      ? `「${shelf.name}」を一覧から消します。よろしいですか？`
+      : `「${shelf.name}」を消します。\n` +
+        "この本棚でした対話・意味づけ・おすすめの記録も一緒に消え、元に戻せません。よろしいですか？"
     );
     if (!ok) return;
     setBusyId(shelf.id);
@@ -141,16 +163,17 @@ function ShelfManager({ onClose }) {
         </div>
         <p style={s.note}>
           本棚ごとに、本の並び・意味づけ・対話・おすすめが分かれています。
-          本をほかの本棚へ移すには、本を選んで右の「この本について」から移せます。
+          消せるのは、本が1冊もない本棚だけです。
+          「試し用」にした本棚での対話は、評価の記録に入れません（練習や動作の確認に使ってください）。
         </p>
 
         <div style={s.list}>
           {shelves.map(shelf => {
             const active = shelf.scope_id === activeScopeId;
-            const canDelete = !shelf.is_default && shelf.book_count === 0;
-            const deleteTip = shelf.is_default
-              ? "最初の本棚は消せません"
-              : shelf.book_count > 0 ? "本が残っている本棚は消せません。先に本をほかの本棚へ移してください" : "この本棚を消す";
+            const canDelete = shelf.book_count === 0 && shelves.length > 1;
+            const deleteTip = shelf.book_count > 0
+              ? "本が残っている本棚は消せません。先に本をすべて外してください"
+              : shelves.length <= 1 ? "本棚が1つだけのときは消せません" : "この本棚を消す";
             return (
               <div key={shelf.id} style={{ ...s.row, ...(active ? s.rowActive : {}) }}>
                 {editingId === shelf.id ? (
@@ -165,6 +188,7 @@ function ShelfManager({ onClose }) {
                       <div style={s.rowName}>
                         {shelf.name}
                         {active && <span style={s.tag}>開いている本棚</span>}
+                        {shelf.is_trial && <span style={s.trialTag}>試し用</span>}
                       </div>
                       <div style={s.rowMeta}>
                         {shelf.book_count}冊
@@ -174,6 +198,12 @@ function ShelfManager({ onClose }) {
                     <div style={s.rowActions}>
                       {!active && <button style={s.smallBtn} onClick={() => openShelf(shelf.scope_id)}>開く</button>}
                       <button style={s.smallBtn} onClick={() => startEdit(shelf)}>名前を変える</button>
+                      <button
+                        style={{ ...s.smallBtn, ...(busyId === shelf.id ? s.btnOff : {}) }}
+                        onClick={() => toggleTrial(shelf)}
+                        disabled={busyId === shelf.id}
+                        title={shelf.is_trial ? "実験の本棚に戻す（これからの対話を評価の記録に入れる）" : "試し用にする（ここでの対話を評価の記録に入れない）"}
+                      >{shelf.is_trial ? "試し用をやめる" : "試し用にする"}</button>
                       <button
                         style={{ ...s.smallBtn, ...s.dangerBtn, ...(!canDelete || busyId === shelf.id ? s.btnOff : {}) }}
                         onClick={() => canDelete && remove(shelf)}
@@ -194,6 +224,11 @@ function ShelfManager({ onClose }) {
 }
 
 const s = {
+  trialTag: {
+    flexShrink: 0, padding: "1px 8px", borderRadius: 999, background: "#e8f0fb", color: "#3b6fb6",
+    fontSize: 11, fontWeight: 700, whiteSpace: "nowrap",
+  },
+  trialCheck: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#6b5a3e", margin: "8px 0 2px" },
   wrap: { position: "relative" },
   current: {
     display: "inline-flex", alignItems: "center", gap: 8, height: 40, padding: "0 14px",

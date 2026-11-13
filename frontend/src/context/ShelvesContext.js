@@ -35,9 +35,10 @@ export function ShelvesProvider({ children }) {
     try {
       const data = await request("/shelves/");
       setShelves(data.shelves || []);
-      // 開いていた本棚が消えていたら、最初の本棚に戻す
-      if (!(data.shelves || []).some(s => s.scope_id === activeScopeId)) {
-        switchShelf(getParticipantId());
+      // 開いていた本棚が消えていたら、一覧の最初の本棚を開く
+      const list = data.shelves || [];
+      if (list.length && !list.some(s => s.scope_id === activeScopeId)) {
+        switchShelf(list[0].scope_id || getParticipantId());
       }
     } catch (err) {
       console.error("本棚の一覧を取得できませんでした", err);
@@ -47,14 +48,20 @@ export function ShelvesProvider({ children }) {
   }, [activeScopeId]);
   useEffect(() => { refreshShelves(); }, [refreshShelves]);
 
-  const createShelf = useCallback(async (name) => {
-    const shelf = await request("/shelves/", { method: "POST", body: JSON.stringify({ name }) });
+  const createShelf = useCallback(async (name, isTrial = false) => {
+    const shelf = await request("/shelves/", { method: "POST", body: JSON.stringify({ name, is_trial: isTrial }) });
     await refreshShelves();
     return shelf;
   }, [refreshShelves]);
 
   const renameShelf = useCallback(async (id, name) => {
     await request(`/shelves/${id}`, { method: "PATCH", body: JSON.stringify({ name }) });
+    await refreshShelves();
+  }, [refreshShelves]);
+
+  // 試し用の本棚にする／やめる（試し用の本棚での対話は評価の書き出しから外す）
+  const setShelfTrial = useCallback(async (id, isTrial) => {
+    await request(`/shelves/${id}`, { method: "PATCH", body: JSON.stringify({ is_trial: isTrial }) });
     await refreshShelves();
   }, [refreshShelves]);
 
@@ -76,9 +83,9 @@ export function ShelvesProvider({ children }) {
 
   const value = useMemo(() => ({
     shelves, loaded, activeShelf, activeScopeId,
-    refreshShelves, createShelf, renameShelf, deleteShelf, moveBookToShelf,
+    refreshShelves, createShelf, renameShelf, setShelfTrial, deleteShelf, moveBookToShelf,
     openShelf: switchShelf,
-  }), [shelves, loaded, activeShelf, activeScopeId, refreshShelves, createShelf, renameShelf, deleteShelf, moveBookToShelf]);
+  }), [shelves, loaded, activeShelf, activeScopeId, refreshShelves, createShelf, renameShelf, setShelfTrial, deleteShelf, moveBookToShelf]);
 
   return <ShelvesContext.Provider value={value}>{children}</ShelvesContext.Provider>;
 }

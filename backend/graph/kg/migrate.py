@@ -22,6 +22,7 @@ UNIQUE = [
     ("Meaning", "id"),
     ("Theme", "id"),
     ("Recommendation", "id"),
+    ("Term", "text"),
 ]
 
 NODE_INDEXES = [

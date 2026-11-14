@@ -46,7 +46,16 @@ def get_service():
         from graph.kg.meaning_service import MeaningService
         from graph.kg.sync import get_repository
         from utils.llm_provider import get_llm_client
-        _service = MeaningService(get_repository(), get_llm_client(), get_embedder(), concept_writer=_concept_writer)
+        from graph.kg.meaning_terms import MeaningTermEnricher, enrich_in_background
+        repo, llm = get_repository(), get_llm_client()
+        enricher = MeaningTermEnricher(repo, llm)
+
+        def term_enricher(m):
+            if enricher.wanted(m):
+                enrich_in_background(enricher, m.id)
+
+        _service = MeaningService(repo, llm, get_embedder(), concept_writer=_concept_writer,
+                                  term_enricher=term_enricher)
     return _service
 
 

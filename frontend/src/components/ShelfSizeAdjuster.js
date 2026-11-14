@@ -5,22 +5,25 @@ export const SHELF_WIDTH_MIN  = 30;
 export const SHELF_WIDTH_MAX  = 50;
 export const SHELF_WIDTH_STEP = 5;
 
-export default function ShelfSizeAdjuster({ value, onChange }) {
+// min / max / step を渡せば、グリッドの本棚の「大きさ」（50〜100%）にも使える
+export default function ShelfSizeAdjuster({
+  value, onChange, min = SHELF_WIDTH_MIN, max = SHELF_WIDTH_MAX, step = SHELF_WIDTH_STEP,
+}) {
   return (
     <div style={s.sizeRow}>
       <button
-        onClick={() => onChange(Math.max(SHELF_WIDTH_MIN, value - SHELF_WIDTH_STEP))}
-        style={{ ...s.sizeBtn, ...(value <= SHELF_WIDTH_MIN ? s.sizeBtnDisabled : {}) }}
-        disabled={value <= SHELF_WIDTH_MIN}
+        onClick={() => onChange(Math.max(min, value - step))}
+        style={{ ...s.sizeBtn, ...(value <= min ? s.sizeBtnDisabled : {}) }}
+        disabled={value <= min}
         title="本棚を小さくする（圧迫感を減らす）"
       >
         －
       </button>
       <span style={s.sizeValue}>{value}%</span>
       <button
-        onClick={() => onChange(Math.min(SHELF_WIDTH_MAX, value + SHELF_WIDTH_STEP))}
-        style={{ ...s.sizeBtn, ...(value >= SHELF_WIDTH_MAX ? s.sizeBtnDisabled : {}) }}
-        disabled={value >= SHELF_WIDTH_MAX}
+        onClick={() => onChange(Math.min(max, value + step))}
+        style={{ ...s.sizeBtn, ...(value >= max ? s.sizeBtnDisabled : {}) }}
+        disabled={value >= max}
         title="本棚を大きくする"
       >
         ＋

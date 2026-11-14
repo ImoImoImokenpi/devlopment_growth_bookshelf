@@ -188,6 +188,15 @@ async def add_from_hand(
         try:
             db.commit()
             added.append(isbn)
+            if period == PRESENT and isbn in set(req.unread_isbns or []):
+                # 「まだ読んでない」で置いた本（read_status.py）。いま置いた1冊（いちばん新しい行）だけを変える
+                import read_status as rs
+                row = (db.query(ShelfLayout)
+                       .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT,
+                               ShelfLayout.isbn == isbn)
+                       .order_by(ShelfLayout.id.desc()).first())
+                if row is not None:
+                    rs.set_status(db, participant_id, [row], rs.UNREAD)
         except Exception as e:
             db.rollback()
             print(f"コミットエラー [{isbn}]: {e}")

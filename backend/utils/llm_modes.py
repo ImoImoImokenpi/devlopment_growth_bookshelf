@@ -56,6 +56,10 @@ class MockClient:
             return self._plan(messages)
         if "keywords" in props:
             return json.dumps({"keywords": []}, ensure_ascii=False)
+        if "recommendations" in props:
+            return self._rerank(messages)
+        if "terms" in props and "subjects" in props:
+            return self._terms(messages)
         if "meanings" in props:
             return self._extract_meanings(messages)
         if "options" in props:
@@ -93,13 +97,6 @@ class MockClient:
                 f"（モック）『{names}』をこう並べたのは、何か考えがありますか？",
                 focus=[i for i, _ in pair],
             )
-
-        # 「本を入れて」と頼まれたら、締めくくらずに受ける（持ち主が終えようとしているときは除く）
-        latest = user_texts[-1] if user_texts else ""
-        if "必ず締めくくる" not in note and len(messages) >= 2 and messages[-2]["content"] == latest:
-            request = self._book_request(latest)
-            if request:
-                return self._json("（モック）本棚の知識グラフから探して置いてみます。", book_request=request)
 
         wrap_up = "必ず締めくくる" in note or "締めくくってよい" in note
         if wrap_up:
@@ -140,22 +137,8 @@ class MockClient:
         return json.dumps({"plans": plans}, ensure_ascii=False)
 
     @staticmethod
-    def _book_request(text: str) -> dict | None:
-        """「本を5冊入れて」のようなお願いを読み取る（モック用のおおまかな判定）。"""
-        if not re.search(r"(入れ|いれ|加え|くわえ|足し|たし|追加|置い|おい|おすすめ)", text) or not re.search(r"(本|冊)", text):
-            return None
-        digits = text.translate(str.maketrans("０１２３４５６７８９", "0123456789"))
-        m = re.search(r"(\d+)\s*冊", digits)
-        wish = "バランスよく" if "バランス" in text else ""
-        return {"count": min(int(m.group(1)), 5) if m else 3, "wish": wish}
-
-    @staticmethod
-    def _json(message: str, focus=None, done: bool = False, book_request=None) -> str:
-        return json.dumps(
-            {"message": message, "focus": focus or [], "done": done,
-             "book_request": book_request or {"count": 0, "wish": ""}},
-            ensure_ascii=False,
-        )
+    def _json(message: str, focus=None, done: bool = False) -> str:
+        return json.dumps({"message": message, "focus": focus or [], "done": done}, ensure_ascii=False)
 
     # ---- 意味づけの反映（graph/kg/meaning_service.py） ----
     @staticmethod
@@ -181,6 +164,47 @@ class MockClient:
             if target:
                 break
         return json.dumps({"meanings": out}, ensure_ascii=False)
+
+    @staticmethod
+    def _terms(messages: list[dict]) -> str:
+        """意味づけの件名・検索語のモック（graph/kg/meaning_terms.py）。理由の文とテーマのラベルの漢字・カタカナの語。"""
+        text = messages[0]["content"] if messages else ""
+        part = text.split("# 根拠になった")[0]
+        words = []
+        for w in re.findall(r"[\u4e00-\u9fff々]{2,}|[\u30a0-\u30ffー]{2,}", part):
+            if w not in words and w not in ("理由", "文", "テーマ", "ラベル"):
+                words.append(w)
+        return json.dumps({"subjects": words[:3], "terms": words[:5]}, ensure_ascii=False)
+
+    @staticmethod
+    def _rerank(messages: list[dict]) -> str:
+        """推薦の再ランキングのモック（graph/kg/recommender.py の段階C）。上の候補から順に、最初の経路の
+        起点の本と、確認済みの意味づけの関係の最初の発話（先頭12文字）を使って理由を書く。"""
+        data = json.loads(messages[0]["content"]) if messages else {}
+        out = []
+        for c in data.get("candidates", []):
+            if len(out) >= int(data.get("pick", 3)):
+                break
+            g = data["subgraphs"].get(c["book_id"], {})
+            path = (g.get("paths") or [None])[0]
+            if not path:
+                continue
+            rels = {r["relation_id"]: r for r in g.get("relations", [])}
+            title = re.split(r"\s[:：]\s|[:：]", path["anchor_title"])[0][:14]
+            meaning = next((rels[i] for i in path["relation_ids"]
+                            if i in rels and rels[i].get("confirmed") and rels[i].get("utterances")), None)
+            if meaning:
+                quote = re.sub(r"[。、！？!?\s]+$", "", meaning["utterances"][0]["text"])[:12]
+                reason = f"『{title}』を「{quote}」と話していました。（モック）この本も同じ流れです。"
+                out.append({"book_id": c["book_id"], "anchor_book_id": path["anchor_book_id"], "reason": reason,
+                            "grounding_relation_ids": [meaning["relation_id"]], "quoted_text": quote})
+            else:
+                bib = next((i for i in path["relation_ids"] if i in rels), None)
+                if bib:
+                    out.append({"book_id": c["book_id"], "anchor_book_id": path["anchor_book_id"],
+                                "reason": f"『{title}』と書誌でつながる本です。（モック）",
+                                "grounding_relation_ids": [bib]})
+        return json.dumps({"recommendations": out}, ensure_ascii=False)
 
     @staticmethod
     def _rephrase(messages: list[dict]) -> str:

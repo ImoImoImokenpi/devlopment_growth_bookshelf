@@ -42,6 +42,19 @@ def report(progress_id: str | None, stage: str, **extra) -> None:
         _items[progress_id] = {**cur, **extra, "stage": stage, "pct": pct, "next": nxt, "label": label, "at": now}
 
 
+def report_pct(progress_id: str | None, pct: float, nxt: float, label: str, **extra) -> None:
+    """段階の名前を決めずに、割合と言葉をそのまま残す（確定スキーマの推薦 graph/kg/recommender.py が使う）。"""
+    if not progress_id:
+        return
+    now = time.time()
+    with _lock:
+        for k in [k for k, v in _items.items() if now - v["at"] > _KEEP_SEC]:
+            del _items[k]
+        cur = _items.get(progress_id, {})
+        _items[progress_id] = {**cur, **extra, "stage": "kg", "pct": round(pct, 1), "next": round(nxt, 1),
+                               "label": label, "at": now}
+
+
 def get(progress_id: str) -> dict | None:
     with _lock:
         item = _items.get(progress_id)

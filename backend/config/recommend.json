@@ -1,0 +1,21 @@
+{
+  "_comment": "推薦の設定（graph/kg/recommender.py）。score = w1×意味づけの強さ + w2×書誌的な近さ − w3×重複ペナルティ",
+  "w1": 1.0,
+  "w2": 0.6,
+  "w3": 0.3,
+  "half_life_days": 30,
+  "value_bonus": 0.2,
+  "max_seed_nodes": 8,
+  "search_per_node": 10,
+  "ndc_only_when_fewer_than": 20,
+  "max_per_author": 3,
+  "theme_words_per_theme": 2,
+  "word_from_year": 2010,
+  "subjects_per_meaning": 3,
+  "terms_per_meaning": 5,
+  "top_n": 20,
+  "max_same_author_top10": 2,
+  "pick": 3,
+  "llm_retries": 2,
+  "reason_max_chars": 80
+}

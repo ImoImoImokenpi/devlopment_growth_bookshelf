@@ -82,9 +82,15 @@ def _wait_turn() -> None:
 
 def fetch_sru(isbn: str, timeout: float = 90.0) -> bytes:
     """ISBN で NDL サーチ SRU を引き、応答（XML）をそのまま返す。429・時間切れは待ってやり直す。"""
+    return query_sru(f'isbn="{isbn}"', 10, timeout=timeout)
+
+
+def query_sru(cql: str, max_records: int, timeout: float = 90.0, start: int = 1) -> bytes:
+    """CQL で NDL サーチ SRU を引き、応答（XML）をそのまま返す。429・時間切れは待ってやり直す。"""
     import httpx
-    params = {"operation": "searchRetrieve", "query": f'isbn="{isbn}"', "maximumRecords": 10,
-              "recordSchema": "dcndl"}
+    isbn = cql
+    params = {"operation": "searchRetrieve", "query": cql, "maximumRecords": max_records,
+              "recordSchema": "dcndl", "startRecord": max(1, int(start))}
     for attempt in range(len(RETRY_WAITS) + 1):
         _wait_turn()
         try:
@@ -101,7 +107,7 @@ def fetch_sru(isbn: str, timeout: float = 90.0) -> bytes:
                 raise
             retry_after = resp.headers.get("Retry-After") if resp is not None else None
             wait = float(retry_after) if retry_after and retry_after.isdigit() else RETRY_WAITS[attempt]
-            logger.info("NDL サーチをやり直します（%s 秒後）isbn=%s: %s", wait, isbn, e)
+            logger.info("NDL サーチをやり直します（%s 秒後）query=%s: %s", wait, isbn, e)
             time.sleep(wait)
     raise RuntimeError("unreachable")
 
@@ -137,6 +143,18 @@ class NdlAgent:
     yomi: str | None     # dcndl:transcription
 
 
+def isbn13(raw: str | None) -> str | None:
+    """"978-4-478-02581-9" / "4-06-263924-X" → 13桁の ISBN。読めなければ None。"""
+    d = re.sub(r"[^0-9Xx]", "", raw or "").upper()
+    if len(d) == 13 and d.isdigit():
+        return d
+    if len(d) == 10:
+        core = "978" + d[:9]
+        check = (10 - sum(int(c) * (1 if i % 2 == 0 else 3) for i, c in enumerate(core)) % 10) % 10
+        return core + str(check)
+    return None
+
+
 @dataclass
 class NdlRecord:
     title: str
@@ -152,6 +170,7 @@ class NdlRecord:
     title_value: str | None = None   # dc:title の rdf:value（巻を除いた書名）
     volume: str | None = None        # dcndl:volume
     series_title: str | None = None  # dcndl:seriesTitle（叢書名。Series にはしない）
+    isbn: str | None = None          # dcterms:identifier（ISBN、13桁に直す）
 
 
 def _text(el, path: str) -> str | None:
@@ -197,6 +216,7 @@ def parse_record(rec: etree._Element) -> NdlRecord:
     ndc8 = next((e.text.strip() for e in bib.findall("dc:subject", NS)
                  if (e.text or "").strip() and "NDC" in (e.get(_RDF_DATATYPE) or "")), None)
     return NdlRecord(
+        isbn=isbn13(ids.get("ISBN")),
         title=_text(bib, "dcterms:title") or "",
         ndl_bib_id=ids.get("NDLBibID"),
         pub_date=_text(bib, "dcterms:date") or _text(bib, "dcterms:issued"),
@@ -334,3 +354,66 @@ def fetch_book(isbn: str) -> BookIn | None:
     """NDL 自身の書誌から BookIn を作る。NDL の書誌がなければ None。"""
     rec = pick_ndl_record(split_records(fetch_sru(isbn)))
     return book_from_record(isbn, parse_record(rec)) if rec is not None else None
+
+
+# ============================================================ 書誌ノードから本を探す（推薦の候補）
+SEARCH_INDEX = {"Person": "creator", "Subject": "subject", "NDC": "ndc", "Word": "title"}
+_search_cache: dict[tuple, tuple[float, list[BookIn]]] = {}
+SEARCH_CACHE_SECONDS = 24 * 3600
+SRU_MAX_REACHABLE = 500
+
+
+def _total(sru_xml: bytes) -> int:
+    m = re.search(rb"<numberOfRecords>(\d+)</numberOfRecords>", sru_xml)
+    return int(m.group(1)) if m else 0
+
+
+def search_books(label: str, value: str, limit: int = 10, ndc: str | None = None,
+                 from_year: int | None = None, spread_seed: str | None = None) -> list[BookIn]:
+    """書誌ノード（Person の名前・Subject の件名・NDC の分類記号）を持つ本を NDL から探す。
+    label="Word" は、テーマの言葉を書名に含む本（ndc を渡せばその分類の中だけ。例 "913" で日本の小説）。
+    from_year を渡せばその年以降に出た本だけ。NDL は書名の五十音順でしか返さないので、spread_seed を渡すと、
+    全件の中のその値で決まる位置から取る（1ページ目だけだと「あ」で始まる本ばかりになるため。1回多く問い合わせる）。
+    NDL 自身の書誌で ISBN のあるものだけを、最大 limit 冊返す。同じ問い合わせは1日のあいだ使い回す。"""
+    index = SEARCH_INDEX[label]
+    key = (index, value, limit, ndc, from_year, spread_seed)
+    hit = _search_cache.get(key)
+    if hit and time.time() - hit[0] < SEARCH_CACHE_SECONDS:
+        return list(hit[1])
+    value_q = value.replace('"', "")
+    cql = f'{index}="{value_q}" AND mediatype="books"'
+    if ndc:
+        cql += f' AND ndc="{ndc.replace(chr(34), "")}"'
+    if from_year:
+        cql += f' AND from="{int(from_year)}"'
+    page = min(50, limit * 4)
+    raw = query_sru(cql, page)
+    total = _total(raw)
+    reachable = min(total, SRU_MAX_REACHABLE)   # NDL は先頭の500件までしか取れない（それより後ろは illegal startRecord）
+    if spread_seed and reachable > page:
+        import hashlib
+        offset = int(hashlib.sha256(spread_seed.encode("utf-8")).hexdigest(), 16) % (reachable - page + 1)
+        if offset:
+            raw = query_sru(cql, page, start=1 + offset)
+    recs = split_records(raw)
+    out: list[BookIn] = []
+    seen: set[str] = set()
+    for rec in recs:
+        if not any(NDL_RECORD in (adm.get(_RDF_ABOUT) or "")
+                   for adm in rec.iter(f"{{{NS['dcndl']}}}BibAdminResource")):
+            continue
+        try:
+            parsed = parse_record(rec)
+        except StopIteration:
+            continue
+        if not parsed.isbn or parsed.isbn in seen or not parsed.title:
+            continue
+        seen.add(parsed.isbn)
+        try:
+            out.append(book_from_record(parsed.isbn, parsed))
+        except Exception as e:  # noqa: BLE001 - 1冊の書誌が読めなくても続ける
+            logger.info("NDL の書誌を読めませんでした %s: %s", parsed.isbn, e)
+        if len(out) >= limit:
+            break
+    _search_cache[key] = (time.time(), out)
+    return list(out)

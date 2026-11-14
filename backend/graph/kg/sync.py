@@ -156,7 +156,8 @@ def sync_participant(participant_id: str, db, *, at: datetime | None = None,
     at = at or utc_now()
     with _participant_locks[participant_id]:
         rows = (db.query(ShelfLayout)
-                .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT).all())
+                .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT,
+                        ShelfLayout.provisional.isnot(True)).all())   # 推薦の仮置きは持ち主の本ではない
         shelf = db.query(Bookshelf).filter(Bookshelf.scope_id == participant_id).first()
         repo.upsert_user(participant_id, (shelf.condition if shelf and shelf.condition else DEFAULT_CONDITION))
         repo.upsert_shelf(participant_id, participant_id, shelf.name if shelf else DEFAULT_SHELF_NAME)
@@ -172,6 +173,11 @@ def sync_participant(participant_id: str, db, *, at: datetime | None = None,
             repo.add_ownership(participant_id, isbn, since=min((owned_since or {}).get(isbn, at), at))
         for isbn in ended:
             repo.end_ownership(participant_id, isbn, at=at)
+
+        # 読了状態（read_status.py）を OWNS に写す
+        from read_status import ownership_states
+        repo.set_ownership_states(participant_id, [s for s in ownership_states(db, participant_id)
+                                                   if s["isbn"] in placeable])
 
         result = repo.update_shelf_state(ShelfStateIn(
             user_id=participant_id, shelf_id=participant_id, at=at,

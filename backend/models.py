@@ -68,6 +68,29 @@ class ShelfLayout(Base):
 
     order_index = Column(Integer, nullable=False, default=0)
 
+    # 推薦の仮置き（graph/kg/recommender.py・routers/recommendations.py）。「棚に加える」か
+    # 別の場所に置くまでは持ち主の本ではないので、知識グラフ・対話・評価の並びには含めない。
+    provisional = Column(Boolean, nullable=False, default=False)
+    recommendation_id = Column(String, nullable=True)
+
+    # 読了状態（read_status.py）。read / unread、最後に変えた日時、manual（自分で置いた）/ recommendation（推薦から）
+    read_status = Column(String, nullable=False, default="read")
+    read_status_at = Column(DateTime, nullable=True)
+    acquired_via = Column(String, nullable=False, default="manual")
+
+
+class ReadStatusLog(Base):
+    """読了状態を変えた記録（read_status.py）。評価で、推薦した本が読まれたかを見るのにも使う。"""
+    __tablename__ = "read_status_log"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    participant_id = Column(String, nullable=False, index=True)
+    layout_id = Column(Integer, nullable=True)
+    isbn = Column(String, nullable=False, index=True)
+    before = Column(String, nullable=True)
+    after = Column(String, nullable=False)
+    at = Column(DateTime, nullable=False)
+
 class RegisteredBook(Base):
     """背表紙画像とNDL書誌情報を紐づけて保存するテーブル"""
     __tablename__ = "registered_books"

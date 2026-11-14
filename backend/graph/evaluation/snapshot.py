@@ -42,7 +42,8 @@ def collect_state(participant_id: str) -> dict:
     with SessionLocal() as db:
         rows = (
             db.query(ShelfLayout)
-            .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT)
+            .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT,
+                    ShelfLayout.provisional.isnot(True))   # 推薦の仮置きは除く
             .order_by(ShelfLayout.shelf_index, ShelfLayout.order_index, ShelfLayout.id)
             .all()
         )

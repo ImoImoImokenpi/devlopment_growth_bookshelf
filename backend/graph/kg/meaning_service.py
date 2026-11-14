@@ -106,6 +106,9 @@ EXTRACTION_RULES = """あなたは、本棚との対話から持ち主の「意�
 - value: 本を離れて、自分の好み・大事にしていることを語った。books は空、theme は必須。
 - connection: 2冊だけの間のつながりを語った（テーマにはならないもの）。books はちょうど2冊、theme は null。
 - 「〜ではない」「〜は置かない」のような否定は polarity を -1、それ以外は 1。
+- 本への低い評価（「好きではない」「お気に入り度が低い」「合わなかった」「つまらなかった」「読まなくていい」など）も
+  否定として polarity を -1 にする。theme の label は評価の対象を表す言葉にする（例: 「お気に入り度が低いミステリー」→
+  label「ミステリー」、polarity -1）。否定の意味づけは、似た本を薦める根拠には使わない。
 
 theme:
 - label: できるだけ持ち主の言葉を使い、20字以内。
@@ -164,7 +167,8 @@ def _short_title(title: str | None) -> str:
 class MeaningService:
     def __init__(self, repo: KnowledgeGraphRepository, llm, embedder: Embedder, *,
                  settings: MeaningSettings | None = None,
-                 concept_writer: Callable[[str, list[str], str], str | None] | None = None) -> None:
+                 concept_writer: Callable[[str, list[str], str], str | None] | None = None,
+                 term_enricher: Callable[[MeaningOut], None] | None = None) -> None:
         """concept_writer(user_id, isbns, name): 確かめた肯定の意味づけを今のグラフの Concept にも書く
         （今のアプリのおすすめ・対話の材料がまだそこを読むため）。戻り値は Concept の ID。"""
         self.repo = repo
@@ -172,6 +176,8 @@ class MeaningService:
         self.embedder = embedder
         self.s = settings or load_meaning_settings()
         self.concept_writer = concept_writer
+        # 確かめた意味づけの中身から件名・検索語を作る（graph/kg/meaning_terms.py。裏で動かす）
+        self.term_enricher = term_enricher
 
     # ------------------------------------------------------------ 共通
     def _log(self, action: str, **ev) -> None:
@@ -405,6 +411,11 @@ class MeaningService:
     def _on_confirmed(self, m: MeaningOut) -> str | None:
         if m.theme_label and not m.theme_ids and not m.aligned_subjects and m.kind in ("evocation", "group", "value"):
             self.integrate_theme(m)
+        if self.term_enricher:
+            try:
+                self.term_enricher(m)
+            except Exception as e:  # noqa: BLE001 - 件名・検索語が作れなくても、確認は終わる
+                logger.warning("件名・検索語を作る処理を始められませんでした: %s", e)
         if self.concept_writer and m.polarity == 1 and m.kind in EXTENSION_KINDS:
             isbns = [i for i, st in m.book_status.items() if st == "confirmed"]
             try:

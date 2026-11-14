@@ -23,7 +23,6 @@ from graph.dialogue import store
 from graph.evaluation import snapshot as evaluation
 from graph.kg import dialogue_meaning as kg_meaning
 from graph.kg.sync import kg_sync_enabled
-from graph.recommendation.store import get_session_requested_books
 from participant import resolve_participant_id
 from utils.llm_modes import LLMDisabledError
 from utils.llm_provider import get_llm_client, get_llm_mode
@@ -40,7 +39,6 @@ OFF_MESSAGE = "対話は停止中です（LLM_MODE=off）"
 MAX_TRANSCRIPT_TURNS = 20
 MAX_PROPOSALS = 4
 MAX_MEANING_LEN = 30
-MAX_REQUEST_BOOKS = 5  # 対話の中で一度に頼める冊数
 RECENT_DIALOGUES = 5   # 同じ問いを繰り返さないよう、LLMに渡すこれまでの対話の数
 
 
@@ -482,15 +480,8 @@ SYSTEM_RULES = """あなたは、本棚の持ち主と一緒にその本棚を�
   これまでの最初の問いと同じ聞き方も避ける。
 
 本を加えてほしいと頼まれたときのきまり:
-- 持ち主が「本を5冊入れて」「旅の本を足して」のように、本棚に本を加えてほしいと頼んだら、book_request に入れる。
-  - count: 頼まれた冊数（1〜5）。冊数の指定がなければ3。5より多く頼まれたら5にし、message で5冊までと伝える。
-  - wish: どんな本を加えてほしいかを、持ち主の言葉のまま短く（例: 「バランスよく」「旅の本」）。指定がなければ空文字。
-- 本は、持ち主の知識グラフ（意味づけ・内容テーマ・本棚の本）を根拠に、あとで選んで本棚に置かれる。
-  message は「本棚の知識グラフから探して置いてみます。」のように短く受け止めるだけにし、質問はしない。
-  その場で書名を挙げたり、選ぶ本を約束したりしない。
-- 頼まれていないときは、count を 0、wish を空文字にする。
-- この対話で頼まれて加わった本は「運営からの補足」に届く。次の発言で、加わった本と並びについて
-  持ち主の感じ方を1つだけ尋ねてよい。
+- 持ち主が「本を入れて」「旅の本を足して」のように本を加えてほしいと頼んでも、この対話では本を加えない。
+  そのことを短く伝え（例: 「この対話では本を加えられませんが、」）、本棚の並びの話に戻す。
 
 締めくくりのきまり:
 - 会話の最後に届く「運営からの補足」の「会話の進み具合」に従って、締めくくるかどうかを決める。
@@ -500,8 +491,7 @@ SYSTEM_RULES = """あなたは、本棚の持ち主と一緒にその本棚を�
 
 出力のきまり:
 - 次の形のJSONだけを出力する。message には持ち主に見せる言葉だけを書く。
-  {"message": "持ち主への発言", "focus": ["話題にした本のID"], "done": false,
-   "book_request": {"count": 0, "wish": ""}}"""
+  {"message": "持ち主への発言", "focus": ["話題にした本のID"], "done": false}"""
 
 def _grid_rules(rules: str) -> str:
     """グリッドの本棚用のきまり。表紙はどれも同じ大きさで背は見えないので、高さ・背の色の
@@ -535,17 +525,8 @@ RESPONSE_SCHEMA = {
         "message": {"type": "string"},
         "focus": {"type": "array", "items": {"type": "string"}},
         "done": {"type": "boolean"},
-        "book_request": {
-            "type": "object",
-            "properties": {
-                "count": {"type": "integer"},
-                "wish": {"type": "string"},
-            },
-            "required": ["count", "wish"],
-            "additionalProperties": False,
-        },
     },
-    "required": ["message", "focus", "done", "book_request"],
+    "required": ["message", "focus", "done"],
     "additionalProperties": False,
 }
 
@@ -765,6 +746,13 @@ def start_dialogue(
         {"role": "user", "content": opening},
         {"role": "system", "content": "最初のひと言を書いてください（最初のひと言のきまりに従う）。"},
     ]
+    # 推薦の本を棚に加えた・別の場所に置いたときに残した「次の問いの候補」（routers/recommendations.py）。
+    # 持ち主が本や問いを選んで始めたときは使わない
+    cue = None
+    if not prompt_text and body.trigger != "book":
+        cue = _kg_guard(_question_cue, participant_id, books, isbn_to_id)
+        if cue:
+            messages[-1]["content"] += cue["note"]
     if prompt_text:
         # 本棚の問いかけから始めたときは、その問いをそのまま最初のひと言にする
         message = prompt_text
@@ -799,6 +787,36 @@ def start_dialogue(
     }
 
 
+def _question_cue(participant_id: str, books: list[dict], isbn_to_id: dict[str, str]) -> dict | None:
+    """まだ使っていない「次の問いの候補」を1つ取り出し、最初のひと言への指示にする。"""
+    from routers.recommendations import _repo
+    cue = _repo().take_question_cue(participant_id)
+    if not cue:
+        return None
+    if cue["kind"] == "read_completed":
+        # 読み終えた本: 読む前の期待（expectation の意味づけ）と比べて、読んでみてどうだったかをたずねる
+        isbn = cue["isbns"][0]
+        if isbn not in isbn_to_id:
+            return None
+        title = next((_short_title(b.get("title") or "") for b in books if b["isbn"] == isbn), "")
+        hopes = [m["text"] for m in _repo().expectation_meanings(participant_id, isbn) if m.get("text")]
+        before = (f"読む前は「{'」「'.join(hopes[:2])}」という期待でした。" if hopes else "")
+        note = ("\n" + f"（持ち主が、{isbn_to_id[isbn]}『{title}』を読み終えました。{before}"
+                "最初のひと言では、読み終えたことにふれ、読んでみてどうだったかをたずねてください"
+                + ("（読む前の期待と比べて）" if hopes else "") + f"。focus には {isbn_to_id[isbn]} を入れてください）")
+        return {**cue, "note": note}
+    ids = [isbn_to_id[i] for i in cue["isbns"] if i in isbn_to_id]
+    if len(ids) < 2:
+        return None
+    titles = {b["isbn"]: _short_title(b.get("title") or "") for b in books}
+    names = "・".join(f"{isbn_to_id[i]}『{titles.get(i, '')}』" for i in cue["isbns"] if i in isbn_to_id)
+    why = ("持ち主が、おすすめの本を棚に加えました（最後の本がその本です）" if cue["kind"] == "accepted"
+           else "持ち主が、おすすめの本を自分で選んだ場所に置きました（真ん中の本がその本です）")
+    note = ("\n" + f"（{why}。最初のひと言では、この並び {names} について、"
+            "持ち主にとってどんな関係かをたずねてください。focus にはこれらの本を入れてください）")
+    return {**cue, "note": note}
+
+
 def _deferred_extension(participant_id: str):
     from routers.meanings import get_service
     return get_service().deferred_extension(participant_id)
@@ -816,7 +834,6 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
     turns = _neo4j_guard(store.get_turns, participant_id, session_id)
     session_moves = _neo4j_guard(store.get_session_moves, participant_id, session_id)
     accepted = _neo4j_guard(store.get_accepted_meanings, participant_id, session_id)
-    requested = _neo4j_guard(get_session_requested_books, participant_id, session_id)
     isbn_to_id, id_to_isbn = _book_ids(books)
 
     if force_wrap_up:
@@ -839,7 +856,6 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
         "# この対話の中で持ち主が動かした本（会話を受けて並べ替えた可能性がある）\n"
         f"{_session_moves_text(session_moves, books, isbn_to_id)}\n\n"
         f"# この対話で本棚に加わった意味づけ\n{_accepted_text(accepted, isbn_to_id)}\n\n"
-        f"# この対話で頼まれて本棚に加わった本\n{_requested_text(requested, books, isbn_to_id)}\n\n"
         f"{ask}"
     )
     opening = _opening_message(info.get("start_trigger"), info.get("start_selected_isbn"),
@@ -857,36 +873,12 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
     assistant_turn_id = str(uuid.uuid4())
     _add_turn(participant_id, session_id, assistant_turn_id, "assistant", message, is_wrap_up=done)
 
-    # 「本を入れて」と頼まれたら、冊数と希望を画面に返す（本を選んで置くのは /recommend/request/*）
-    book_request = None
-    req = data.get("book_request") if not done and isinstance(data.get("book_request"), dict) else {}
-    try:
-        count = int(req.get("count") or 0)
-    except (TypeError, ValueError):
-        count = 0
-    if count > 0:
-        book_request = {"count": min(count, MAX_REQUEST_BOOKS), "wish": str(req.get("wish") or "").strip()}
-        # 評価用: 対話の中で「本を入れて」と頼まれた回数（置いた本は Recommendation の trigger=request で数える）
-        _evaluation_guard(evaluation.count_book_request, participant_id, session_id)
-
     return {
         "message": message,
         "focus_isbns": _ids_to_isbns(data.get("focus"), id_to_isbn),
         "done": done,
-        "book_request": book_request,
     }
 
-
-def _requested_text(requested: list[dict], books: list[dict], isbn_to_id: dict[str, str]) -> str:
-    if not requested:
-        return "（まだない）"
-    by_isbn = {b["isbn"]: b for b in books}
-    lines = []
-    for r in requested:
-        b = by_isbn.get(r["isbn"])
-        head = _label(b, isbn_to_id) if b else f"「{r['title']}」"
-        lines.append(f"- {head}（お願い「{r.get('wish') or '本を加えて'}」から。理由: {r.get('reason') or 'なし'}）")
-    return "\n".join(lines)
 
 
 def _active_session(participant_id: str, session_id: str) -> dict:

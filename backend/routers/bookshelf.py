@@ -255,7 +255,13 @@ def fetch_bookshelf(
             "recommended":     l.isbn in recommended_map,
             "recommended_for": recommended_map.get(l.isbn),
             "is_new":          l.isbn in new_isbns,
-            "unread":          l.isbn in unread_isbns,
+            # 読了状態は本棚（SQLite）が正（read_status.py）
+            "unread":          (l.read_status or "read") == "unread" and not l.provisional,
+            "read_status":     l.read_status or "read",
+            "acquired_via":    l.acquired_via or "manual",
+            # 推薦の仮置き（半透明で描き、選ぶと理由を出す）
+            "provisional":       bool(l.provisional),
+            "recommendation_id": l.recommendation_id,
         })
 
     return {
@@ -288,7 +294,8 @@ def _sync_chain_from_db(db: Session, participant_id: str) -> None:
         {"id": r.id, "isbn": r.isbn, "shelf_index": r.shelf_index, "x_pos": r.x_pos,
          "order_index": r.order_index, "pages": r.pages or 200, "height_mm": r.height_mm}
         for r in db.query(ShelfLayout)
-        .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT)
+        .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT,
+                ShelfLayout.provisional.isnot(True))   # 推薦の仮置きは今の知識グラフに写さない
     ]
     try:
         update_shelf_layout_chain(payload, participant_id=participant_id, moved_isbns=[])
@@ -305,6 +312,13 @@ async def sync_layout(
     period: str = Depends(_period_param),
 ):
     try:
+        # 推薦の仮置きの本が動かされたら「別の場所に置いた」として棚に加える（routers/recommendations.py）。
+        # 動いたかを確かめるため、位置を書き換える前に呼ぶ
+        moved_recs = []
+        if period == PRESENT:
+            from routers.recommendations import settle_moved_provisional
+            moved_recs = settle_moved_provisional(db, participant_id, body.layout, background_tasks,
+                                                  body.moved_isbns)
         for pos in body.layout:
             # idで1冊ごとに更新する（isbnだけだと、同じ本が2冊あるとき
             # どちらの行を更新すべきか特定できない）。
@@ -330,12 +344,13 @@ async def sync_layout(
                 for r in db.query(ShelfLayout)
                            .filter(ShelfLayout.participant_id == participant_id,
                                    ShelfLayout.period == period,
-                                   ShelfLayout.id.in_(ids))
+                                   ShelfLayout.id.in_(ids),
+                                   ShelfLayout.provisional.isnot(True))   # 推薦の仮置きは今の知識グラフに写さない
                            .all()
             }
             neo4j_payload = [
-                {**pos.model_dump(), "pages": pages_map.get(pos.id, 200)}
-                for pos in body.layout
+                {**pos.model_dump(), "pages": pages_map[pos.id]}
+                for pos in body.layout if pos.id in pages_map
             ]
             # 終わった対話・他人の対話のIDが来たら、対話の外の並べ替えとして扱う
             dialogue_session_id = None
@@ -343,14 +358,17 @@ async def sync_layout(
                 info = get_dialogue_session_info(participant_id, body.dialogue_session_id)
                 if info and info["status"] == "active":
                     dialogue_session_id = body.dialogue_session_id
+            payload_isbns = {p["isbn"] for p in neo4j_payload}
             update_shelf_layout_chain(
-                neo4j_payload, participant_id=participant_id, moved_isbns=body.moved_isbns,
+                neo4j_payload, participant_id=participant_id,
+                moved_isbns=[i for i in body.moved_isbns if i in payload_isbns],   # 仮置きの本は除く
                 dialogue_session_id=dialogue_session_id,
             )
             # 画面の本棚にない本が知識グラフに残っていたら外す（SQLite側だけが変わった場合の残り）
             shelf_isbns = [
                 r.isbn for r in db.query(ShelfLayout.isbn)
-                .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT)
+                .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT,
+                        ShelfLayout.provisional.isnot(True))
             ]
             reconcile_shelf(participant_id, shelf_isbns)
 
@@ -361,12 +379,38 @@ async def sync_layout(
             # 確定スキーマの知識グラフ（書誌・配置）へ写す（graph/kg/sync.py）
             background_tasks.add_task(kg_sync_in_background, participant_id)
 
-        return {"status": "success"}
+        return {"status": "success", "moved_recommendations": moved_recs}
     except Exception as e:
         import traceback
         traceback.print_exc()
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+
+class ReadStatusBody(BaseModel):
+    read_status: str   # "read" / "unread"
+
+
+@router.patch("/books/{layout_id}/read_status")
+def change_read_status(
+    layout_id: int,
+    body: ReadStatusBody,
+    db: Session = Depends(get_db),
+    participant_id: str = Depends(resolve_participant_id),
+):
+    """本棚の1冊の読了状態を変える（read_status.py）。ログを残し、知識グラフに写す。
+    読んでない → 読んだ に変わったら、次の対話で「読んでみてどうだったか」をたずねる。"""
+    import read_status as rs
+    row = (db.query(ShelfLayout)
+           .filter(ShelfLayout.id == layout_id, ShelfLayout.participant_id == participant_id,
+                   ShelfLayout.period == PRESENT).first())
+    if row is None or row.provisional:
+        raise HTTPException(status_code=404, detail="本棚にその本はありません")
+    try:
+        rs.set_status(db, participant_id, [row], body.read_status)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "layout_id": layout_id, "read_status": row.read_status}
+
 
 @router.delete("/remove-book/{layout_id}")
 def remove_book_from_shelf(
@@ -388,9 +432,14 @@ def remove_book_from_shelf(
     if not layout:
         raise HTTPException(status_code=404, detail="本が見つかりません")
     isbn = layout.isbn
+    provisional = bool(layout.provisional)
+    if provisional:
+        # 推薦の仮置きの本: 「いらない」と同じに扱う（持ち主の本ではないので、知識グラフは触らない）
+        from routers.recommendations import reject_removed_provisional
+        reject_removed_provisional(participant_id, layout)
     db.delete(layout)
     db.commit()
-    if period != PRESENT:
+    if period != PRESENT or provisional:
         return {"status": "deleted", "isbn": isbn}
     # 確定スキーマの知識グラフ（書誌・配置）へ写す（所持の終わり・並び）
     background_tasks.add_task(kg_sync_in_background, participant_id)

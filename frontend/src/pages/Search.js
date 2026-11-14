@@ -31,6 +31,8 @@ export default function Search() {
   const [error, setError] = useState(null);
   // 本ごとの処理の状態 { [isbn]: "adding" | "shelved" | "handed" | エラー文 }
   const [adding, setAdding] = useState({});
+  // 本棚に置く本を「まだ読んでない」にする（読了状態。backend/read_status.py）
+  const [placeUnread, setPlaceUnread] = useState(false);
 
   const search = async (e, text) => {
     e?.preventDefault();
@@ -87,7 +89,9 @@ export default function Search() {
       }
       if (!book.in_hand) await axios.post(`${API}/books/add_to_hand`, { isbn: book.isbn });
       if (toShelf) {
-        const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, { isbns: [book.isbn] });
+        const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, {
+          isbns: [book.isbn], unread_isbns: placeUnread ? [book.isbn] : [],
+        });
         if (!(res.data.added || []).includes(book.isbn)) throw new Error("本棚に加えられませんでした");
         await fetchBookshelf();
       }
@@ -109,7 +113,10 @@ export default function Search() {
     setHandBusy(true);
     setHandMsg(null);
     try {
-      const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, { isbns: myHand.map(b => b.isbn) });
+      const isbns = myHand.map(b => b.isbn);
+      const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, {
+        isbns, unread_isbns: placeUnread ? isbns : [],
+      });
       const added = res.data.added || [];
       await Promise.all([fetchBookshelf(), refreshMyHand()]);
       setResults(prev => prev.map(b => (added.includes(b.isbn) ? { ...b, in_hand: false, on_shelf: true } : b)));
@@ -153,6 +160,12 @@ export default function Search() {
             <div style={s.empty}>見つかりませんでした。言葉を変えるか、ISBNで探してみてください。</div>
           )}
 
+          {results.length > 0 && (
+            <label style={s.unreadToggle}>
+              <input type="checkbox" checked={placeUnread} onChange={e => setPlaceUnread(e.target.checked)} />
+              まだ読んでない本として本棚に置く
+            </label>
+          )}
           <div style={s.results}>
             {results.map(book => (
               <ResultCard
@@ -169,6 +182,12 @@ export default function Search() {
         <aside style={s.handCol}>
           <div style={s.handTitle}>手元の本（{myHand.length}冊）</div>
           <p style={s.handNote}>「手元に置く」で取っておいた本です。まとめて本棚に加えられます。</p>
+          {myHand.length > 0 && (
+            <label style={s.unreadToggle}>
+              <input type="checkbox" checked={placeUnread} onChange={e => setPlaceUnread(e.target.checked)} />
+              まだ読んでない本として置く
+            </label>
+          )}
           {myHand.length > 0 && (
             <button style={{ ...s.handShelveBtn, ...(handBusy ? s.btnOff : {}) }} onClick={shelveHand} disabled={handBusy}>
               {handBusy ? "加えています…" : `${myHand.length}冊をすべて本棚に加える`}
@@ -260,6 +279,7 @@ function Cover({ isbn, cover, title, small }) {
 }
 
 const s = {
+  unreadToggle: { display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#6b5a3e", margin: "6px 0 10px", cursor: "pointer" },
   page: {},
   columns: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(260px, 340px)", gap: 28, alignItems: "start" },
   mainCol: { background: "#fff", border: "1px solid #ede8da", borderRadius: 16, padding: "22px 24px 26px", minWidth: 0 },

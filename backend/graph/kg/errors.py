@@ -31,3 +31,7 @@ class ForeignUtteranceError(KgError):
 
 class GroundingError(KgError):
     """ルール5: 確認済み（confirmed）で有効な Meaning 以外を推薦の根拠にした。"""
+
+
+class ForeignThemeError(KgError):
+    """ほかの利用者の意味づけが表しているテーマにつなごうとした（テーマは人ごと）。"""

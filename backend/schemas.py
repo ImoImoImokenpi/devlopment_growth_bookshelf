@@ -4,6 +4,8 @@ from typing import List
 
 class AddFromHandRequest(BaseModel):
     isbns: List[str]
+    # 「まだ読んでない」で置く本（read_status.py）。ほかは読んだ本として置く
+    unread_isbns: List[str] = []
 
 
 class HeightUpdateRequest(BaseModel):

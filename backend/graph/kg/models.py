@@ -269,6 +269,7 @@ class MeaningOut(_Model):
     id: str
     user_id: str
     kind: MeaningKind
+    basis: str = "experience"           # experience（読んだ本）/ expectation（読んでない本についての期待）
     reason_text: str | None = None
     polarity: int
     confidence: float
@@ -344,7 +345,9 @@ class RecommendationIn(_Model):
     reason_text: str
     quoted_text: str | None = None
     anchor_isbn: str | None = None      # 本棚で仮置きする隣の本
-    meaning_ids: list[str] = Field(min_length=1)   # GROUNDED_IN（confirmed・有効なものだけ）
+    meaning_ids: list[str] = []         # GROUNDED_IN（confirmed・有効なものだけ）。空にできるのは baseline だけ
+    grounding_relation_ids: list[str] = []   # 理由の根拠にした関係 ID（Meaning の id、書誌は「種類:本:キー」）
+    paths_json: str | None = None       # 候補に至った経路（JSON。評価のために残す）
     via: list[ViaNode] = []
     condition: Condition | None = None  # なければ利用者の condition を写す
     created_at: UtcDatetime | None = None

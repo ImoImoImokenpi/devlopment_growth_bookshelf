@@ -12,10 +12,17 @@ from graph.main_kg.neo4j_crud import get_book_basic, get_growth_stats, save_book
 from graph.recommendation.store import get_book_recommendation
 from graph.main_kg.related import DEFAULT_YEARS, related_books
 from graph.main_kg.summaries import get_book_summary
-from graph.main_kg.reading import READ_STATUSES, get_read_status, set_read_status
+from graph.main_kg.reading import READ_STATUSES
 from participant import resolve_participant_id
 
 router = APIRouter(prefix="/knowledge_graph")
+
+
+def _rows(isbn: str, participant_id: str):
+    from database import SessionLocal
+    import read_status as rs
+    db = SessionLocal()
+    return db, rs.present_rows(db, participant_id, isbn)
 
 
 @router.get("/book/{isbn}/basic")
@@ -28,7 +35,15 @@ def get_book_basic_endpoint(isbn: str, participant_id: str = Depends(resolve_par
     data["recommendation"] = get_book_recommendation(participant_id, isbn)
     # 本の概要（LLMが書誌の内容紹介文からまとめたもの。持ち主の意味づけとは別）
     data["summary"] = get_book_summary(isbn)
-    data["read_status"] = get_read_status(participant_id, isbn)
+    # 読了状態は本棚（SQLite。read_status.py）が正。同じ本が何冊あっても、1冊でも読んでいれば read
+    import read_status as rs
+    db, rows = _rows(isbn, participant_id)
+    try:
+        agg = rs.aggregate(rows)
+        data["read_status"] = agg["read_status"] if agg else None
+        data["acquired_via"] = agg["acquired_via"] if agg else None
+    finally:
+        db.close()
     return data
 
 
@@ -78,11 +93,18 @@ def save_read_status(
     body: ReadStatusRequest,
     participant_id: str = Depends(resolve_participant_id),
 ):
-    """読んだ・まだ読んでいないを記録する。まだ読んでいない本は、おすすめの根拠にしない。"""
+    """読んだ・まだ読んでいないを記録する（本棚にあるその本のすべての1冊）。まだ読んでいない本は推薦の起点にしない。
+    行ごとに変えるときは PATCH /bookshelf/books/{layout_id}/read_status。"""
+    import read_status as rs
     if body.status not in READ_STATUSES:
         raise HTTPException(status_code=400, detail="status は read か unread です")
-    if not set_read_status(participant_id, isbn, body.status):
-        raise HTTPException(status_code=404, detail="この本棚にその本はありません")
+    db, rows = _rows(isbn, participant_id)
+    try:
+        if not rows:
+            raise HTTPException(status_code=404, detail="この本棚にその本はありません")
+        rs.set_status(db, participant_id, rows, body.status)
+    finally:
+        db.close()
     return {"ok": True, "status": body.status}
 
 

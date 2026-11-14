@@ -23,6 +23,10 @@
   - Meaning.decided_at: 確認・却下した時刻（get_graph_as_of でその時点の status を出すため）
   - Recommendation.responded_at: 反応を記録した時刻
   - Meaning.quote_text: 根拠の発話からの抜き出し（推薦理由の引用に使う）
+
+利用者をまたがない: 本と書誌ノードは全員で共有するが、意味づけ・テーマ・並びはその人のもの。
+  意味づけ・テーマ・隣どうしをたどるクエリは、必ず HELD_BY・HAS_SHELF で本人に絞る。
+  テーマは人ごと: ほかの利用者の意味づけが表しているテーマにはつなげない（ForeignThemeError）。
 """
 from __future__ import annotations
 
@@ -35,6 +39,7 @@ from neo4j import Driver, RoutingControl
 from .config import QuestionWeights, load_question_weights
 from .db import check_database
 from .errors import (
+    ForeignThemeError,
     ForeignUtteranceError,
     GroundingError,
     InvalidStateError,
@@ -113,7 +118,10 @@ _CREATE_MEANING = """
     CREATE (m:Meaning {
         id: $mid, kind: $kind, reason_text: $reason_text, polarity: $polarity,
         confidence: $confidence, status: $status, valid_from: $valid_from, created_at: $at,
-        quote_text: $quote_text, theme_label: $theme_label, theme_kind: $theme_kind, decided_at: $decided_at
+        quote_text: $quote_text, theme_label: $theme_label, theme_kind: $theme_kind, decided_at: $decided_at,
+        basis: CASE WHEN any(i IN $isbns WHERE EXISTS {
+                   MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL AND o.read_status = 'unread' })
+               THEN 'expectation' ELSE 'experience' END
     })
     CREATE (m)-[:HELD_BY]->(u)
     WITH *
@@ -153,7 +161,10 @@ _MEANING_CHECKS = """
     [i IN $utterance_ids WHERE NOT EXISTS {
         MATCH (:Utterance {id: i, speaker: 'user'})-[:SAID_IN]->(:Session)-[:HELD_BY]->(u) }] AS bad_utterances,
     [i IN $isbns WHERE NOT EXISTS {
-        MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL }] AS bad_books
+        MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL }] AS bad_books,
+    [t IN $themes WHERE EXISTS {
+        MATCH (:Theme {id: t.id})<-[:EXPRESSES]-(:Meaning)-[:HELD_BY]->(other:User) WHERE other <> u }
+     | t.id] AS bad_themes
 """
 
 
@@ -193,6 +204,33 @@ class KnowledgeGraphRepository:
         if not rows:
             raise NotFoundError(f"利用者 {user_id!r} がありません")
         return rows[0]["s"]
+
+    def set_ownership_states(self, user_id: str, states: list[dict]) -> int:
+        """所持中の OWNS に読了状態を写す（read_status.py）。states: [{isbn, read_status, read_status_at, acquired_via}]"""
+        rows = self._run(
+            """
+            UNWIND $states AS st
+            MATCH (:User {id: $uid})-[o:OWNS]->(:Book {isbn: st.isbn}) WHERE o.removed_at IS NULL
+            SET o.read_status = st.read_status, o.read_status_at = st.read_status_at, o.acquired_via = st.acquired_via
+            RETURN count(o) AS n
+            """,
+            {"uid": user_id, "states": [{**s, "read_status_at": _utc(s["read_status_at"]) if s.get("read_status_at")
+                                        else None} for s in states]},
+        )
+        return rows[0]["n"] if rows else 0
+
+    def expectation_meanings(self, user_id: str, isbn: str) -> list[dict]:
+        """その本についての、有効な期待の意味づけ（basis = expectation）: id・kind・text。読み終えたときの問いに使う。"""
+        return self._run(
+            """
+            MATCH (:User {id: $uid})<-[:HELD_BY]-(m:Meaning)-[ab:ABOUT_BOOK]->(:Book {isbn: $isbn})
+            WHERE m.basis = 'expectation' AND m.invalid_at IS NULL AND m.status <> 'rejected'
+              AND coalesce(ab.status, 'proposed') <> 'rejected'
+            RETURN m.id AS id, m.kind AS kind, coalesce(m.reason_text, m.theme_label) AS text
+            ORDER BY m.created_at
+            """,
+            {"uid": user_id, "isbn": isbn}, read=True,
+        )
 
     def add_ownership(self, user_id: str, isbn: str, since: datetime | None = None) -> bool:
         """所持を始める。すでに所持中なら何もしない（False）。手放したあとなら新しい OWNS を作る。"""
@@ -566,6 +604,8 @@ class KnowledgeGraphRepository:
             raise ForeignUtteranceError(f"この利用者の対話にない発話です: {row['bad_utterances']}")
         if row["bad_books"]:
             raise OwnershipError(f"所持していない本には意味づけできません: {row['bad_books']}")
+        if row.get("bad_themes"):
+            raise ForeignThemeError(f"ほかの利用者のテーマにはつなげません: {row['bad_themes']}")
 
     def create_meaning(self, user_id: str, meaning: MeaningIn, *, at: datetime | None = None) -> MeaningOut:
         self._validate_meaning(meaning)
@@ -574,13 +614,13 @@ class KnowledgeGraphRepository:
             f"""
             MATCH (u:User {{id: $uid}})
             WITH u, {_MEANING_CHECKS}
-            OPTIONAL CALL (u, bad_utterances, bad_books) {{
-                WITH * WHERE size(bad_utterances) = 0 AND size(bad_books) = 0
+            OPTIONAL CALL (u, bad_utterances, bad_books, bad_themes) {{
+                WITH * WHERE size(bad_utterances) = 0 AND size(bad_books) = 0 AND size(bad_themes) = 0
                 {_CREATE_MEANING}
                 RETURN m
             }}
-            WITH bad_utterances, bad_books, m
-            RETURN bad_utterances, bad_books, {_MEANING_FIELDS}
+            WITH bad_utterances, bad_books, bad_themes, m
+            RETURN bad_utterances, bad_books, bad_themes, {_MEANING_FIELDS}
             """,
             {"uid": user_id, **self._meaning_params(meaning, at, meaning.status)},
         )
@@ -674,8 +714,8 @@ class KnowledgeGraphRepository:
             MATCH (old:Meaning {{id: $old_id}})-[:HELD_BY]->(u:User)
             OPTIONAL MATCH (old)-[oab:ABOUT_BOOK]->(:Book {{isbn: $isbn}})
             WITH old, u, oab, old.invalid_at IS NULL AS open, {_MEANING_CHECKS}
-            OPTIONAL CALL (old, u, oab, open, bad_utterances, bad_books) {{
-                WITH * WHERE open AND oab IS NOT NULL AND size(bad_utterances) = 0 AND size(bad_books) = 0
+            OPTIONAL CALL (old, u, oab, open, bad_utterances, bad_books, bad_themes) {{
+                WITH * WHERE open AND oab IS NOT NULL AND size(bad_utterances) = 0 AND size(bad_books) = 0 AND size(bad_themes) = 0
                 SET oab.status = 'rejected', oab.decided_at = $at
                 WITH old, u
                 {_CREATE_MEANING}
@@ -683,14 +723,14 @@ class KnowledgeGraphRepository:
                 CREATE (m)-[:SUPERSEDES {{at: $at, isbn: $isbn}}]->(old)
                 RETURN m AS created
             }}
-            WITH old, open, oab IS NOT NULL AS has_book, bad_utterances, bad_books, created
+            WITH old, open, oab IS NOT NULL AS has_book, bad_utterances, bad_books, bad_themes, created
             CALL (old, created) {{
                 WITH old AS m, created WHERE created IS NOT NULL
                 {_RECOMPUTE_STATUS}
                 RETURN before AS old_before
             }}
-            WITH open, has_book, bad_utterances, bad_books, created AS m, old
-            RETURN open, has_book, bad_utterances, bad_books, {_MEANING_FIELDS},
+            WITH open, has_book, bad_utterances, bad_books, bad_themes, created AS m, old
+            RETURN open, has_book, bad_utterances, bad_books, bad_themes, {_MEANING_FIELDS},
                    old.id AS old_id
             """,
             {"old_id": old_id, "isbn": isbn, **self._meaning_params(new, at, MeaningStatus.CONFIRMED.value)},
@@ -800,12 +840,13 @@ class KnowledgeGraphRepository:
         return rows[0]["uid"] if rows else None
 
     def shelf_books(self, user_id: str) -> list[dict]:
-        """所持中の本と今の段・位置（並んでいなければ空）: isbn・title・tier・position。"""
+        """所持中の本と今の段・位置（並んでいなければ空）: isbn・title・tier・position・read_status。"""
         return self._run(
             """
             MATCH (u:User {id: $uid})-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL
             OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
-            RETURN DISTINCT b.isbn AS isbn, b.title AS title, p.tier AS tier, p.position AS position
+            RETURN DISTINCT b.isbn AS isbn, b.title AS title, p.tier AS tier, p.position AS position,
+                   coalesce(o.read_status, 'read') AS read_status
             ORDER BY tier, position, isbn
             """,
             {"uid": user_id}, read=True,
@@ -816,7 +857,8 @@ class KnowledgeGraphRepository:
         """同じ利用者の確認済みの Meaning が表している Theme（id・label・kind・embedding）。"""
         return self._run(
             """
-            MATCH (:User {id: $uid})<-[:HELD_BY]-(m:Meaning {status: 'confirmed'})-[:EXPRESSES]->(t:Theme)
+            MATCH (u:User {id: $uid})<-[:HELD_BY]-(m:Meaning {status: 'confirmed'})-[:EXPRESSES]->(t:Theme)
+            WHERE u.experiment_started_at IS NULL OR m.created_at >= u.experiment_started_at
             RETURN DISTINCT t.id AS id, t.label AS label, t.kind AS kind, t.embedding AS embedding
             ORDER BY id
             """,
@@ -843,28 +885,72 @@ class KnowledgeGraphRepository:
             raise ValueError(f"mode が不明: {mode}")
         rows = self._run(
             f"""
-            MATCH (m:Meaning {{id: $id}})
-            CALL (m) {{
+            MATCH (m:Meaning {{id: $id}})-[:HELD_BY]->(u:User)
+            WITH m, EXISTS {{
+                MATCH (:Theme {{id: $key}})<-[:EXPRESSES]-(:Meaning)-[:HELD_BY]->(other:User) WHERE other <> u
+            }} AND $mode <> 'subject' AS foreign
+            CALL (m, foreign) {{
                 WITH m WHERE $mode = 'subject'
-                MATCH (sj:Subject {{ndl_auth_id: $key}}) MERGE (m)-[:ALIGNED_WITH]->(sj)
+                MATCH (sj:Subject {{ndl_auth_id: $key}}) MERGE (m)-[a:ALIGNED_WITH]->(sj)
+                    ON CREATE SET a.source = 'embedding', a.confirmed = true
             }}
-            CALL (m) {{
-                WITH m WHERE $mode = 'existing'
+            CALL (m, foreign) {{
+                WITH m WHERE $mode = 'existing' AND NOT foreign
                 MATCH (t:Theme {{id: $key}}) MERGE (m)-[:EXPRESSES]->(t)
             }}
-            CALL (m) {{
-                WITH m WHERE $mode = 'new'
+            CALL (m, foreign) {{
+                WITH m WHERE $mode = 'new' AND NOT foreign
                 MERGE (t:Theme {{id: $key}})
                     ON CREATE SET t.label = $label, t.kind = $kind, t.embedding = $embedding
                 MERGE (m)-[:EXPRESSES]->(t)
             }}
-            RETURN {_MEANING_FIELDS}
+            RETURN foreign, {_MEANING_FIELDS}
             """,
             {"id": meaning_id, "mode": mode, "key": key, "label": label, "kind": kind, "embedding": embedding},
         )
         if not rows:
             raise NotFoundError(f"Meaning {meaning_id!r} がありません")
+        if rows[0]["foreign"]:
+            raise ForeignThemeError(f"ほかの利用者のテーマにはつなげません: {key}")
         return self._meaning_out(rows[0])
+
+    def attach_inferred_links(self, meaning_id: str, subjects: list[dict], terms: list[str], *,
+                              at: datetime | None = None) -> None:
+        """意味づけの中身から LLM が作った件名・検索語をつなぐ（graph/kg/meaning_terms.py）。
+        システムが推し量った関係なので confirmed = false（推薦の経路には使うが、理由の「」の根拠にはしない）。
+        subjects: [{id（NDLSH の典拠 ID）, label}]。すでに埋め込みでつないだ件名（source = embedding）はそのまま。"""
+        self._run(
+            """
+            MATCH (m:Meaning {id: $id})
+            CALL (m) {
+                UNWIND $subjects AS s
+                MERGE (sj:Subject {ndl_auth_id: s.id}) ON CREATE SET sj.label = s.label
+                MERGE (m)-[a:ALIGNED_WITH]->(sj)
+                    ON CREATE SET a.source = 'llm', a.confirmed = false, a.created_at = $at
+            }
+            CALL (m) {
+                UNWIND $terms AS w
+                MERGE (t:Term {text: w})
+                MERGE (m)-[h:HAS_TERM]->(t)
+                    ON CREATE SET h.source = 'llm', h.confirmed = false, h.created_at = $at
+            }
+            """,
+            {"id": meaning_id, "subjects": subjects, "terms": terms, "at": _utc(at)},
+        )
+
+    def inferred_links(self, meaning_id: str) -> dict:
+        """意味づけにつながる件名（source・confirmed つき）と検索語。"""
+        rows = self._run(
+            """
+            MATCH (m:Meaning {id: $id})
+            RETURN COLLECT { MATCH (m)-[a:ALIGNED_WITH]->(s:Subject)
+                             RETURN {id: s.ndl_auth_id, label: s.label, source: coalesce(a.source, 'embedding'),
+                                     confirmed: coalesce(a.confirmed, true)} } AS subjects,
+                   COLLECT { MATCH (m)-[:HAS_TERM]->(t:Term) RETURN t.text } AS terms
+            """,
+            {"id": meaning_id}, read=True,
+        )
+        return rows[0] if rows else {"subjects": [], "terms": []}
 
     # ================================================================ 拡張の提案
     def extension_context(self, meaning_id: str) -> dict | None:
@@ -886,6 +972,7 @@ class KnowledgeGraphRepository:
                              RETURN {isbn: b.isbn, tier: p.tier} } AS books,
                    COLLECT { MATCH (m)-[ab:ABOUT_BOOK]->(b:Book)-[r:ADJACENT_TO]-(n:Book)
                              WHERE coalesce(ab.status, 'proposed') <> 'rejected' AND r.valid_to IS NULL
+                               AND EXISTS { MATCH (u)-[:HAS_SHELF]->(:Shelf {id: r.shelf_id}) }   // 本人の本棚の並びだけ
                              RETURN DISTINCT n.isbn } AS neighbors,
                    COLLECT { MATCH (m)-[e:EXTENSION_PROPOSED]->(b:Book)
                              RETURN {isbn: b.isbn, round: e.round, result: e.result, score: e.score} } AS proposed,
@@ -980,8 +1067,8 @@ class KnowledgeGraphRepository:
             f"""
             MATCH (old:Meaning {{id: $old_id}})-[:HELD_BY]->(u:User)
             WITH old, u, old.invalid_at IS NULL AS open, {_MEANING_CHECKS}
-            OPTIONAL CALL (old, u, open, bad_utterances, bad_books) {{
-                WITH * WHERE open AND size(bad_utterances) = 0 AND size(bad_books) = 0
+            OPTIONAL CALL (old, u, open, bad_utterances, bad_books, bad_themes) {{
+                WITH * WHERE open AND size(bad_utterances) = 0 AND size(bad_books) = 0 AND size(bad_themes) = 0
                 SET old.invalid_at = $at
                 WITH old, u
                 {_CREATE_MEANING}
@@ -989,8 +1076,8 @@ class KnowledgeGraphRepository:
                 CREATE (m)-[:SUPERSEDES {{at: $at}}]->(old)
                 RETURN m
             }}
-            WITH open, bad_utterances, bad_books, m
-            RETURN open, bad_utterances, bad_books, {_MEANING_FIELDS}
+            WITH open, bad_utterances, bad_books, bad_themes, m
+            RETURN open, bad_utterances, bad_books, bad_themes, {_MEANING_FIELDS}
             """,
             {"old_id": old_id, **self._meaning_params(new, at, status)},
         )
@@ -1063,9 +1150,121 @@ class KnowledgeGraphRepository:
                           via={"label": r["via_label"], "key": r["via_key"]}) for r in rows]
 
     # ================================================================ 推薦
+    # ---------------------------------------------------------------- 推薦の起点（graph/kg/recommender.py）
+    # 手持ちの本から出る書誌の関係（著者・件名・分類）。関係 ID は「種類:本:キー」
+    _BIB = """
+        COLLECT { MATCH (b)-[r:WRITTEN_BY|HAS_SUBJECT|CLASSIFIED_AS]->(x)
+                  RETURN {rel: type(r), label: labels(x)[0], key: coalesce(x.ndl_auth_id, x.code),
+                          value: coalesce(x.name, x.label, x.code)} } AS bib
+    """
+
+    def recommend_meaning_seeds(self, user_id: str) -> list[dict]:
+        """推薦の起点（proposed）: 確認済みで有効な肯定の意味づけ（evocation / group / connection）と、
+        確認済み（ABOUT_BOOK.status = confirmed）で所持中のその本。1行 = (意味づけ, 本)。
+        themes はその意味づけが表すテーマ、theme_meanings は同じテーマを表す確認済みの意味づけ
+        （value を含む。強さの計算に使う）、bib は本の書誌の関係。"""
+        return self._run(
+            """
+            MATCH (u:User {id: $uid})<-[:HELD_BY]-(m:Meaning {status: 'confirmed'})
+            WHERE m.invalid_at IS NULL AND m.polarity = 1 AND m.kind IN ['evocation', 'group', 'connection']
+              AND coalesce(m.basis, 'experience') = 'experience'
+            MATCH (m)-[:ABOUT_BOOK {status: 'confirmed'}]->(b:Book)
+            WHERE EXISTS { MATCH (u)-[o:OWNS]->(b) WHERE o.removed_at IS NULL AND coalesce(o.read_status, 'read') = 'read' }
+            RETURN m.id AS meaning_id, m.kind AS kind, m.confidence AS confidence,
+                   m.reason_text AS reason_text, m.theme_label AS theme_label,
+                   head(COLLECT { MATCH (m)-[:DERIVED_FROM]->(x:Utterance)
+                                  RETURN x.created_at ORDER BY x.created_at DESC }) AS last_said,
+                   COLLECT { MATCH (m)-[:EXPRESSES]->(t:Theme) RETURN {id: t.id, label: t.label} } AS themes,
+                   COLLECT { MATCH (m)-[:EXPRESSES]->(t:Theme)
+                             MATCH (t)<-[:EXPRESSES]-(o:Meaning {status: 'confirmed'})-[:HELD_BY]->(u)
+                             WHERE o.invalid_at IS NULL AND o.polarity = 1 AND coalesce(o.basis, 'experience') = 'experience'
+                             RETURN DISTINCT {id: o.id, kind: o.kind, theme_id: t.id, confidence: o.confidence,
+                                     last_said: head(COLLECT { MATCH (o)-[:DERIVED_FROM]->(y:Utterance)
+                                                               RETURN y.created_at ORDER BY y.created_at DESC })}
+                           } AS theme_meanings,
+                   b.isbn AS isbn, b.title AS title,
+            """ + self._BIB + """
+            ORDER BY meaning_id, isbn
+            """,
+            {"uid": user_id}, read=True,
+        )
+
+    def recommend_bib_seeds(self, user_id: str) -> list[dict]:
+        """推薦の起点（baseline）: 所持中の本と、その書誌の関係（意味づけは使わない）。"""
+        return self._run(
+            """
+            MATCH (u:User {id: $uid})-[o:OWNS]->(b:Book)
+            WHERE o.removed_at IS NULL AND coalesce(o.read_status, 'read') = 'read'
+            RETURN DISTINCT b.isbn AS isbn, b.title AS title,
+            """ + self._BIB + """
+            ORDER BY isbn
+            """,
+            {"uid": user_id}, read=True,
+        )
+
+    def recommend_exclusions(self, user_id: str) -> dict:
+        """推薦から除く本: 所持したことのある本（ISBN と書名）・「いらない」と答えた本・仮置き中の本。
+        あわせて利用者の実験条件（condition）を返す。実験開始（start_experiment）より前に手放した本・
+        「いらない」と答えた本は除かない（練習の操作で、実験の推薦が変わらないように）。"""
+        rows = self._run(
+            """
+            MATCH (u:User {id: $uid})
+            WITH u, u.experiment_started_at AS start
+            RETURN u.condition AS condition,
+                   COLLECT { MATCH (u)-[o:OWNS]->(b:Book)
+                             WHERE o.removed_at IS NULL OR start IS NULL OR o.removed_at >= start
+                             RETURN DISTINCT b.isbn } AS owned,
+                   COLLECT { MATCH (u)-[o:OWNS]->(b:Book)
+                             WHERE o.removed_at IS NULL OR start IS NULL OR o.removed_at >= start
+                             RETURN DISTINCT b.title } AS owned_titles,
+                   COLLECT { MATCH (u)<-[:FOR_USER]-(r:Recommendation)-[:RECOMMENDS]->(b:Book)
+                             WHERE r.response = 'rejected' AND (start IS NULL OR r.created_at >= start)
+                             RETURN DISTINCT b.isbn } AS rejected,
+                   COLLECT { MATCH (u)<-[:FOR_USER]-(r:Recommendation)-[:RECOMMENDS]->(b:Book)
+                             WHERE r.response IS NULL AND r.withdrawn_at IS NULL RETURN DISTINCT b.isbn } AS pending
+            """,
+            {"uid": user_id}, read=True,
+        )
+        if not rows:
+            raise NotFoundError(f"利用者 {user_id!r} がありません")
+        return rows[0]
+
+    def pending_recommendations(self, user_id: str) -> list[dict]:
+        """まだ答えていない推薦（本棚に仮置き中）: id・isbn・title・reason_text・quoted_text・anchor_isbn・
+        grounding（根拠にした関係 ID）・created_at。新しい順。"""
+        return self._run(
+            """
+            MATCH (:User {id: $uid})<-[:FOR_USER]-(r:Recommendation)-[:RECOMMENDS]->(b:Book)
+            WHERE r.response IS NULL AND r.withdrawn_at IS NULL
+            RETURN r.id AS id, b.isbn AS isbn, b.title AS title, r.reason_text AS reason_text,
+                   r.quoted_text AS quoted_text, r.rank AS rank, r.created_at AS created_at,
+                   head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
+                   coalesce(r.grounding_relation_ids, []) AS grounding
+            ORDER BY created_at DESC, rank
+            """,
+            {"uid": user_id}, read=True,
+        )
+
+    def get_recommendation(self, recommendation_id: str) -> dict | None:
+        """推薦1件（user_id・isbn・anchor_isbn・response・grounding）。"""
+        rows = self._run(
+            """
+            MATCH (r:Recommendation {id: $id})-[:FOR_USER]->(u:User), (r)-[:RECOMMENDS]->(b:Book)
+            RETURN r.id AS id, u.id AS user_id, b.isbn AS isbn, r.response AS response,
+                   r.withdrawn_at AS withdrawn_at,
+                   r.reason_text AS reason_text, r.quoted_text AS quoted_text,
+                   head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
+                   coalesce(r.grounding_relation_ids, []) AS grounding,
+                   COLLECT { MATCH (r)-[:GROUNDED_IN]->(m:Meaning) RETURN m.id } AS meaning_ids
+            """,
+            {"id": recommendation_id}, read=True,
+        )
+        return rows[0] if rows else None
+
     def save_recommendation(self, rec: RecommendationIn) -> RecommendationOut:
         """推薦を記録する。GROUNDED_IN は確認済みで有効な、その利用者の Meaning だけ（ルール5）。
-        VIA は経由した書誌ノード（Subject / Person / NDC / Series）、ANCHORED_AT は仮置きする隣の本。"""
+        VIA は経由した書誌ノード（Subject / Person / NDC / Series）、ANCHORED_AT は仮置きする隣の本。
+        根拠の Meaning がない推薦は、実験条件が baseline（書誌だけで推薦する）のときだけ記録できる。"""
         via = {label: [v.key for v in rec.via if v.label == label] for label in VIA_KEYS}
         rows = self._run(
             """
@@ -1078,12 +1277,14 @@ class KnowledgeGraphRepository:
                  + [k IN $via_person WHERE NOT EXISTS { MATCH (:Person {ndl_auth_id: k}) }]
                  + [k IN $via_ndc WHERE NOT EXISTS { MATCH (:NDC {code: k}) }]
                  + [k IN $via_series WHERE NOT EXISTS { MATCH (:Series {id: k}) }] AS bad_via,
-                 $anchor IS NULL OR EXISTS { MATCH (:Book {isbn: $anchor}) } AS anchor_ok
-            OPTIONAL CALL (u, b, bad_meanings, bad_via, anchor_ok) {
-                WITH * WHERE size(bad_meanings) = 0 AND size(bad_via) = 0 AND anchor_ok
+                 $anchor IS NULL OR EXISTS { MATCH (:Book {isbn: $anchor}) } AS anchor_ok,
+                 size($meaning_ids) > 0 OR coalesce($condition, u.condition) = 'baseline' AS grounded
+            OPTIONAL CALL (u, b, bad_meanings, bad_via, anchor_ok, grounded) {
+                WITH * WHERE size(bad_meanings) = 0 AND size(bad_via) = 0 AND anchor_ok AND grounded
                 CREATE (r:Recommendation {
                     id: $id, rank: $rank, score: $score, reason_text: $reason_text, quoted_text: $quoted_text,
-                    condition: coalesce($condition, u.condition), created_at: $at
+                    condition: coalesce($condition, u.condition), created_at: $at,
+                    grounding_relation_ids: $grounding, paths: $paths
                 })
                 CREATE (r)-[:FOR_USER]->(u)
                 CREATE (r)-[:RECOMMENDS]->(b)
@@ -1099,24 +1300,28 @@ class KnowledgeGraphRepository:
                 CALL (r) { UNWIND $via_series AS k MATCH (n:Series {id: k}) CREATE (r)-[:VIA]->(n) }
                 RETURN r
             }
-            RETURN bad_meanings, bad_via, anchor_ok, r{.*} AS r, u.id AS user_id
+            RETURN bad_meanings, bad_via, anchor_ok, grounded, r{.*} AS r, u.id AS user_id
             """,
             {"uid": rec.user_id, "isbn": rec.isbn, "id": str(uuid.uuid4()), "rank": rec.rank, "score": rec.score,
              "reason_text": rec.reason_text, "quoted_text": rec.quoted_text, "anchor": rec.anchor_isbn,
              "meaning_ids": list(dict.fromkeys(rec.meaning_ids)), "condition": rec.condition,
              "at": _utc(rec.created_at), "via_subject": via["Subject"], "via_person": via["Person"],
-             "via_ndc": via["NDC"], "via_series": via["Series"]},
+             "via_ndc": via["NDC"], "via_series": via["Series"],
+             "grounding": list(rec.grounding_relation_ids), "paths": rec.paths_json},
         )
         if not rows:
             raise NotFoundError(f"利用者 {rec.user_id!r} または本 {rec.isbn!r} がありません")
         row = rows[0]
+        if not row["grounded"]:
+            raise GroundingError("根拠の Meaning がない推薦は記録できません（baseline の利用者を除く）")
         if row["bad_meanings"]:
             raise GroundingError(f"確認済みで有効な Meaning だけを根拠にできます: {row['bad_meanings']}")
         if row["bad_via"]:
             raise NotFoundError(f"経由した書誌ノードがありません: {row['bad_via']}")
         if not row["anchor_ok"]:
             raise NotFoundError(f"仮置きの隣の本 {rec.anchor_isbn!r} がありません")
-        return RecommendationOut(user_id=row["user_id"], isbn=rec.isbn, **row["r"])
+        return RecommendationOut(user_id=row["user_id"], isbn=rec.isbn,
+                                 **{k: v for k, v in row["r"].items() if k in RecommendationOut.model_fields})
 
     def record_response(self, recommendation_id: str, response: ResponseIn) -> RecommendationOut:
         """推薦への反応（accepted / rejected / moved）と評価（1〜5）を記録する。"""
@@ -1132,7 +1337,186 @@ class KnowledgeGraphRepository:
         )
         if not rows:
             raise NotFoundError(f"推薦 {recommendation_id!r} がありません")
-        return RecommendationOut(user_id=rows[0]["user_id"], isbn=rows[0]["isbn"], **rows[0]["r"])
+        return RecommendationOut(user_id=rows[0]["user_id"], isbn=rows[0]["isbn"],
+                                 **{k: v for k, v in rows[0]["r"].items() if k in RecommendationOut.model_fields})
+
+    # ---------------------------------------------------------------- 推薦の記録（研究者用）
+    def save_recommendation_run(self, user_id: str, run_id: str, *, condition: str | None, status: str,
+                                error: str | None, trace_json: str, recommendation_ids: list[str],
+                                at: datetime | None = None) -> None:
+        """1回の推薦の記録（RecommendationRun）。trace は JSON の文字列（graph/kg/recommender.py）。
+        記録した推薦は (Recommendation)-[:IN_RUN]->(RecommendationRun) でつなぐ。"""
+        self._run(
+            """
+            MATCH (u:User {id: $uid})
+            CREATE (x:RecommendationRun {id: $id, condition: coalesce($condition, u.condition), status: $status,
+                                         error: $error, created_at: $at, trace: $trace})
+            CREATE (x)-[:FOR_USER]->(u)
+            WITH x
+            CALL (x) { UNWIND $rids AS rid MATCH (r:Recommendation {id: rid}) CREATE (r)-[:IN_RUN]->(x) }
+            """,
+            {"uid": user_id, "id": run_id, "condition": condition, "status": status, "error": error,
+             "at": _utc(at), "trace": trace_json, "rids": list(recommendation_ids)},
+        )
+
+    def list_recommendation_runs(self, user_id: str, limit: int = 50, since: datetime | None = None) -> list[dict]:
+        """推薦の記録の一覧（新しい順）: id・created_at・condition・status・error・推薦の数。since より後だけ。"""
+        return self._run(
+            """
+            MATCH (:User {id: $uid})<-[:FOR_USER]-(x:RecommendationRun)
+            WHERE $since IS NULL OR x.created_at >= $since
+            RETURN x.id AS id, x.created_at AS created_at, x.condition AS condition, x.status AS status,
+                   x.error AS error, COUNT { (:Recommendation)-[:IN_RUN]->(x) } AS recommendations
+            ORDER BY created_at DESC LIMIT $limit
+            """,
+            {"uid": user_id, "limit": limit, "since": since}, read=True,
+        )
+
+    def recommendation_run_users(self) -> list[dict]:
+        """推薦の記録がある利用者（user_id・condition・記録の数・最後の記録）。"""
+        return self._run(
+            """
+            MATCH (u:User)<-[:FOR_USER]-(x:RecommendationRun)
+            RETURN u.id AS user_id, u.condition AS condition, count(x) AS runs, max(x.created_at) AS last
+            ORDER BY last DESC
+            """,
+            read=True,
+        )
+
+    def get_recommendation_run(self, run_id: str) -> dict | None:
+        """推薦の記録1件と、その回の推薦（反応つき）。trace は JSON の文字列のまま返す。"""
+        rows = self._run(
+            """
+            MATCH (x:RecommendationRun {id: $id})-[:FOR_USER]->(u:User)
+            RETURN x.id AS id, u.id AS user_id, x.created_at AS created_at, x.condition AS condition,
+                   x.status AS status, x.error AS error, x.trace AS trace,
+                   COLLECT { MATCH (r:Recommendation)-[:IN_RUN]->(x), (r)-[:RECOMMENDS]->(b:Book)
+                             RETURN {id: r.id, isbn: b.isbn, title: b.title, rank: r.rank, score: r.score,
+                                     reason_text: r.reason_text, quoted_text: r.quoted_text,
+                                     response: r.response, responded_at: r.responded_at,
+                                     grounding: coalesce(r.grounding_relation_ids, []),
+                                     anchor_isbn: head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn })}
+                             ORDER BY r.rank } AS recommendations
+            """,
+            {"id": run_id}, read=True,
+        )
+        return rows[0] if rows else None
+
+    def recommendation_run_of(self, recommendation_id: str) -> str | None:
+        rows = self._run("MATCH (:Recommendation {id: $id})-[:IN_RUN]->(x:RecommendationRun) RETURN x.id AS id",
+                         {"id": recommendation_id}, read=True)
+        return rows[0]["id"] if rows else None
+
+    # ---------------------------------------------------------------- 実験の開始（研究者用）
+    def start_experiment(self, user_id: str, at: datetime | None = None) -> dict:
+        """この利用者の実験を、at から始める（何も削除しない）。
+          - User.experiment_started_at を記録する
+          - 今の並び（PLACED_IN・ADJACENT_TO・IN_GROUP）を at で終え、同じ並びを at からの最初の配置として作り直す
+          - 有効な意味づけを at で終える（invalid_at・ended_by = "experiment_start"）。推薦の根拠・テーマの統合に使わない
+          - まだ答えていない推薦を取り下げる（withdrawn_at）。使っていない次の問いの候補を使ったことにする
+        もう一度呼ぶと、その時刻から始め直す。"""
+        rows = self._run(
+            """
+            MATCH (u:User {id: $uid})
+            SET u.experiment_started_at = $at
+            WITH u, COLLECT { MATCH (u)-[:HAS_SHELF]->(s:Shelf) RETURN s.id } AS shelf_ids
+            CALL (u) {
+                MATCH (u)-[:HAS_SHELF]->(s:Shelf)<-[r:PLACED_IN]-(b:Book) WHERE r.valid_to IS NULL
+                SET r.valid_to = $at
+                CREATE (b)-[n:PLACED_IN]->(s) SET n = properties(r), n.valid_from = $at, n.valid_to = null
+                RETURN count(n) AS placed
+            }
+            CALL (shelf_ids) {
+                MATCH (a:Book)-[r:ADJACENT_TO]->(b:Book) WHERE r.valid_to IS NULL AND r.shelf_id IN shelf_ids
+                SET r.valid_to = $at
+                CREATE (a)-[n:ADJACENT_TO]->(b) SET n = properties(r), n.valid_from = $at, n.valid_to = null
+                RETURN count(n) AS adjacent
+            }
+            CALL (shelf_ids) {
+                MATCH (b:Book)-[r:IN_GROUP]->(g) WHERE r.valid_to IS NULL AND r.shelf_id IN shelf_ids
+                SET r.valid_to = $at
+                CREATE (b)-[n:IN_GROUP]->(g) SET n = properties(r), n.valid_from = $at, n.valid_to = null
+                RETURN count(n) AS grouped
+            }
+            CALL (u) {
+                MATCH (u)<-[:HELD_BY]-(m:Meaning) WHERE m.invalid_at IS NULL
+                SET m.invalid_at = $at, m.ended_by = 'experiment_start'
+                RETURN count(m) AS meanings
+            }
+            CALL (u) {
+                MATCH (u)<-[:FOR_USER]-(r:Recommendation) WHERE r.response IS NULL AND r.withdrawn_at IS NULL
+                SET r.withdrawn_at = $at
+                RETURN count(r) AS withdrawn
+            }
+            CALL (u) {
+                MATCH (u)<-[:FOR_USER]-(q:QuestionCue) WHERE q.used_at IS NULL
+                SET q.used_at = $at, q.used_in = 'experiment_start'
+                RETURN count(q) AS cues
+            }
+            RETURN u.experiment_started_at AS started_at, placed, adjacent, grouped, meanings, withdrawn, cues
+            """,
+            {"uid": user_id, "at": _utc(at)},
+        )
+        if not rows:
+            raise NotFoundError(f"利用者 {user_id!r} がありません")
+        return rows[0]
+
+    def list_users(self) -> list[dict]:
+        """利用者の一覧（研究者用）: id・condition・experiment_started_at・推薦の記録の数（開始後）。"""
+        return self._run(
+            """
+            MATCH (u:User)
+            RETURN u.id AS user_id, u.condition AS condition, u.experiment_started_at AS experiment_started_at,
+                   COUNT { MATCH (u)<-[:FOR_USER]-(x:RecommendationRun)
+                           WHERE u.experiment_started_at IS NULL OR x.created_at >= u.experiment_started_at } AS runs
+            ORDER BY user_id
+            """,
+            read=True,
+        )
+
+    def experiment_started_at(self, user_id: str) -> datetime | None:
+        rows = self._run("MATCH (u:User {id: $uid}) RETURN u.experiment_started_at AS at", {"uid": user_id}, read=True)
+        return rows[0]["at"] if rows else None
+
+    # ---------------------------------------------------------------- 次の問いの候補（QuestionCue）
+    def create_question_cue(self, user_id: str, kind: str, isbns: list[str], *,
+                            recommendation_id: str | None = None, at: datetime | None = None) -> str:
+        """次の対話の最初の問いの候補を残す。kind: accepted（推薦の本を棚に加えた → 起点の本との関係）/
+        moved（推薦の本を別の場所に置いた → その並び）/ read_completed（読み終えた本。isbns は1冊）。
+        isbns は問いの対象の本（順番どおり）。取り出すときは read_completed を先にする。"""
+        rows = self._run(
+            """
+            MATCH (u:User {id: $uid})
+            CREATE (q:QuestionCue {id: $id, kind: $kind, isbns: $isbns, created_at: $at, used_at: null})
+            CREATE (q)-[:FOR_USER]->(u)
+            WITH q
+            CALL (q) { UNWIND $isbns AS i MATCH (b:Book {isbn: i}) CREATE (q)-[:ABOUT_BOOK]->(b) }
+            CALL (q) { UNWIND CASE WHEN $rid IS NULL THEN [] ELSE [$rid] END AS rid
+                       MATCH (r:Recommendation {id: rid}) CREATE (q)-[:FROM_RECOMMENDATION]->(r) }
+            RETURN q.id AS id
+            """,
+            {"uid": user_id, "id": str(uuid.uuid4()), "kind": kind, "isbns": list(isbns),
+             "rid": recommendation_id, "at": _utc(at)},
+        )
+        if not rows:
+            raise NotFoundError(f"利用者 {user_id!r} がありません")
+        return rows[0]["id"]
+
+    def take_question_cue(self, user_id: str, session_id: str | None = None, *,
+                          at: datetime | None = None) -> dict | None:
+        """まだ使っていない問いの候補のうち、いちばん古いものを1つ取り出し、使った印（used_at）を付ける。
+        対象の本がもう所持されていなければ飛ばす。"""
+        rows = self._run(
+            """
+            MATCH (u:User {id: $uid})<-[:FOR_USER]-(q:QuestionCue) WHERE q.used_at IS NULL
+              AND all(i IN q.isbns WHERE EXISTS { MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL })
+            WITH q ORDER BY CASE q.kind WHEN 'read_completed' THEN 0 ELSE 1 END, q.created_at LIMIT 1
+            SET q.used_at = $at, q.used_in = $sid
+            RETURN q.id AS id, q.kind AS kind, q.isbns AS isbns
+            """,
+            {"uid": user_id, "sid": session_id, "at": _utc(at)},
+        )
+        return rows[0] if rows else None
 
     # ================================================================ 時点指定
     def get_graph_as_of(self, user_id: str, as_of: datetime) -> GraphSnapshot:

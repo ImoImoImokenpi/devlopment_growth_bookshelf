@@ -35,8 +35,30 @@ from graph.recommendation.store import normalize_recommended_for
 MAX_CHANGED_BOOKS = 8
 
 
+def experiment_start(participant_id: str):
+    """実験の開始時刻（routers/research.py の「実験を始める」）。なければ None。
+    対話の材料（意味づけ・これまでの対話・前回からの変化）は、これより前のものを使わない。"""
+    with get_session() as session:
+        row = session.run("MATCH (p:Participant {participantId: $pid}) RETURN p.experimentStartedAt AS at",
+                          pid=participant_id).single()
+        return row["at"] if row else None
+
+
+def mark_experiment_start(participant_id: str, at) -> None:
+    """実験の開始時刻を記録し、前回の対話からの移動（pendingMoves）を空にする。"""
+    with get_session() as session:
+        session.run(
+            """
+            MERGE (p:Participant {participantId: $pid})
+            SET p.experimentStartedAt = $at, p.pendingMoves = []
+            """,
+            pid=participant_id, at=at,
+        )
+
+
 def get_shelf_books(participant_id: str) -> list[dict]:
-    """今の本棚にある本を、段→左からの順に返す。"""
+    """今の本棚にある本を、段→左からの順に返す。意味づけ（Concept）は実験開始より後のものだけ。"""
+    start = experiment_start(participant_id)
     with get_session() as session:
         result = session.run(
             f"""
@@ -47,6 +69,7 @@ def get_shelf_books(participant_id: str) -> list[dict]:
             OPTIONAL MATCH (b)-[:HAS_THEME {{participantId: $pid}}]->(t:Theme {{participantId: $pid}})
             WITH b, pos, unread, authors, collect(DISTINCT t.name) AS themes
             OPTIONAL MATCH (b)-[:CONCEPT {{participantId: $pid}}]->(c:Concept {{participantId: $pid}})
+                WHERE $start IS NULL OR c.createdAt >= $start
             WITH b, pos, unread, authors, themes, collect(DISTINCT c.text) AS concepts
             OPTIONAL MATCH (b)-[:CLASSIFIED_AS]->(n:NDC)
             WITH b, pos, unread, authors, themes, concepts, head(collect(n.code)) AS ndc
@@ -56,7 +79,7 @@ def get_shelf_books(participant_id: str) -> list[dict]:
                    authors, themes, concepts
             ORDER BY shelf_index, column_index
             """,
-            pid=participant_id,
+            pid=participant_id, start=start,
         )
         books = []
         seen = set()
@@ -71,15 +94,17 @@ def get_shelf_books(participant_id: str) -> list[dict]:
 
 def get_changes_since_last_dialogue(participant_id: str) -> dict:
     """前回の対話以降に、直接動かした本（pendingMoves）と新しく加えた本を返す。
-    はじめての対話では、それまでの並べ替え・追加は整理なので扱わない。"""
+    はじめての対話では、それまでの並べ替え・追加は整理なので扱わない。
+    実験開始より前の対話は数えない（開始後の最初の対話は「はじめての対話」）。"""
+    start = experiment_start(participant_id)
     with get_session() as session:
         row = session.run(
             """
             MATCH (p:Participant {participantId: $pid})
-            OPTIONAL MATCH (s:DialogueSession {participantId: $pid})
+            OPTIONAL MATCH (s:DialogueSession {participantId: $pid}) WHERE $start IS NULL OR s.startedAt >= $start
             RETURN max(s.startedAt) AS since, coalesce(p.pendingMoves, []) AS pending
             """,
-            pid=participant_id,
+            pid=participant_id, start=start,
         ).single()
         since = row["since"] if row else None
         pending = row["pending"] if row else []
@@ -124,11 +149,13 @@ def get_changes_since_last_dialogue(participant_id: str) -> dict:
 
 def get_recent_dialogues(participant_id: str, limit: int = 5) -> list[dict]:
     """これまでの対話（新しい順）。同じ問いを繰り返さないよう、対話のLLMに渡す。
-    各対話の最初の問い・話題にした本（きっかけの本と最初に尋ねた本）・加わった意味づけを返す。"""
+    各対話の最初の問い・話題にした本（きっかけの本と最初に尋ねた本）・加わった意味づけを返す。
+    実験開始より前の対話は含めない。"""
+    start = experiment_start(participant_id)
     with get_session() as session:
         result = session.run(
             """
-            MATCH (s:DialogueSession {participantId: $pid})
+            MATCH (s:DialogueSession {participantId: $pid}) WHERE $start IS NULL OR s.startedAt >= $start
             WITH s ORDER BY s.startedAt DESC LIMIT $limit
             OPTIONAL MATCH (s)-[:HAS_TURN]->(t:DialogueTurn {role: 'assistant'})
             WITH s, t ORDER BY t.index
@@ -142,7 +169,7 @@ def get_recent_dialogues(participant_id: str, limit: int = 5) -> list[dict]:
                    [x IN books WHERE x.isbn IS NOT NULL] AS books, meanings
             ORDER BY started_at DESC
             """,
-            pid=participant_id, limit=limit,
+            pid=participant_id, limit=limit, start=start,
         )
         return [dict(r) for r in result]
 
@@ -405,16 +432,18 @@ def end_session(participant_id: str, session_id: str) -> None:
 def get_concept_list(participant_id: str) -> list[dict]:
     """持ち主の意味づけの一覧（古い順）と、つながっている本棚の本。
     対話のLLMに C1, C2… のIDつきで渡し、既存の意味づけに本を加える候補を出せるようにする。
-    戻り値: [{concept_id, text, isbns}]"""
+    戻り値: [{concept_id, text, isbns}]。実験開始より前の意味づけは含めない。"""
+    start = experiment_start(participant_id)
     with get_session() as session:
         result = session.run(
             """
             MATCH (:Participant {participantId: $pid})-[:OWNS]->(b:Book)
                   -[:CONCEPT {participantId: $pid}]->(c:Concept {participantId: $pid})
+            WHERE $start IS NULL OR c.createdAt >= $start
             WITH c, collect(DISTINCT b.isbn) AS isbns
             RETURN c.conceptId AS concept_id, c.text AS text, isbns
             ORDER BY c.createdAt, c.text
             """,
-            pid=participant_id,
+            pid=participant_id, start=start,
         )
         return [dict(r) for r in result]

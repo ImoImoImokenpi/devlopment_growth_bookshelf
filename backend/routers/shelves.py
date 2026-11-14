@@ -84,7 +84,8 @@ def _shelf_json(shelf: Bookshelf, counts: dict[str, int]) -> dict:
 def _counts(db: Session, scope_ids: list[str]) -> dict[str, int]:
     rows = (
         db.query(ShelfLayout.participant_id, func.count(ShelfLayout.id))
-        .filter(ShelfLayout.participant_id.in_(scope_ids), ShelfLayout.period == PRESENT)
+        .filter(ShelfLayout.participant_id.in_(scope_ids), ShelfLayout.period == PRESENT,
+                ShelfLayout.provisional.isnot(True))
         .group_by(ShelfLayout.participant_id)
         .all()
     )

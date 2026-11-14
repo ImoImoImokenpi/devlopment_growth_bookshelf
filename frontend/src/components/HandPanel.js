@@ -12,6 +12,8 @@ function HandPanel({ isOpen, onClose }) {
   const { fetchBookshelf, period } = useContext(MyBookshelfContext);
   const [selectedIds, setSelectedIds] = useState([]);
   const [busy, setBusy] = useState(false);
+  // 本棚に置く本を「まだ読んでない」にする（backend/read_status.py）
+  const [placeUnread, setPlaceUnread] = useState(false);
   const [message, setMessage] = useState(null);
 
   const allSelected = myHand.length > 0 && myHand.every(b => selectedIds.includes(b.isbn));
@@ -37,7 +39,9 @@ function HandPanel({ isOpen, onClose }) {
     setBusy(true);
     setMessage(null);
     try {
-      const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, { isbns: selectedIds });
+      const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, {
+        isbns: selectedIds, unread_isbns: placeUnread ? selectedIds : [],
+      });
       const { added = [], skipped = [] } = res.data;
       setMyHand(prev => prev.filter(b => !added.includes(b.isbn)));
       await fetchBookshelf();
@@ -81,6 +85,10 @@ function HandPanel({ isOpen, onClose }) {
           <div style={s.bar}>
             <button style={s.linkBtn} onClick={toggleAll}>{allSelected ? "選ぶのをやめる" : "すべて選ぶ"}</button>
             <span style={{ flex: 1 }} />
+            <label style={s.unreadToggle} title="読了状態（読んだ／まだ読んでない）。本の詳細であとから変えられます">
+              <input type="checkbox" checked={placeUnread} onChange={e => setPlaceUnread(e.target.checked)} />
+              まだ読んでない
+            </label>
             <button
               onClick={addSelectedBooks}
               disabled={selectedIds.length === 0 || busy}
@@ -153,6 +161,7 @@ function Cover({ isbn, cover, title }) {
 }
 
 const s = {
+  unreadToggle: { display: "flex", alignItems: "center", gap: 4, fontSize: 12, color: "#6b5a3e", marginRight: 8, cursor: "pointer" },
   overlay: {
     position: "fixed", top: 0, left: 0, width: "100%", height: "100%",
     transition: "background 0.3s ease", zIndex: 8000,

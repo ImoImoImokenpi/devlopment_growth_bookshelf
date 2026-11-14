@@ -8,7 +8,13 @@ class Neo4jDriver:
     _instance: "Neo4jDriver | None" = None
 
     def __init__(self):
-        self._driver = GraphDatabase.driver(self.URI, auth=self.AUTH)
+        # Neo4j の「そのプロパティ・関係はまだない」などの知らせ（警告）は出さない（graph/kg/db.py と同じ）。
+        # 調べるときは KG_NEO4J_NOTIFICATIONS=1
+        import os
+        if os.environ.get("KG_NEO4J_NOTIFICATIONS", "0").strip().lower() in ("1", "true", "on"):
+            self._driver = GraphDatabase.driver(self.URI, auth=self.AUTH)
+        else:
+            self._driver = GraphDatabase.driver(self.URI, auth=self.AUTH, notifications_min_severity="OFF")
 
     @classmethod
     def get_instance(cls) -> "Neo4jDriver":

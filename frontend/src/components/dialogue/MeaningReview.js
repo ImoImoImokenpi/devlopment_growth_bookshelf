@@ -39,36 +39,72 @@ const OPTIONS = [
 ];
 
 // 締めくくりで取り出した意味づけの一覧。cards: /meanings/extract の meanings
+// カードごとにチェックを付け（最初はすべて当てはまる）、いちばん下の「完了」を1回押すと、
+// まとめて /meanings/{id}/confirm を送って知識グラフに反映する。そのあと、外した本の聞き直し・
+// 拡張の提案が、それぞれのカードに出る。「完了」を押すまでは何も反映しない。
 export default function MeaningReview({ cards, onAddCards, onHover, onConfirmed, onSettled }) {
+  // カードごとの答え: 本のある意味づけ { checks: {isbn: bool} } / 本のない意味づけ（value） { applies: bool }
+  const [choices, setChoices] = useState({});
+  const [results, setResults] = useState({});   // { meaning_id: /confirm の応答 }
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const elapsed = useTimer(cards.length);
+
+  const choiceOf = (c) => choices[c.meaning_id]
+    ?? (c.books?.length ? { checks: Object.fromEntries(c.books.map(b => [b.isbn, true])) } : { applies: true });
+  const pending = cards.filter(c => !results[c.meaning_id]);
+
+  const complete = async () => {
+    setBusy(true); setError(null);
+    const ms = elapsed();
+    const got = {};
+    const failed = [];
+    for (const c of pending) {
+      try {
+        got[c.meaning_id] = await call("POST", `/meanings/${c.meaning_id}/confirm`, { ...choiceOf(c), elapsed_ms: ms });
+      } catch (e) { failed.push(e.message); }
+    }
+    setResults(r => ({ ...r, ...got }));
+    if (failed.length) setError(`${failed.length}件を反映できませんでした（${failed[0]}）`);
+    setBusy(false);
+  };
+
   if (!cards.length) return null;
   return (
     <div style={s.review}>
       <div style={s.reviewTitle}>意味づけを確かめる</div>
-      <div style={s.note}>あなたの言葉から読み取った意味づけです。当てはまらない本だけチェックを外してください。</div>
+      <div style={s.note}>あなたの言葉から読み取った意味づけです。当てはまらないものだけチェックを外して、最後に「完了」を押してください。</div>
       {cards.map(c => (
         <MeaningCard
           key={c.meaning_id}
           card={c}
+          choice={choiceOf(c)}
+          onChoice={(v) => setChoices(prev => ({ ...prev, [c.meaning_id]: v }))}
+          result={results[c.meaning_id]}
           onHover={onHover}
           onAddCards={onAddCards}
           onConfirmed={onConfirmed}
           onSettled={onSettled}
         />
       ))}
+      {pending.length > 0 && (
+        <div style={s.completeRow}>
+          <span style={s.hint}>{pending.length}件</span>
+          <button style={s.primary} onClick={complete} disabled={busy}>{busy ? "反映しています…" : "完了"}</button>
+        </div>
+      )}
+      {error && <div style={s.error}>{error}</div>}
     </div>
   );
 }
 
-function MeaningCard({ card, onHover, onAddCards, onConfirmed, onSettled }) {
+function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onConfirmed, onSettled }) {
   const [meaning, setMeaning] = useState(card);
   const [phase, setPhase] = useState("confirm");   // confirm → resolve → done
-  const [checks, setChecks] = useState(() => Object.fromEntries((card.books || []).map(b => [b.isbn, true])));
   const [queue, setQueue] = useState([]);           // 外した本（a〜d を選ぶ）
   const [extensionIds, setExtensionIds] = useState([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  const elapsed = useTimer(phase);
   const settledRef = useRef(false);
+  const appliedRef = useRef(false);
 
   const settle = () => {
     setPhase("done");
@@ -79,16 +115,14 @@ function MeaningCard({ card, onHover, onAddCards, onConfirmed, onSettled }) {
     setExtensionIds(ids => (ids.includes(meaningId) ? ids : [...ids, meaningId]));
   };
 
-  const submitConfirm = async (applies) => {
-    setBusy(true); setError(null);
-    try {
-      const body = meaning.books.length ? { checks } : { applies };
-      const res = await call("POST", `/meanings/${card.meaning_id}/confirm`, { ...body, elapsed_ms: elapsed() });
-      setMeaning(res.meaning);
-      if (res.meaning.status === "confirmed") afterConfirmed(res, card.meaning_id);
-      if (res.unresolved.length) { setQueue(res.unresolved); setPhase("resolve"); } else settle();
-    } catch (e) { setError(e.message); } finally { setBusy(false); }
-  };
+  // 「完了」で送った結果を受け取る
+  useEffect(() => {
+    if (!result || appliedRef.current) return;
+    appliedRef.current = true;
+    setMeaning(result.meaning);
+    if (result.meaning.status === "confirmed") afterConfirmed(result, card.meaning_id);
+    if (result.unresolved?.length) { setQueue(result.unresolved); setPhase("resolve"); } else settle();
+  }, [result]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const resolved = (res) => {
     if (res.meaning) setMeaning(res.meaning);
@@ -102,9 +136,11 @@ function MeaningCard({ card, onHover, onAddCards, onConfirmed, onSettled }) {
   const label = meaning.kind === "value" ? "好み・価値観" : meaning.kind === "group" ? "まとまり"
     : meaning.kind === "connection" ? "つながり" : meaning.kind === "no_meaning" ? "特に理由はない" : "本の意味";
   const isbns = (meaning.books || []).map(b => b.isbn);
+  const locked = !!result;
 
   return (
-    <div style={s.card} onMouseEnter={() => onHover?.(isbns)} onMouseLeave={() => onHover?.(null)}>
+    <div style={{ ...s.card, ...(phase === "done" && meaning.status !== "confirmed" ? s.cardOff : {}) }}
+      onMouseEnter={() => onHover?.(isbns)} onMouseLeave={() => onHover?.(null)}>
       <div style={s.head}>
         <span style={s.kindTag}>{label}</span>
         {meaning.polarity < 0 && <span style={s.negTag}>否定</span>}
@@ -117,28 +153,27 @@ function MeaningCard({ card, onHover, onAddCards, onConfirmed, onSettled }) {
       <div style={s.text}>{card.text}</div>
       {card.quote && <div style={s.quote}>あなたの言葉：「{card.quote}」</div>}
 
-      {phase === "confirm" && (meaning.books.length ? (
-        <>
-          <div style={s.checks}>
-            {meaning.books.map(b => (
-              <label key={b.isbn} style={s.check}>
-                <input
-                  type="checkbox"
-                  checked={!!checks[b.isbn]}
-                  onChange={e => setChecks(c => ({ ...c, [b.isbn]: e.target.checked }))}
-                />
-                {shortTitle(b.title)}
-              </label>
-            ))}
-          </div>
-          <div style={s.row}>
-            <button style={s.primary} onClick={() => submitConfirm()} disabled={busy}>決定</button>
-          </div>
-        </>
+      {phase === "confirm" && (card.books?.length ? (
+        <div style={s.checks}>
+          {card.books.map(b => (
+            <label key={b.isbn} style={s.check}>
+              <input
+                type="checkbox"
+                checked={!!choice.checks?.[b.isbn]}
+                disabled={locked}
+                onChange={e => onChoice({ checks: { ...choice.checks, [b.isbn]: e.target.checked } })}
+              />
+              {shortTitle(b.title)}
+            </label>
+          ))}
+        </div>
       ) : (
-        <div style={s.row}>
-          <button style={s.primary} onClick={() => submitConfirm(true)} disabled={busy}>合っている</button>
-          <button style={s.secondary} onClick={() => submitConfirm(false)} disabled={busy}>合っていない</button>
+        <div style={s.checks}>
+          <label style={s.check}>
+            <input type="checkbox" checked={!!choice.applies} disabled={locked}
+              onChange={e => onChoice({ applies: e.target.checked })} />
+            当てはまる
+          </label>
         </div>
       ))}
 
@@ -147,7 +182,6 @@ function MeaningCard({ card, onHover, onAddCards, onConfirmed, onSettled }) {
       )}
 
       {extensionIds.map(id => <ExtensionBox key={id} meaningId={id} onHover={onHover} onConfirmed={onConfirmed} />)}
-      {error && <div style={s.error}>{error}</div>}
     </div>
   );
 }
@@ -300,38 +334,40 @@ export function ExtensionBox({ meaningId, initial, onHover, onConfirmed }) {
 
 const s = {
   review: {
-    margin: "4px 0 14px", padding: "16px 16px 6px", borderRadius: 14,
+    margin: "4px 0 14px", padding: "12px 12px 4px", borderRadius: 14,
     background: "#fdf8ea", border: `1.5px solid ${ACCENT}`,
   },
-  reviewTitle: { fontFamily: "serif", fontSize: 16, fontWeight: 700, color: "#2a1f0e", marginBottom: 4 },
-  note: { fontSize: 12.5, color: "#7a6a50", lineHeight: 1.6, marginBottom: 12 },
-  card: { padding: "10px 12px", borderRadius: 10, marginBottom: 10, background: "#fff", border: "1px solid #ede3c6" },
+  reviewTitle: { fontFamily: "serif", fontSize: 14, fontWeight: 700, color: "#2a1f0e", marginBottom: 4 },
+  note: { fontSize: 11.5, color: "#7a6a50", lineHeight: 1.6, marginBottom: 12 },
+  card: { padding: "8px 10px", borderRadius: 10, marginBottom: 8, background: "#fff", border: "1px solid #ede3c6" },
+  cardOff: { opacity: 0.55 },
+  completeRow: { display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, margin: "4px 0 10px" },
   head: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
-  kindTag: { padding: "1px 8px", borderRadius: 999, background: "#f3ead0", color: "#7a6430", fontSize: 11.5, fontWeight: 700 },
-  negTag: { padding: "1px 8px", borderRadius: 999, background: "#f6e3e3", color: "#9a3b3b", fontSize: 11.5, fontWeight: 700 },
+  kindTag: { padding: "1px 8px", borderRadius: 999, background: "#f3ead0", color: "#7a6430", fontSize: 10.5, fontWeight: 700 },
+  negTag: { padding: "1px 8px", borderRadius: 999, background: "#f6e3e3", color: "#9a3b3b", fontSize: 10.5, fontWeight: 700 },
   statusText: { fontSize: 12, color: "#2e7d32", marginLeft: "auto" },
-  text: { fontSize: 14.5, fontWeight: 700, color: "#2a1f0e", lineHeight: 1.6, marginTop: 6 },
-  quote: { fontSize: 12.5, color: "#7a6a50", lineHeight: 1.6, marginTop: 4 },
+  text: { fontSize: 13, fontWeight: 700, color: "#2a1f0e", lineHeight: 1.6, marginTop: 6 },
+  quote: { fontSize: 11.5, color: "#7a6a50", lineHeight: 1.6, marginTop: 4 },
   checks: { display: "flex", flexDirection: "column", gap: 6, marginTop: 10 },
   options: { display: "flex", flexDirection: "column", gap: 6, marginTop: 8 },
-  check: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13.5, color: "#3d3020", cursor: "pointer" },
+  check: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#3d3020", cursor: "pointer" },
   row: { display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end" },
   primary: {
     padding: "6px 16px", borderRadius: 999, border: "none", background: ACCENT, color: "#fff",
-    fontSize: 13, fontWeight: 700, cursor: "pointer",
+    fontSize: 12, fontWeight: 700, cursor: "pointer",
   },
   secondary: {
     padding: "5px 12px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff",
-    color: "#6b5a3e", fontSize: 13, fontWeight: 600, cursor: "pointer",
+    color: "#6b5a3e", fontSize: 12, fontWeight: 600, cursor: "pointer",
   },
-  link: { background: "none", border: "none", color: "#9a8b76", fontSize: 13, cursor: "pointer", padding: 0, marginRight: "auto" },
+  link: { background: "none", border: "none", color: "#9a8b76", fontSize: 12, cursor: "pointer", padding: 0, marginRight: "auto" },
   sub: { marginTop: 10, padding: "10px 12px", borderRadius: 8, background: "#fffdf6", border: "1px dashed #e0d2a8" },
-  subTitle: { fontSize: 13.5, fontWeight: 700, color: "#2a1f0e", lineHeight: 1.6 },
-  question: { fontSize: 13.5, color: "#3d3020", lineHeight: 1.6, margin: "6px 0" },
+  subTitle: { fontSize: 12.5, fontWeight: 700, color: "#2a1f0e", lineHeight: 1.6 },
+  question: { fontSize: 12.5, color: "#3d3020", lineHeight: 1.6, margin: "6px 0" },
   input: {
     width: "100%", boxSizing: "border-box", padding: "6px 8px", borderRadius: 8, border: "1px solid #e0d8c0",
-    fontSize: 14, fontFamily: "inherit", color: "#2a1f0e", background: "#fff", marginTop: 4,
+    fontSize: 13, fontFamily: "inherit", color: "#2a1f0e", background: "#fff", marginTop: 4,
   },
-  hint: { fontSize: 12.5, color: "#7a6a50", marginTop: 8 },
-  error: { fontSize: 12.5, color: "#b23b3b", marginTop: 6 },
+  hint: { fontSize: 11.5, color: "#7a6a50", marginTop: 8 },
+  error: { fontSize: 11.5, color: "#b23b3b", marginTop: 6 },
 };

@@ -185,6 +185,15 @@ def run_migrations(engine) -> None:
         _add_column_if_missing(conn, "registered_books", "spine_color_source", "VARCHAR DEFAULT 'auto_colorthief'")
         _add_column_if_missing(conn, "registered_books", "height_source", "VARCHAR DEFAULT 'ndl_extent'")
 
+        # --- 推薦の仮置き（routers/recommendations.py） ---
+        _add_column_if_missing(conn, "shelflayout", "provisional", "BOOLEAN NOT NULL DEFAULT 0")
+        _add_column_if_missing(conn, "shelflayout", "recommendation_id", "VARCHAR")
+
+        # --- 読了状態（read_status.py）。既存の行は読んだ・自分で置いた（今のグラフの未読の印は scripts/backfill_read_status.py で写す） ---
+        _add_column_if_missing(conn, "shelflayout", "read_status", "VARCHAR NOT NULL DEFAULT 'read'")
+        _add_column_if_missing(conn, "shelflayout", "read_status_at", "DATETIME")
+        _add_column_if_missing(conn, "shelflayout", "acquired_via", "VARCHAR NOT NULL DEFAULT 'manual'")
+
         # --- 被験者スコープの導入 ---
         rebuilt = []
         for model in (ShelfLayout, MyHand):

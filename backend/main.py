@@ -15,6 +15,8 @@ import routers.recommend as recommend_router
 import routers.shelves as shelves_router
 import routers.evaluation as evaluation_router
 import routers.meanings as meanings_router  # 意味づけの反映（確定スキーマの知識グラフ）
+import routers.recommendations as recommendations_router  # 推薦（確定スキーマの知識グラフ）
+import routers.research as research_router  # 研究者用（実験の開始）
 import routers.prompts as prompts_router  # 本棚からの問いかけ（試し。やめるときはこの行と下の登録を消す）
 from graph.recommendation.store import ensure_recommendation_schema
 from routers.search import lifespan
@@ -82,6 +84,8 @@ app.include_router(shelves_router.router)
 app.include_router(evaluation_router.router)
 app.include_router(prompts_router.router)
 app.include_router(meanings_router.router)
+app.include_router(recommendations_router.router)
+app.include_router(research_router.router)
 
 @app.get("/")
 def root():

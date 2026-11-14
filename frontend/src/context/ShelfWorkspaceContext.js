@@ -121,6 +121,20 @@ export function ShelfWorkspaceProvider({ children }) {
 
   // 画面幅に対する本棚の割合（棚の設定の「本棚サイズの調整」、30〜50）
   const [shelfWidthPct, setShelfWidthPct] = useState(40);
+  // グリッドの本棚の大きさ（使える幅に対する割合、50〜100）。本棚の上の「大きさ」で変える。
+  // 表紙の大きさは幅に合わせて変わる。ブラウザに覚えさせる（読めなければ100%）
+  const [gridSizePct, setGridSizePctState] = useState(() => {
+    try {
+      const v = Number(window.localStorage.getItem("gridSizePct"));
+      return v >= 50 && v <= 100 ? v : 100;
+    } catch {
+      return 100;
+    }
+  });
+  const setGridSizePct = useCallback((v) => {
+    setGridSizePctState(v);
+    try { window.localStorage.setItem("gridSizePct", String(v)); } catch { /* 保存できなくても動く */ }
+  }, []);
 
   // ── 並べ替えの即時保存 ──
   // 本棚は並べ替えを10秒待ってからまとめて保存する。対話を始めるときは
@@ -144,11 +158,12 @@ export function ShelfWorkspaceProvider({ children }) {
     recFx, setRecFx,
     growth, refreshGrowth,
     shelfWidthPct, setShelfWidthPct,
+    gridSizePct, setGridSizePct,
     flushLayoutSyncRef, flushLayoutSync, dialogueSessionIdRef,
   }), [
     focusIsbn, highlightIsbns, conceptHighlights, setConceptHighlight,
     connections, showConnections, clearConnections, toggleConnectionKind, recFx,
-    growth, refreshGrowth, shelfWidthPct, flushLayoutSync,
+    growth, refreshGrowth, shelfWidthPct, gridSizePct, setGridSizePct, flushLayoutSync,
   ]);
 
   return (

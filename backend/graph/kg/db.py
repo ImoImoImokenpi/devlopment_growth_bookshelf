@@ -21,7 +21,11 @@ def make_driver() -> Driver:
     uri = os.environ.get("NEO4J_URI", Neo4jDriver.URI)
     user = os.environ.get("NEO4J_USER", Neo4jDriver.AUTH[0])
     password = os.environ.get("NEO4J_PASSWORD", Neo4jDriver.AUTH[1])
-    return GraphDatabase.driver(uri, auth=(user, password))
+    # Neo4j の「そのプロパティ・関係はまだない」などの知らせ（警告）は出さない。推薦がまだ1件もないときなど、
+    # 正常な読み込みでもターミナルが埋まってしまうため。調べるときは KG_NEO4J_NOTIFICATIONS=1 で出す
+    if os.environ.get("KG_NEO4J_NOTIFICATIONS", "0").strip().lower() in ("1", "true", "on"):
+        return GraphDatabase.driver(uri, auth=(user, password))
+    return GraphDatabase.driver(uri, auth=(user, password), notifications_min_severity="OFF")
 
 
 def check_database(name: str, production: bool = False) -> str:

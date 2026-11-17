@@ -82,8 +82,10 @@ class RecommendSettings:
     w2: float = 0.6
     w3: float = 0.3
     w4: float = 0.8                    # 内容の合い方（意味づけの文と内容紹介の埋め込みの類似度）
-    half_life_days: float = 30.0       # 最後に語られてから、意味づけの強さが半分になる日数
+    half_life_days: float = 30.0       # 使わない（改訂版 4.3: 1回の実験の中では差が出ないため、減衰なし）
     value_bonus: float = 0.2           # 価値観（value）と同じテーマなら強さに足す
+    cherished_bonus: float = 0.2       # 思い入れの本（CHERISHES）を含むテーマなら強さに足す（第4部 4.3）
+    max_cherished_anchor: int = 1      # 思い入れの本を起点にする推薦の上限（3冊のうち）
     max_seed_nodes: int = 10           # NDL で探すノード（書誌ノード・件名・検索語）の数の上限（1つ3秒以上かかる）
     search_per_node: int = 30          # 1つのノードで NDL から取ってくる本の数
     keep_per_node: int = 10            # そのうち、出版年の新しい順に並べて残す本の数（NDL が五十音順で返す偏りを減らす）

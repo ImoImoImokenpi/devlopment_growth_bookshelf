@@ -243,12 +243,24 @@ class CandidateGenerationTest(RecommenderTestBase):
         cands = self.rec(search).generate_candidates(USER)
         self.assertEqual([c.isbn for c in cands], [nb(10).isbn])   # 同じ書名の候補11は1冊にまとまる
 
-    def test_decay_by_days_since_last_said(self):
+    def test_strength_counts_books_not_meanings(self):
+        """同じ本について意味づけが3件あっても1件でも、テーマの強さは同じ（話した量に左右されない）。日数で減らない。"""
         self.evoc(1)
         search = FakeSearch({("Person", "作家A"): [nb(1, authors=[A])]})
-        fresh = self.rec(search).generate_candidates(USER)[0].paths[0].strength
-        old = self.rec(search, now=NOW + timedelta(days=30)).generate_candidates(USER)[0].paths[0].strength
-        self.assertAlmostEqual(old / fresh, 0.5, places=3)
+        one = self.rec(search).generate_candidates(USER)[0].paths[0].strength
+        self.evoc(1, utt="UT2")
+        self.evoc(1, utt="UT3", conf=0.2)
+        three = self.rec(search).generate_candidates(USER)[0].paths[0].strength
+        self.assertAlmostEqual(one, 1 / 3)
+        self.assertAlmostEqual(three, one)
+        later = self.rec(search, now=NOW + timedelta(days=300)).generate_candidates(USER)[0].paths[0].strength
+        self.assertAlmostEqual(later, one)
+        # 同じテーマを2冊目の本が支えると強くなる。思い入れの本を含めば cherished_bonus を足す
+        self.evoc(4)
+        self.assertAlmostEqual(self.rec(search).generate_candidates(USER)[0].paths[0].strength, 2 / 3)
+        self.repo.add_cherish(USER, isbn(4), session_id="S1", chosen_from="top_candidates", at=at(30))
+        cands = self.rec(search).generate_candidates(USER)
+        self.assertAlmostEqual(cands[0].paths[0].strength, 2 / 3 + SETTINGS.cherished_bonus)
 
     def test_ndc_searched_only_when_candidates_are_few(self):
         self.evoc(1)   # 本1: 作家A・件名「職業」・NDC 913.6
@@ -485,6 +497,16 @@ class ChooseTest(RecommenderTestBase):
         got, _ = self.run_llm({"recommendations": out}, {"recommendations": []})
         self.assertEqual([g["isbn"] for g in got], [nb(1).isbn, nb(2).isbn])
         self.assertCountEqual(self.checks(), ["author_overlap", "anchor_over_limit"])   # 6 は著者、3 は本1 の3冊目
+
+    def test_cherished_anchor_at_most_once(self):
+        """思い入れの本を起点にした推薦が2冊ある出力は、2冊目が検証で落ちる。"""
+        self.repo.add_cherish(USER, isbn(1), session_id="S1", chosen_from="top_candidates", at=at(30))
+        got, llm = self.run_llm({"recommendations": [self.good(1), self.good(2), self.good(5)]},
+                                {"recommendations": []})
+        self.assertEqual([g["isbn"] for g in got], [nb(1).isbn, nb(5).isbn])
+        self.assertEqual(self.checks(), ["cherished_over_limit"])
+        path = llm.calls[0]["subgraphs"][nb(1).isbn]["paths"][0]
+        self.assertTrue(path["anchor_cherished"])
 
     def test_content_link_needs_evidence_from_description(self):
         text = "会社を辞めて　転職するまでの迷いと、新しい仕事で見つけたものを描く長編。"

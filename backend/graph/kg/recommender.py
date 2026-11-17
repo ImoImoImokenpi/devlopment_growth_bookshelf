@@ -22,7 +22,9 @@
   候補ごとに内容紹介を取る（graph/kg/description.py。openBD → Google Books）。
   score = w1×意味づけの強さ + w2×書誌的な近さ + w4×内容の合い方 − w3×重複ペナルティ（config/recommend.json）
     意味づけの強さ: 同じテーマを表す確認済みの意味づけの確信度を合わせたもの（value があれば value_bonus を足す）
-                    × 0.5^(最後に語られてからの日数 / half_life_days)。baseline はそのノードを持つ手持ちの本の数 ÷ 3（最大1）
+                    （話した量に左右されないよう本1冊ごとに数える: min(1, テーマを支える確認済み experience の本の冊数 / 3)
+                    ＋ value_bonus ＋ 思い入れの本を含めば cherished_bonus。上限1。確信度・件数・発話の回数・減衰は使わない。
+                    つながりは確認済みなら1）。baseline はそのノードを持つ手持ちの本の数 ÷ 3（最大1）
     書誌的な近さ: 0.5×min(1, 2/書誌部分の長さ) + 0.5×min(1, 起点の本と重なる書誌ノードの数/3)。意味の経路は 0
     内容の合い方: 意味づけの文（理由・テーマのラベル・根拠の発話）と内容紹介の埋め込みのコサイン類似度（0 未満は 0）。
                   baseline は起点の本の内容紹介と候補の内容紹介の類似度
@@ -47,7 +49,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import re
 import threading
 import time
@@ -192,6 +193,7 @@ class SeedPath:
     seed_bib: set[tuple[str, str, str]] = field(default_factory=set)
     kind: str = "bib"             # "bib"（書誌の経路）/ "meaning"（意味づけの中身からの件名・検索語）
     fit_text: str = ""            # 内容の合い方を測る文（意味づけの理由・テーマのラベル・根拠の発話）
+    anchor_cherished: bool = False  # 起点の本が思い入れの本（CHERISHES）か
 
 
 @dataclass
@@ -207,6 +209,7 @@ class CandidatePath:
     kind: str = "bib"
     fit_text: str = ""
     factor: float = 1.0           # 「いらない」と答えた経路なら rejected_path_penalty
+    anchor_cherished: bool = False
 
     @property
     def length(self) -> int:
@@ -304,6 +307,7 @@ RERANK_RULES = """あなたは、利用者が納得できる本の推薦を選�
 
 # ルール
 - {pick}冊を選ぶ。3冊の著者はすべて異なるようにする。同じ起点の本は2冊まで。同じテーマばかりにならないようにする。
+- 思い入れの本（経路の anchor_cherished が true）を起点にするのは、{pick}冊のうち{max_cherished}冊まで。
 - 理由は、部分グラフにある関係と内容紹介だけを根拠にする。入力にない事実や、本の内容についての一般的な知識を理由に使わない。
 - 内容紹介に書かれていないことを、本の内容として書かない。
 - 理由には、起点になった手持ちの本の書名と、利用者の発話からの短い引用（「」で囲む、{min_quote}字以上）を必ず含める。
@@ -445,26 +449,21 @@ class Recommender:
                 logger.info("進み具合を知らせられませんでした: %s", e)
 
     # ---------------------------------------------------------------- 段階A
-    def _decay(self, last: datetime | None) -> float:
-        if last is None:
-            return 1.0
-        if hasattr(last, "to_native"):
-            last = last.to_native()
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
-        days = max(0.0, (self.now() - last).total_seconds() / 86400)
-        return 0.5 ** (days / max(1e-9, self.settings.half_life_days))
-
-    def _theme_strength(self, meanings: list[dict]) -> tuple[float, dict | None]:
-        """同じテーマを表す確認済みの意味づけ → (強さ, いちばん確信度の高い value)。"""
+    def _theme_strength(self, meanings: list[dict], cherished: set[str]) -> tuple[float, dict | None]:
+        """同じテーマを表す確認済みの意味づけ（experience）→ (強さ, value の意味づけ)。
+        話した量に左右されないよう、本1冊ごとに数える: min(1, テーマを支える本の冊数 / 3)。
+        value があれば value_bonus、思い入れの本（CHERISHES）を含めば cherished_bonus を足す（上限1）。
+        意味づけの件数・発話の回数・確信度・phase・経過日数は使わない（第4部 4.3）。"""
         if not meanings:
             return 0.0, None
-        raw = 1.0 - math.prod(1.0 - min(0.999, float(m["confidence"] or 0)) for m in meanings)
-        values = sorted((m for m in meanings if m["kind"] == "value"), key=lambda m: -float(m["confidence"] or 0))
+        books = {i for m in meanings for i in (m.get("books") or [])}
+        raw = min(1.0, len(books) / 3)
+        values = sorted((m for m in meanings if m["kind"] == "value"), key=lambda m: m["id"])
         if values:
-            raw = min(1.0, raw + self.settings.value_bonus)
-        last = max((m["last_said"] for m in meanings if m.get("last_said")), default=None)
-        return raw * self._decay(last), (values[0] if values else None)
+            raw += self.settings.value_bonus
+        if books & cherished:
+            raw += self.settings.cherished_bonus
+        return min(1.0, raw), (values[0] if values else None)
 
     @staticmethod
     def _fit_text(r: dict) -> str:
@@ -481,6 +480,7 @@ class Recommender:
             self._fill_labels(out, labels)
             return out
         rows = self.repo.recommend_meaning_seeds(user_id)
+        cherished = set(self.repo.cherished_isbns(user_id))
         # テーマごとの強さ
         by_theme: dict[str, dict[str, dict]] = {}
         theme_label: dict[str, str] = {}
@@ -489,7 +489,10 @@ class Recommender:
                 theme_label[t["id"]] = t["label"]
             for m in r["theme_meanings"]:
                 by_theme.setdefault(m["theme_id"], {})[m["id"]] = m
-        theme_info = {tid: self._theme_strength(list(ms.values())) for tid, ms in by_theme.items()}
+        theme_info = {tid: self._theme_strength(list(ms.values()), cherished) for tid, ms in by_theme.items()}
+        meaning_books: dict[str, set[str]] = {}
+        for r in rows:
+            meaning_books.setdefault(r["meaning_id"], set()).add(r["isbn"])
 
         out: list[SeedPath] = []
         conn: dict[str, list[dict]] = {}
@@ -511,10 +514,13 @@ class Recommender:
                     prefix_rels = [value["id"]] + prefix_rels
                     meaning_ids = [value["id"]] + meaning_ids
             else:
-                strength = float(r["confidence"] or 0) * self._decay(r["last_said"])
+                # テーマのない意味づけ: その意味づけの本の冊数で数える（同じ決まり）
+                books = meaning_books[r["meaning_id"]]
+                strength = min(1.0, len(books) / 3 + (self.settings.cherished_bonus if books & cherished else 0.0))
                 prefix_nodes, prefix_rels, meaning_ids = [f"Book:{r['isbn']}"], [r["meaning_id"]], [r["meaning_id"]]
             common = dict(anchor_isbn=r["isbn"], anchor_title=r["title"] or "", meaning_ids=meaning_ids,
-                          strength=strength, seed_bib=bib, fit_text=self._fit_text(r))
+                          strength=strength, seed_bib=bib, fit_text=self._fit_text(r),
+                          anchor_cherished=r["isbn"] in cherished)
             for b in r["bib"]:
                 out.append(SeedPath(nodes=prefix_nodes + [f"{b['label']}:{b['key']}"],
                                     relations=prefix_rels + [bib_rel_id(b["rel"], r["isbn"], b["key"])],
@@ -526,11 +532,12 @@ class Recommender:
             if len(pair) != 2:
                 continue
             a, b = pair
-            strength = float(a["confidence"] or 0) * self._decay(a["last_said"])
+            strength = 1.0   # 確認済みのつながり
             for holder, other in ((b, a), (a, b)):
                 bib = {(y["rel"], y["label"], y["key"]) for y in holder["bib"]}
                 common = dict(anchor_isbn=holder["isbn"], anchor_title=holder["title"] or "", meaning_ids=[mid],
-                              strength=strength, seed_bib=bib, fit_text=self._fit_text(a))
+                              strength=strength, seed_bib=bib, fit_text=self._fit_text(a),
+                              anchor_cherished=holder["isbn"] in cherished)
                 prefix_nodes = [f"Book:{other['isbn']}", f"Book:{holder['isbn']}"]
                 for x in holder["bib"]:
                     out.append(SeedPath(nodes=prefix_nodes + [f"{x['label']}:{x['key']}"],
@@ -765,6 +772,7 @@ class Recommender:
                         relations=sp.relations + [last_rel],
                         anchor_isbn=sp.anchor_isbn, anchor_title=sp.anchor_title, meaning_ids=sp.meaning_ids,
                         strength=sp.strength, overlap=max(1, overlap), via=(label, key), kind=sp.kind,
+                        anchor_cherished=sp.anchor_cherished,
                         fit_text=sp.fit_text)
                     if path.key in rejected_paths:
                         path.factor = s.rejected_path_penalty
@@ -912,7 +920,8 @@ class Recommender:
                              "to": "内容紹介", "confirmed": None}
             graphs[c.isbn] = {
                 "paths": [{"anchor_book_id": p.anchor_isbn, "anchor_title": p.anchor_title,
-                           "kind": p.kind, "relation_ids": p.relations} for p in c.paths[:5]],
+                           "kind": p.kind, "anchor_cherished": p.anchor_cherished,
+                           "relation_ids": p.relations} for p in c.paths[:5]],
                 "relations": list(rels.values()) if condition != "baseline"
                 else [r for r in rels.values() if r["confirmed"] is None],
             }
@@ -1024,7 +1033,16 @@ class Recommender:
                 return Problem("author_overlap", "すでに選んだ推薦と著者が重なっています")
         if sum(1 for r, _ in chosen if r.anchor_book_id == rec.anchor_book_id) >= 2:
             return Problem("anchor_over_limit", "同じ起点の本の推薦が3冊目です")
+        if self._cherished_anchor(c, rec.anchor_book_id):
+            used = sum(1 for r, x in chosen if self._cherished_anchor(x, r.anchor_book_id))
+            if used >= s.max_cherished_anchor:
+                return Problem("cherished_over_limit",
+                               f"思い入れの本を起点にした推薦が {s.max_cherished_anchor} 冊を超えます")
         return None
+
+    @staticmethod
+    def _cherished_anchor(c: ScoredCandidate, anchor_isbn: str) -> bool:
+        return any(p.anchor_cherished for p in c.paths if p.anchor_isbn == anchor_isbn)
 
     def choose(self, cands: list[ScoredCandidate], condition: str, trace: dict | None = None,
                read: set[str] | None = None) -> tuple[list[tuple[RecOut, ScoredCandidate]], list[dict]]:
@@ -1036,7 +1054,8 @@ class Recommender:
         rejections: list[dict] = []
         pool = list(cands)
         rules = (RERANK_RULES_BASELINE if condition == "baseline" else RERANK_RULES).format(
-            pick=s.pick, max_chars=s.reason_max_chars, min_quote=s.min_quote_chars)
+            pick=s.pick, max_chars=s.reason_max_chars, min_quote=s.min_quote_chars,
+            max_cherished=s.max_cherished_anchor)
         for _ in range(s.llm_retries + 1):
             need = s.pick - len(chosen)
             if need <= 0 or not pool:

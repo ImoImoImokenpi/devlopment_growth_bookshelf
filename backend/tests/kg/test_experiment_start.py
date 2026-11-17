@@ -118,9 +118,13 @@ class ExperimentStartTest(RecommenderTestBase):
         orig = rec_api._recommender
         rec_api._recommender = mock.Mock(repo=self.repo)
         try:
+            research = TestClient(app, headers={"X-Research-Key": "k"})   # 研究者用 API は合言葉が要る
+            key = mock.patch.dict("os.environ", {"RESEARCH_KEY": "k"})
+            key.start()
+            self.addCleanup(key.stop)
             with mock.patch("graph.kg.sync.sync_participant") as sync, \
                  mock.patch("graph.dialogue.store.mark_experiment_start") as mark:
-                r = TestClient(app).post("/research/experiment/start", json={"user_id": USER})
+                r = research.post("/research/experiment/start", json={"user_id": USER})
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertEqual(r.json()["provisional_removed"], 1)
                 sync.assert_called_once()
@@ -128,7 +132,7 @@ class ExperimentStartTest(RecommenderTestBase):
             d = Session()
             self.assertEqual([x.isbn for x in d.query(ShelfLayout).all()], [isbn(1)])
             d.close()
-            users = TestClient(app).get("/research/users").json()["users"]
+            users = research.get("/research/users").json()["users"]
             self.assertIsNotNone(next(u for u in users if u["user_id"] == USER)["experiment_started_at"])
             self.assertEqual(self.q("MATCH (e:MeaningEvent {action: 'experiment_start'}) RETURN count(e) AS c")[0]["c"], 1)
         finally:

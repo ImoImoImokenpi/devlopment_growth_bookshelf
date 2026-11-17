@@ -22,7 +22,10 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 
-router = APIRouter(prefix="/research", tags=["research"])
+from researcher import require_researcher
+
+# 研究者用: ヘッダ X-Research-Key が環境変数 RESEARCH_KEY と一致するときだけ受け付ける（researcher.py）
+router = APIRouter(prefix="/research", tags=["research"], dependencies=[Depends(require_researcher)])
 logger = logging.getLogger(__name__)
 
 

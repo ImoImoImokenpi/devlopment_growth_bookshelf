@@ -44,20 +44,39 @@ const DROPPED = {
   low_fit: "意味の経路だけで、内容紹介が意味づけに合わない（min_fit 未満）",
 };
 
-async function postJson(path, body) {
+// 研究者用の API は合言葉（ヘッダ X-Research-Key。backend/researcher.py）が要る。
+// 最初に一度だけ入力してもらい、このブラウザに覚えておく。違っていたら（403）入力し直してもらう
+const KEY_STORE = "researchKey";
+function researchKey(ask) {
+  let k = null;
+  try { k = localStorage.getItem(KEY_STORE); } catch { /* 覚えられなくても、その場で入力してもらう */ }
+  if (!k || ask) {
+    k = window.prompt("研究者用の合言葉を入力してください") || "";
+    try { localStorage.setItem(KEY_STORE, k); } catch { /* 同上 */ }
+  }
+  return k;
+}
+
+async function call(path, init, failText, retry = true) {
   const res = await fetch(`${API}${path}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}),
+    ...init, headers: { ...(init.headers || {}), "X-Research-Key": researchKey(false) },
   });
+  if (res.status === 403 && retry) {
+    researchKey(true);
+    return call(path, init, failText, false);
+  }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || `できませんでした (${res.status})`);
+  if (!res.ok) throw new Error(data.detail || `${failText} (${res.status})`);
   return data;
 }
 
-async function getJson(path) {
-  const res = await fetch(`${API}${path}`);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || `読み込めませんでした (${res.status})`);
-  return data;
+function postJson(path, body) {
+  return call(path, { method: "POST", headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify(body ?? {}) }, "できませんでした");
+}
+
+function getJson(path) {
+  return call(path, {}, "読み込めませんでした");
 }
 
 const fmt = (v, d = 3) => (typeof v === "number" ? (Math.abs(v) < 0.5 * 10 ** -d ? 0 : v).toFixed(d) : "—");

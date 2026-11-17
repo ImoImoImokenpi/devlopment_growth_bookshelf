@@ -29,6 +29,7 @@ from graph.kg.llm_json import LLMOutputError
 from graph.kg.recommender import RecommendError
 from models import RegisteredBook, ShelfLayout
 from participant import resolve_participant_id
+from researcher import require_researcher
 from shelf_period import PRESENT
 from utils.llm_modes import LLMDisabledError
 
@@ -225,13 +226,17 @@ def present(recommendation_id: str, db: Session = Depends(get_db),
 
 
 # ------------------------------------------------------------ 研究者用: 推薦の記録（/research/recommendations）
-@router.get("/runs/users")
+# 研究者用（ヘッダ X-Research-Key。researcher.py）。ほかの参加者の発話・推薦の中身を返すので参加者には開かない
+RESEARCHER = [Depends(require_researcher)]
+
+
+@router.get("/runs/users", dependencies=RESEARCHER)
 def run_users():
     """推薦の記録がある利用者の一覧。"""
     return {"users": _call(_repo().recommendation_run_users)}
 
 
-@router.get("/runs")
+@router.get("/runs", dependencies=RESEARCHER)
 def runs(user_id: str | None = None, limit: int = 50, include_practice: bool = False,
          participant_id: str = Depends(resolve_participant_id)):
     """推薦の記録の一覧（新しい順）。user_id を省くと、今開いている本棚の利用者。
@@ -243,7 +248,7 @@ def runs(user_id: str | None = None, limit: int = 50, include_practice: bool = F
             "runs": _call(_repo().list_recommendation_runs, uid, limit, since)}
 
 
-@router.get("/runs/{run_id}")
+@router.get("/runs/{run_id}", dependencies=RESEARCHER)
 def run_detail(run_id: str):
     """推薦の記録1件: 段階A〜C の trace（起点・候補と得点・LLM の提案と検証）と、その回の推薦と反応。"""
     import json
@@ -254,7 +259,7 @@ def run_detail(run_id: str):
     return run
 
 
-@router.get("/{recommendation_id}/run")
+@router.get("/{recommendation_id}/run", dependencies=RESEARCHER)
 def run_of(recommendation_id: str):
     """推薦1件が、どの回の記録に入っているか。"""
     rid = _call(_repo().recommendation_run_of, recommendation_id)

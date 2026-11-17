@@ -67,7 +67,7 @@ class RecommendationsApiTest(KgTestCase):
             finally:
                 d.close()
         app.dependency_overrides[get_db] = db_dep
-        self.c = TestClient(app)
+        self.c = TestClient(app, headers={"X-Research-Key": "test-key"})
         self.patches = [
             mock.patch.object(api, "_sync_kg", lambda db, pid: None),
             mock.patch("routers.search.fetch_cover", mock.AsyncMock(return_value=None)),
@@ -78,6 +78,7 @@ class RecommendationsApiTest(KgTestCase):
             # 読了状態（read_status.py）の写し先をテストのデータベースに
             mock.patch("graph.kg.sync.get_repository", return_value=self.repo),
             mock.patch("graph.main_kg.reading.set_read_status"),
+            mock.patch.dict("os.environ", {"RESEARCH_KEY": "test-key"}),
         ]
         self.mocks = [p.start() for p in self.patches]
 
@@ -271,3 +272,14 @@ class RecommendationsApiTest(KgTestCase):
         self.assertEqual(self.post("/recommendations/generate")["recommendations"], [])
         self.assertEqual([r["status"] for r in self.get("/recommendations/runs")["runs"]
                           if r["condition"] == "proposed"], ["no_seeds"])
+
+    def test_research_api_needs_key(self):
+        """研究者用の API は合言葉（X-Research-Key）がないと使えない。参加者の API は合言葉なしで使える。"""
+        self.post("/recommendations/generate")
+        bare = TestClient(self.c.app)
+        self.assertEqual(bare.get("/recommendations/runs").status_code, 403)
+        self.assertEqual(bare.get("/recommendations/runs", headers={"X-Research-Key": "x"}).status_code, 403)
+        self.assertEqual(bare.get("/recommendations/pending").status_code, 200)
+        self.assertEqual(self.c.get("/recommendations/runs").status_code, 200)
+        with mock.patch.dict("os.environ", {"RESEARCH_KEY": ""}):
+            self.assertEqual(self.c.get("/recommendations/runs").status_code, 503)   # 未設定なら閉じる

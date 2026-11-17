@@ -18,12 +18,14 @@ const REL = {
   VALUES: "価値観（value）", EVOKES: "思い起こす（evocation）", GROUPED_AS: "まとまり（group）",
   CONNECTED_BECAUSE: "つながり（connection）", WRITTEN_BY: "著者", HAS_SUBJECT: "件名", CLASSIFIED_AS: "分類",
   HAS_WORD: "テーマの言葉", TITLE_HAS: "書名に含む",
+  ALIGNED_WITH: "意味づけの件名（推定）", HAS_TERM: "意味づけの検索語（推定）", MATCHES: "検索語を含む",
+  DESCRIPTION: "内容紹介",
 };
 const NODE = {
   User: { label: "利用者", color: "#e08a2e" }, Theme: { label: "テーマ", color: "#8a5cc8" },
   Book: { label: "本", color: "#8a6238" }, Person: { label: "著者", color: "#3b78c4" },
   Subject: { label: "件名", color: "#2a9a8e" }, NDC: { label: "分類", color: "#4f9a3a" },
-  Word: { label: "言葉", color: "#c0508a" },
+  Word: { label: "言葉", color: "#c0508a" }, Term: { label: "検索語", color: "#c0508a" },
 };
 const RESPONSE = { accepted: "棚に加えた", rejected: "いらない", moved: "別の場所に置いた" };
 const RESULT = {
@@ -38,6 +40,8 @@ const DROPPED = {
   owned: "所持したことがある", rejected: "「いらない」と答えた", pending: "仮置き中",
   same_title_as_owned: "手持ちと同じ書名", lacks_node: "その書誌ノード・言葉を持っていない（訳者など）",
   author_cap: "同じ著者の上限を超えた",
+  over_keep_per_node: "1つのノードで残す冊数を超えた（古い本）",
+  low_fit: "意味の経路だけで、内容紹介が意味づけに合わない（min_fit 未満）",
 };
 
 async function postJson(path, body) {
@@ -445,18 +449,21 @@ function Highlight({ text, quote }) {
   return <>{text.slice(0, i)}<mark style={s.mark}>{quote}</mark>{text.slice(i + quote.length)}</>;
 }
 
-// 得点の内訳（w1×強さ + w2×近さ − w3×重複）
+// 得点の内訳（w1×強さ + w2×近さ + w4×内容の合い方 − w3×重複）
 function ScoreBar({ c }) {
   const { w1_strength: a, w2_closeness: b, w3_penalty: p } = c.terms;
-  const total = Math.max(a + b, 0.0001);
+  const f = c.terms.w4_fit || 0;
+  const total = Math.max(a + b + f, 0.0001);
   return (
     <div style={s.score}>
       <div style={s.scoreBar}>
         <div style={{ ...s.seg, width: `${(a / total) * 100}%`, background: "#8a5cc8" }} title="意味づけの強さ" />
         <div style={{ ...s.seg, width: `${(b / total) * 100}%`, background: "#3b78c4" }} title="書誌的な近さ" />
+        <div style={{ ...s.seg, width: `${(f / total) * 100}%`, background: "#2a9a8e" }} title="内容の合い方" />
       </div>
       <span style={s.scoreText}>
         <b style={{ color: "#8a5cc8" }}>強さ {fmt(a)}</b> + <b style={{ color: "#3b78c4" }}>近さ {fmt(b)}</b>
+        {" "}+ <b style={{ color: "#2a9a8e" }}>内容 {fmt(f)}</b>
         {" "}− <b style={{ color: "#b3261e" }}>重複 {fmt(p)}</b> = <b>{fmt(c.score)}</b>
       </span>
     </div>

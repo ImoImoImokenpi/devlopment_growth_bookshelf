@@ -96,7 +96,8 @@ MEANING_SHAPE: dict[str, tuple[int, int | None, int]] = {
 }
 
 # VIA で経由できる書誌ノードと、その一意キー
-VIA_KEYS: dict[str, str] = {"Subject": "ndl_auth_id", "Person": "ndl_auth_id", "NDC": "code", "Series": "id"}
+VIA_KEYS: dict[str, str] = {"Subject": "ndl_auth_id", "Person": "ndl_auth_id", "NDC": "code", "Series": "id",
+                             "Term": "text"}
 
 
 def fallback_key(prefix: str, text: str) -> str:
@@ -324,7 +325,7 @@ class QuestionTarget(_Model):
 
 
 class ViaNode(_Model):
-    label: Literal["Subject", "Person", "NDC", "Series"]
+    label: Literal["Subject", "Person", "NDC", "Series", "Term"]
     key: str
 
 
@@ -349,6 +350,8 @@ class RecommendationIn(_Model):
     grounding_relation_ids: list[str] = []   # 理由の根拠にした関係 ID（Meaning の id、書誌は「種類:本:キー」）
     paths_json: str | None = None       # 候補に至った経路（JSON。評価のために残す）
     via: list[ViaNode] = []
+    link_type: Literal["bibliographic", "content"] | None = None   # 理由を書誌のつながりで書いたか、内容で書いたか
+    evidence_text: str | None = None    # link_type = content のとき、内容紹介から抜き出した部分
     condition: Condition | None = None  # なければ利用者の condition を写す
     created_at: UtcDatetime | None = None
 
@@ -374,6 +377,8 @@ class RecommendationOut(_Model):
     rating_interest: int | None = None
     rating_convincing: int | None = None
     responded_at: UtcDatetime | None = None
+    link_type: str | None = None
+    evidence_text: str | None = None
 
 
 # ============================================================ 本の詳細（書誌）

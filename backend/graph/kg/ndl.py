@@ -357,7 +357,7 @@ def fetch_book(isbn: str) -> BookIn | None:
 
 
 # ============================================================ 書誌ノードから本を探す（推薦の候補）
-SEARCH_INDEX = {"Person": "creator", "Subject": "subject", "NDC": "ndc", "Word": "title"}
+SEARCH_INDEX = {"Person": "creator", "Subject": "subject", "NDC": "ndc", "Title": "title", "Word": "title"}
 _search_cache: dict[tuple, tuple[float, list[BookIn]]] = {}
 SEARCH_CACHE_SECONDS = 24 * 3600
 SRU_MAX_REACHABLE = 500
@@ -371,7 +371,8 @@ def _total(sru_xml: bytes) -> int:
 def search_books(label: str, value: str, limit: int = 10, ndc: str | None = None,
                  from_year: int | None = None, spread_seed: str | None = None) -> list[BookIn]:
     """書誌ノード（Person の名前・Subject の件名・NDC の分類記号）を持つ本を NDL から探す。
-    label="Word" は、テーマの言葉を書名に含む本（ndc を渡せばその分類の中だけ。例 "913" で日本の小説）。
+    label="Title" は、書名にその語を含む本（意味づけの検索語。graph/kg/recommender.py）。
+    label="Word" は（旧版）、テーマの言葉を書名に含む本（ndc を渡せばその分類の中だけ。例 "913" で日本の小説）。
     from_year を渡せばその年以降に出た本だけ。NDL は書名の五十音順でしか返さないので、spread_seed を渡すと、
     全件の中のその値で決まる位置から取る（1ページ目だけだと「あ」で始まる本ばかりになるため。1回多く問い合わせる）。
     NDL 自身の書誌で ISBN のあるものだけを、最大 limit 冊返す。同じ問い合わせは1日のあいだ使い回す。"""

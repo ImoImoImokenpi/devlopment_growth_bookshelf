@@ -104,7 +104,7 @@ class ReadStatusTest(RecommenderTestBase):
         rs.set_status(self.db, USER, self.rows(1), rs.UNREAD)
         self.confirmed(MeaningIn(kind="evocation", utterance_ids=["UT1"], book_isbns=[isbn(1)],
                                  reason_text="転職のヒントになりそう", themes=[ThemeIn(id="TH1", label="転職")]))
-        self.repo.create_question_cue(USER, "accepted", [isbn(3), isbn(4)], at=at(1))
+        self.repo.create_question_cue(USER, "placement", [isbn(3), isbn(4)], source="accepted", at=at(1))
         rs.set_status(self.db, USER, self.rows(1), rs.READ)                    # 読み終えた
         books = [{"isbn": isbn(n), "title": f"本{n}"} for n in (1, 2, 3, 4)]
         ids = {isbn(n): f"B{n}" for n in (1, 2, 3, 4)}
@@ -113,7 +113,10 @@ class ReadStatusTest(RecommenderTestBase):
             self.assertEqual(cue["kind"], "read_completed")                     # 読み終えた本を先に
             self.assertIn("『本1』を読み終えました", cue["note"])
             self.assertIn("転職のヒントになりそう", cue["note"])                   # 読む前の期待と比べる
-            self.assertEqual(dialogue._question_cue(USER, books, ids)["kind"], "accepted")
+            books[3]["unread"] = True                                             # 推薦から入れた本（読んでない）
+            nxt = dialogue._question_cue(USER, books, ids)
+            self.assertEqual((nxt["kind"], nxt["source"]), ("placement", "accepted"))
+            self.assertIn("B4 はまだ読んでいない本なので", nxt["note"])                # 期待をたずねる
         self.assertEqual([m["text"] for m in self.repo.expectation_meanings(USER, isbn(1))], ["転職のヒントになりそう"])
 
     def test_sync_writes_states(self):

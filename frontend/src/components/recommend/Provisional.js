@@ -1,8 +1,10 @@
 // 推薦の仮置き（routers/recommendations.py）。本棚に半透明で置かれた推薦の本を選ぶと、このカードで理由を出し、
 // 「棚に加える」「いらない」「別の場所に置く」を選んでもらう。
-//   棚に加える     → 持ち主の本になる（起点の本との関係が、次の対話の問いの候補になる）
+//   棚に加える     → 持ち主の本になる（「まだ読んでない」で入る。起点の本との関係が、次の対話の問いの候補になる）
 //   いらない       → 本棚から外す（次からの推薦には出ない）
-//   別の場所に置く → カードを閉じて、置きたい場所へドラッグしてもらう（置くと持ち主の本になる）
+//   別の場所に置く → カードを閉じて、置きたい場所へドラッグしてもらう。ドラッグしただけでは本棚の本にしない。
+//                    置いたらもう一度このカードを出し、「棚に加える／いらない」を選んでもらう（第4部 改訂版 4.6）
+// 理由を内容紹介から書いた推薦（link_type = content）は、内容紹介の該当部分（evidence_text）も出す。
 // 評価（興味・納得）は質問紙でとるので、ここでは聞かない。
 import { useState } from "react";
 import { FEATURES } from "../../config/features";
@@ -118,7 +120,16 @@ export default function ProvisionalCard({ book, rec, anchorTitle, onAccept, onRe
           <>
             <div style={s.reasonHead}>理由</div>
             <div style={s.reason}>{rec.reason_text}</div>
-            {anchorTitle && <div style={s.meta}>『{anchorTitle}』の右隣に仮に置いています。</div>}
+            {rec.link_type === "content" && rec.evidence_text && (
+              <>
+                <div style={s.reasonHead}>内容紹介より</div>
+                <div style={s.evidence}>…{rec.evidence_text}…</div>
+              </>
+            )}
+            {rec.moved_at
+              ? <div style={s.meta}>選んだ場所に仮に置いています。棚に加えるか、いらないかを選んでください。</div>
+              : anchorTitle && <div style={s.meta}>『{anchorTitle}』の右隣に仮に置いています。</div>}
+            <div style={s.meta}>棚に加えると「未読」の本として入ります。</div>
           </>
         ) : (
           <div style={s.meta}>理由を読み込んでいます…</div>
@@ -148,7 +159,7 @@ export default function ProvisionalCard({ book, rec, anchorTitle, onAccept, onRe
 export function MoveHint({ title, onCancel }) {
   return (
     <div style={s.hint} data-no-marquee>
-      『{title}』を、置きたい場所へドラッグしてください。置くと本棚に加わります。
+      『{title}』を、置きたい場所へドラッグしてください。置いたら、棚に加えるかどうかをもう一度たずねます。
       <button style={s.hintBtn} onClick={onCancel}>やめる</button>
     </div>
   );
@@ -175,6 +186,10 @@ const s = {
   meta: { fontSize: 12, color: "#8a7a5a", marginTop: 4 },
   reasonHead: { fontSize: 11.5, fontWeight: 700, color: "#8a7a5a", marginTop: 14 },
   reason: { fontSize: 14, lineHeight: 1.7, marginTop: 4, padding: "10px 12px", borderRadius: 10, background: "#f4efe2" },
+  evidence: {
+    fontSize: 13, lineHeight: 1.7, marginTop: 4, padding: "8px 12px", borderLeft: "3px solid #c9b98a",
+    color: "#5a4a32", background: "#faf6ea",
+  },
   error: { fontSize: 12, color: "#b3261e", marginTop: 10 },
   actions: { display: "flex", gap: 8, marginTop: 16, flexWrap: "wrap" },
   primary: {

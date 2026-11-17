@@ -50,9 +50,14 @@ def get_service():
         repo, llm = get_repository(), get_llm_client()
         enricher = MeaningTermEnricher(repo, llm)
 
+        def prefetch(user_id):
+            # 推薦の段階A を先に走らせ、NDL の検索結果を貯めておく（第4部 改訂版 4.2）
+            from routers.recommendations import get_recommender
+            get_recommender().prefetch(user_id)
+
         def term_enricher(m):
             if enricher.wanted(m):
-                enrich_in_background(enricher, m.id)
+                enrich_in_background(enricher, m.id, after=lambda: prefetch(m.user_id))
 
         _service = MeaningService(repo, llm, get_embedder(), concept_writer=_concept_writer,
                                   term_enricher=term_enricher)

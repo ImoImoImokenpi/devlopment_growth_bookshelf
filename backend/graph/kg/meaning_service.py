@@ -203,6 +203,7 @@ class MeaningService:
         text = CONFIRM_TEXT.get((m.kind, m.polarity), CONFIRM_TEXT.get((m.kind, 1), "")).format(label=label)
         return {
             "meaning_id": m.id, "kind": m.kind, "polarity": m.polarity, "status": m.status,
+            "basis": getattr(m, "basis", None) or "experience",   # expectation は推薦の起点にしない（第4部 改訂版 4.0）
             "invalid": m.invalid_at is not None, "label": label, "reason": m.reason_text, "quote": m.quote_text,
             "text": text,
             "books": [{"isbn": i, "title": titles.get(i, i), "status": st} for i, st in m.book_status.items()],

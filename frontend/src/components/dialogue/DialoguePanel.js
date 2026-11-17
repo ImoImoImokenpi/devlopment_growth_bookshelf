@@ -170,16 +170,18 @@ export default function DialoguePanel({ onClose, origin }) {
   };
 
   // 意味づけが本棚に加わった（確かめた・言い直した・拡張の提案で本が増えた）
-  const onConfirmed = useCallback(() => {
+  // 推薦の起点になるのは、読んだ本についての意味づけ（basis = experience）だけ。読んでない本についての
+  // 期待（expectation）しか確かめなかった対話では、推薦を作らない（第4部 改訂版 4.7）
+  const onConfirmed = useCallback((_conceptId, meaning) => {
     setAcceptedCount(n => n + 1);
     setLastGrownCount(n => n + 1);
     refreshGrowth();
-    roundConfirmedRef.current += 1;
+    if (meaning && meaning.basis !== "expectation") roundConfirmedRef.current += 1;
   }, [refreshGrowth]);
   const onSettled = useCallback((round) => setSettled(prev => ({ ...prev, [round]: (prev[round] || 0) + 1 })), []);
   const onAddCards = useCallback((round, more) => setReviews(prev => prev.map((c, i) => (i === round ? [...c, ...more] : c))), []);
 
-  // いちばん新しい締めくくりの意味づけをすべて確かめ終えたら、1件でも確かめたものがあれば推薦を1回だけ作る
+  // いちばん新しい締めくくりの意味づけをすべて確かめ終えたら、experience の意味づけを1件でも確かめていれば推薦を1回だけ作る
   const lastRound = reviews.length - 1;
   const lastCards = reviews[lastRound] || [];
   const lastSettled = settled[lastRound] || 0;

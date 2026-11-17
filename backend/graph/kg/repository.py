@@ -168,6 +168,25 @@ _MEANING_CHECKS = """
 """
 
 
+def path_keys(paths_json: str | None, anchor_isbn: str | None) -> list[str]:
+    """推薦の経路（Recommendation.paths の JSON）→ 起点の本から出ている経路のキー "起点のISBN|経由ノード"
+    （経由ノードは候補の本の1つ手前のノード。例 "9784…|Person:00104237"・"9784…|Term:転職"）。"""
+    import json as _json
+    try:
+        paths = _json.loads(paths_json or "[]")
+    except ValueError:
+        return []
+    out = []
+    for p in paths:
+        nodes = p.get("nodes") or []
+        if len(nodes) < 2 or (anchor_isbn and p.get("anchor_isbn") != anchor_isbn):
+            continue
+        k = f"{p.get('anchor_isbn')}|{nodes[-2]}"
+        if k not in out:
+            out.append(k)
+    return out
+
+
 class KnowledgeGraphRepository:
     def __init__(self, driver: Driver, database: str, *, production: bool = False,
                  weights: QuestionWeights | None = None) -> None:
@@ -1162,7 +1181,9 @@ class KnowledgeGraphRepository:
         """推薦の起点（proposed）: 確認済みで有効な肯定の意味づけ（evocation / group / connection）と、
         確認済み（ABOUT_BOOK.status = confirmed）で所持中のその本。1行 = (意味づけ, 本)。
         themes はその意味づけが表すテーマ、theme_meanings は同じテーマを表す確認済みの意味づけ
-        （value を含む。強さの計算に使う）、bib は本の書誌の関係。"""
+        （value を含む。強さの計算に使う）、bib は本の書誌の関係。
+        aligned・terms は意味づけの中身から作った件名（ALIGNED_WITH）と検索語（HAS_TERM）。confirmed = false の
+        関係で、推薦の経路（意味の経路）には使うが、理由の「」の根拠にはしない（第4部 改訂版 4.1）。"""
         return self._run(
             """
             MATCH (u:User {id: $uid})<-[:HELD_BY]-(m:Meaning {status: 'confirmed'})
@@ -1182,6 +1203,11 @@ class KnowledgeGraphRepository:
                                      last_said: head(COLLECT { MATCH (o)-[:DERIVED_FROM]->(y:Utterance)
                                                                RETURN y.created_at ORDER BY y.created_at DESC })}
                            } AS theme_meanings,
+                   COLLECT { MATCH (m)-[a:ALIGNED_WITH]->(sj:Subject) WHERE sj.ndl_auth_id IS NOT NULL
+                             RETURN DISTINCT {key: sj.ndl_auth_id, label: sj.label,
+                                              source: coalesce(a.source, 'embedding')} } AS aligned,
+                   COLLECT { MATCH (m)-[:DERIVED_FROM]->(x:Utterance) RETURN x.text } AS utterances,
+                   COLLECT { MATCH (m)-[:HAS_TERM]->(t:Term) RETURN DISTINCT t.text } AS terms,
                    b.isbn AS isbn, b.title AS title,
             """ + self._BIB + """
             ORDER BY meaning_id, isbn
@@ -1204,7 +1230,8 @@ class KnowledgeGraphRepository:
 
     def recommend_exclusions(self, user_id: str) -> dict:
         """推薦から除く本: 所持したことのある本（ISBN と書名）・「いらない」と答えた本・仮置き中の本。
-        あわせて利用者の実験条件（condition）を返す。実験開始（start_experiment）より前に手放した本・
+        あわせて利用者の実験条件（condition）、今 read の所持中の本（read。推薦の起点にできる本）、
+        「いらない」と答えた推薦の経路（rejected_paths。"起点のISBN|経由ノード"。得点を下げるのに使う）を返す。実験開始（start_experiment）より前に手放した本・
         「いらない」と答えた本は除かない（練習の操作で、実験の推薦が変わらないように）。"""
         rows = self._run(
             """
@@ -1221,7 +1248,13 @@ class KnowledgeGraphRepository:
                              WHERE r.response = 'rejected' AND (start IS NULL OR r.created_at >= start)
                              RETURN DISTINCT b.isbn } AS rejected,
                    COLLECT { MATCH (u)<-[:FOR_USER]-(r:Recommendation)-[:RECOMMENDS]->(b:Book)
-                             WHERE r.response IS NULL AND r.withdrawn_at IS NULL RETURN DISTINCT b.isbn } AS pending
+                             WHERE r.response IS NULL AND r.withdrawn_at IS NULL RETURN DISTINCT b.isbn } AS pending,
+                   COLLECT { MATCH (u)-[o:OWNS]->(b:Book)
+                             WHERE o.removed_at IS NULL AND coalesce(o.read_status, 'read') = 'read'
+                             RETURN DISTINCT b.isbn } AS read,
+                   COLLECT { MATCH (u)<-[:FOR_USER]-(r:Recommendation)
+                             WHERE r.response = 'rejected' AND (start IS NULL OR r.created_at >= start)
+                             UNWIND coalesce(r.rejected_paths, []) AS k RETURN DISTINCT k } AS rejected_paths
             """,
             {"uid": user_id}, read=True,
         )
@@ -1239,7 +1272,9 @@ class KnowledgeGraphRepository:
             RETURN r.id AS id, b.isbn AS isbn, b.title AS title, r.reason_text AS reason_text,
                    r.quoted_text AS quoted_text, r.rank AS rank, r.created_at AS created_at,
                    head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
-                   coalesce(r.grounding_relation_ids, []) AS grounding
+                   coalesce(r.grounding_relation_ids, []) AS grounding,
+                   r.link_type AS link_type, r.evidence_text AS evidence_text, b.description AS description,
+                   r.moved_at AS moved_at
             ORDER BY created_at DESC, rank
             """,
             {"uid": user_id}, read=True,
@@ -1255,7 +1290,8 @@ class KnowledgeGraphRepository:
                    r.reason_text AS reason_text, r.quoted_text AS quoted_text,
                    head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
                    coalesce(r.grounding_relation_ids, []) AS grounding,
-                   COLLECT { MATCH (r)-[:GROUNDED_IN]->(m:Meaning) RETURN m.id } AS meaning_ids
+                   COLLECT { MATCH (r)-[:GROUNDED_IN]->(m:Meaning) RETURN m.id } AS meaning_ids,
+                   r.paths AS paths, r.moved_at AS moved_at, coalesce(r.moved_neighbors, []) AS moved_neighbors
             """,
             {"id": recommendation_id}, read=True,
         )
@@ -1276,7 +1312,8 @@ class KnowledgeGraphRepository:
                  [k IN $via_subject WHERE NOT EXISTS { MATCH (:Subject {ndl_auth_id: k}) }]
                  + [k IN $via_person WHERE NOT EXISTS { MATCH (:Person {ndl_auth_id: k}) }]
                  + [k IN $via_ndc WHERE NOT EXISTS { MATCH (:NDC {code: k}) }]
-                 + [k IN $via_series WHERE NOT EXISTS { MATCH (:Series {id: k}) }] AS bad_via,
+                 + [k IN $via_series WHERE NOT EXISTS { MATCH (:Series {id: k}) }]
+                 + [k IN $via_term WHERE NOT EXISTS { MATCH (:Term {text: k}) }] AS bad_via,
                  $anchor IS NULL OR EXISTS { MATCH (:Book {isbn: $anchor}) } AS anchor_ok,
                  size($meaning_ids) > 0 OR coalesce($condition, u.condition) = 'baseline' AS grounded
             OPTIONAL CALL (u, b, bad_meanings, bad_via, anchor_ok, grounded) {
@@ -1284,7 +1321,8 @@ class KnowledgeGraphRepository:
                 CREATE (r:Recommendation {
                     id: $id, rank: $rank, score: $score, reason_text: $reason_text, quoted_text: $quoted_text,
                     condition: coalesce($condition, u.condition), created_at: $at,
-                    grounding_relation_ids: $grounding, paths: $paths
+                    grounding_relation_ids: $grounding, paths: $paths,
+                    link_type: $link_type, evidence_text: $evidence_text
                 })
                 CREATE (r)-[:FOR_USER]->(u)
                 CREATE (r)-[:RECOMMENDS]->(b)
@@ -1298,6 +1336,7 @@ class KnowledgeGraphRepository:
                 CALL (r) { UNWIND $via_person AS k MATCH (n:Person {ndl_auth_id: k}) CREATE (r)-[:VIA]->(n) }
                 CALL (r) { UNWIND $via_ndc AS k MATCH (n:NDC {code: k}) CREATE (r)-[:VIA]->(n) }
                 CALL (r) { UNWIND $via_series AS k MATCH (n:Series {id: k}) CREATE (r)-[:VIA]->(n) }
+                CALL (r) { UNWIND $via_term AS k MATCH (n:Term {text: k}) CREATE (r)-[:VIA]->(n) }
                 RETURN r
             }
             RETURN bad_meanings, bad_via, anchor_ok, grounded, r{.*} AS r, u.id AS user_id
@@ -1306,8 +1345,9 @@ class KnowledgeGraphRepository:
              "reason_text": rec.reason_text, "quoted_text": rec.quoted_text, "anchor": rec.anchor_isbn,
              "meaning_ids": list(dict.fromkeys(rec.meaning_ids)), "condition": rec.condition,
              "at": _utc(rec.created_at), "via_subject": via["Subject"], "via_person": via["Person"],
-             "via_ndc": via["NDC"], "via_series": via["Series"],
-             "grounding": list(rec.grounding_relation_ids), "paths": rec.paths_json},
+             "via_ndc": via["NDC"], "via_series": via["Series"], "via_term": via["Term"],
+             "grounding": list(rec.grounding_relation_ids), "paths": rec.paths_json,
+             "link_type": rec.link_type, "evidence_text": rec.evidence_text},
         )
         if not rows:
             raise NotFoundError(f"利用者 {rec.user_id!r} または本 {rec.isbn!r} がありません")
@@ -1324,21 +1364,125 @@ class KnowledgeGraphRepository:
                                  **{k: v for k, v in row["r"].items() if k in RecommendationOut.model_fields})
 
     def record_response(self, recommendation_id: str, response: ResponseIn) -> RecommendationOut:
-        """推薦への反応（accepted / rejected / moved）と評価（1〜5）を記録する。"""
+        """推薦への反応（accepted / rejected / moved）と評価（1〜5）を記録する。
+        rejected のときは、その推薦の経路のうち起点の本から出ているものを rejected_paths
+        （"起点のISBN|経由ノード"）に残す。次からの推薦で、同じ経路の得点を下げる（第4部 改訂版 4.6）。"""
+        rejected_paths: list[str] = []
+        if response.response == "rejected":
+            rec = self.get_recommendation(recommendation_id)
+            if rec is not None:
+                rejected_paths = path_keys(rec.get("paths"), rec.get("anchor_isbn"))
         rows = self._run(
             """
             MATCH (r:Recommendation {id: $id})-[:FOR_USER]->(u:User), (r)-[:RECOMMENDS]->(b:Book)
             SET r.response = $response, r.rating_interest = $interest,
-                r.rating_convincing = $convincing, r.responded_at = $at
+                r.rating_convincing = $convincing, r.responded_at = $at,
+                r.rejected_paths = CASE WHEN $response = 'rejected' THEN $rejected_paths ELSE r.rejected_paths END
             RETURN r{.*} AS r, u.id AS user_id, b.isbn AS isbn
             """,
             {"id": recommendation_id, "response": response.response, "interest": response.rating_interest,
-             "convincing": response.rating_convincing, "at": _utc(response.at)},
+             "convincing": response.rating_convincing, "at": _utc(response.at), "rejected_paths": rejected_paths},
         )
         if not rows:
             raise NotFoundError(f"推薦 {recommendation_id!r} がありません")
         return RecommendationOut(user_id=rows[0]["user_id"], isbn=rows[0]["isbn"],
                                  **{k: v for k, v in rows[0]["r"].items() if k in RecommendationOut.model_fields})
+
+    def record_moved(self, recommendation_id: str, neighbors: list[str], *, at: datetime | None = None) -> None:
+        """仮置きの本を持ち主が別の場所へドラッグした（まだ本棚の本にはしない。第4部 改訂版 4.6）。
+        置いた場所の左隣・右隣の本（neighbors）と日時を残す。このあと「棚に加える／いらない」で反応が決まる。"""
+        rows = self._run(
+            """
+            MATCH (r:Recommendation {id: $id})
+            SET r.moved_at = $at, r.moved_neighbors = $neighbors,
+                r.move_count = coalesce(r.move_count, 0) + 1
+            RETURN r.id AS id
+            """,
+            {"id": recommendation_id, "neighbors": list(neighbors), "at": _utc(at)},
+        )
+        if not rows:
+            raise NotFoundError(f"推薦 {recommendation_id!r} がありません")
+
+    def record_rejections(self, user_id: str, run_id: str | None, condition: str | None, items: list[dict], *,
+                          at: datetime | None = None) -> None:
+        """段階C の検証で捨てた推薦（recommendation_rejections）。items: [{book_id, check, problem}]。
+        check は落ちた検証の名前（graph/kg/recommender.py の検証）。"""
+        if not items:
+            return
+        self._run(
+            """
+            MATCH (u:User {id: $uid})
+            UNWIND $items AS it
+            CREATE (x:RecommendationRejection {id: randomUUID(), condition: coalesce($condition, u.condition),
+                                               book_id: it.book_id, check: it.check, problem: it.problem,
+                                               run_id: $run_id, created_at: $at})
+            CREATE (x)-[:FOR_USER]->(u)
+            """,
+            {"uid": user_id, "run_id": run_id, "condition": condition, "items": items, "at": _utc(at)},
+        )
+
+    def recommendation_rejections(self, user_id: str | None = None) -> list[dict]:
+        """検証で捨てた推薦の記録（評価用）。"""
+        return self._run(
+            """
+            MATCH (x:RecommendationRejection)-[:FOR_USER]->(u:User)
+            WHERE $uid IS NULL OR u.id = $uid
+            RETURN u.id AS user_id, x.condition AS condition, x.book_id AS book_id, x.check AS check,
+                   x.problem AS problem, x.run_id AS run_id, x.created_at AS created_at
+            ORDER BY created_at
+            """,
+            {"uid": user_id}, read=True,
+        )
+
+    # ---------------------------------------------------------------- 内容紹介（第4部 改訂版 4.3）
+    def get_descriptions(self, isbns: list[str]) -> dict[str, dict]:
+        """取りに行ったことのある本の内容紹介 → {isbn: {text, source, checked_at}}（text が null なら取れなかった）。
+        まだ知識グラフにない候補の本の分は BookDescription に持ち、Book があれば Book.description にも写す。"""
+        rows = self._run(
+            """
+            UNWIND $isbns AS i
+            OPTIONAL MATCH (d:BookDescription {isbn: i})
+            OPTIONAL MATCH (b:Book {isbn: i})
+            WITH i, d, b WHERE d IS NOT NULL OR b.description_checked_at IS NOT NULL
+            RETURN i AS isbn, coalesce(d.text, b.description) AS text,
+                   coalesce(d.source, b.description_source) AS source,
+                   coalesce(d.checked_at, b.description_checked_at) AS checked_at
+            """,
+            {"isbns": list(dict.fromkeys(isbns))}, read=True,
+        )
+        return {r["isbn"]: r for r in rows}
+
+    def save_descriptions(self, items: list[dict], *, at: datetime | None = None) -> None:
+        """内容紹介を残す。items: [{isbn, text（取れなければ null）, source（openbd / google_books / null）}]。
+        取れなかったことも checked_at で残す（description_retry_days のあいだ取りに行かない）。"""
+        if not items:
+            return
+        self._run(
+            """
+            UNWIND $items AS it
+            MERGE (d:BookDescription {isbn: it.isbn})
+            SET d.text = it.text, d.source = it.source, d.checked_at = $at
+            WITH d, it
+            OPTIONAL MATCH (b:Book {isbn: it.isbn})
+            FOREACH (_ IN CASE WHEN b IS NULL THEN [] ELSE [1] END |
+                SET b.description = it.text, b.description_source = it.source, b.description_checked_at = $at)
+            """,
+            {"items": items, "at": _utc(at)},
+        )
+
+    def copy_description_to_book(self, isbn: str, text: str | None = None) -> None:
+        """推薦した本を書誌層に取り込んだあと、取ってあった内容紹介を Book に写す
+        （BookDescription がなければ、渡された text を写す）。"""
+        self._run(
+            """
+            MATCH (b:Book {isbn: $isbn})
+            OPTIONAL MATCH (d:BookDescription {isbn: $isbn})
+            SET b.description = coalesce(d.text, $text, b.description),
+                b.description_source = coalesce(d.source, b.description_source),
+                b.description_checked_at = coalesce(d.checked_at, b.description_checked_at)
+            """,
+            {"isbn": isbn, "text": text},
+        )
 
     # ---------------------------------------------------------------- 推薦の記録（研究者用）
     def save_recommendation_run(self, user_id: str, run_id: str, *, condition: str | None, status: str,
@@ -1480,14 +1624,17 @@ class KnowledgeGraphRepository:
 
     # ---------------------------------------------------------------- 次の問いの候補（QuestionCue）
     def create_question_cue(self, user_id: str, kind: str, isbns: list[str], *,
-                            recommendation_id: str | None = None, at: datetime | None = None) -> str:
-        """次の対話の最初の問いの候補を残す。kind: accepted（推薦の本を棚に加えた → 起点の本との関係）/
-        moved（推薦の本を別の場所に置いた → その並び）/ read_completed（読み終えた本。isbns は1冊）。
+                            recommendation_id: str | None = None, source: str | None = None,
+                            at: datetime | None = None) -> str:
+        """次の対話の最初の問いの候補を残す（第4部 改訂版 4.6）。kind: placement（並びについて。source は
+        accepted = 推薦の本を起点の隣のまま棚に加えた / moved = 別の場所に置いてから棚に加えた）/
+        read_completed（読み終えた本。isbns は1冊）。古い記録の kind accepted・moved は placement と同じに扱う。
         isbns は問いの対象の本（順番どおり）。取り出すときは read_completed を先にする。"""
         rows = self._run(
             """
             MATCH (u:User {id: $uid})
-            CREATE (q:QuestionCue {id: $id, kind: $kind, isbns: $isbns, created_at: $at, used_at: null})
+            CREATE (q:QuestionCue {id: $id, kind: $kind, source: $source, isbns: $isbns, created_at: $at,
+                                   used_at: null})
             CREATE (q)-[:FOR_USER]->(u)
             WITH q
             CALL (q) { UNWIND $isbns AS i MATCH (b:Book {isbn: i}) CREATE (q)-[:ABOUT_BOOK]->(b) }
@@ -1496,7 +1643,7 @@ class KnowledgeGraphRepository:
             RETURN q.id AS id
             """,
             {"uid": user_id, "id": str(uuid.uuid4()), "kind": kind, "isbns": list(isbns),
-             "rid": recommendation_id, "at": _utc(at)},
+             "rid": recommendation_id, "source": source, "at": _utc(at)},
         )
         if not rows:
             raise NotFoundError(f"利用者 {user_id!r} がありません")
@@ -1512,7 +1659,10 @@ class KnowledgeGraphRepository:
               AND all(i IN q.isbns WHERE EXISTS { MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL })
             WITH q ORDER BY CASE q.kind WHEN 'read_completed' THEN 0 ELSE 1 END, q.created_at LIMIT 1
             SET q.used_at = $at, q.used_in = $sid
-            RETURN q.id AS id, q.kind AS kind, q.isbns AS isbns
+            RETURN q.id AS id,
+                   CASE WHEN q.kind IN ['accepted', 'moved'] THEN 'placement' ELSE q.kind END AS kind,
+                   coalesce(q.source, CASE WHEN q.kind IN ['accepted', 'moved'] THEN q.kind END) AS source,
+                   q.isbns AS isbns
             """,
             {"uid": user_id, "sid": session_id, "at": _utc(at)},
         )

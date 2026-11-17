@@ -312,13 +312,13 @@ async def sync_layout(
     period: str = Depends(_period_param),
 ):
     try:
-        # 推薦の仮置きの本が動かされたら「別の場所に置いた」として棚に加える（routers/recommendations.py）。
+        # 推薦の仮置きの本が動かされたら「別の場所に置いた」として場所を記録する（routers/recommendations.py）。
+        # 本棚の本にはしない（画面がもう一度カードを出し、「棚に加える／いらない」を選んでもらう）。
         # 動いたかを確かめるため、位置を書き換える前に呼ぶ
         moved_recs = []
         if period == PRESENT:
-            from routers.recommendations import settle_moved_provisional
-            moved_recs = settle_moved_provisional(db, participant_id, body.layout, background_tasks,
-                                                  body.moved_isbns)
+            from routers.recommendations import record_moved_provisional
+            moved_recs = record_moved_provisional(db, participant_id, body.layout, body.moved_isbns)
         for pos in body.layout:
             # idで1冊ごとに更新する（isbnだけだと、同じ本が2冊あるとき
             # どちらの行を更新すべきか特定できない）。

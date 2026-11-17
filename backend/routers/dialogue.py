@@ -810,10 +810,17 @@ def _question_cue(participant_id: str, books: list[dict], isbn_to_id: dict[str, 
         return None
     titles = {b["isbn"]: _short_title(b.get("title") or "") for b in books}
     names = "・".join(f"{isbn_to_id[i]}『{titles.get(i, '')}』" for i in cue["isbns"] if i in isbn_to_id)
-    why = ("持ち主が、おすすめの本を棚に加えました（最後の本がその本です）" if cue["kind"] == "accepted"
-           else "持ち主が、おすすめの本を自分で選んだ場所に置きました（真ん中の本がその本です）")
+    # kind は placement（第4部 改訂版 4.6）。source: accepted（起点の隣のまま）/ moved（自分で選んだ場所）
+    source = cue.get("source") or cue["kind"]
+    why = ("持ち主が、おすすめの本を棚に加えました（最後の本がその本です）" if source == "accepted"
+           else "持ち主が、おすすめの本を自分で選んだ場所に置いて棚に加えました（真ん中の本がその本です）")
+    # 推薦から入れた本は「まだ読んでない」で棚に入る（4.0）。読んでいなければ、期待をたずねる
+    unread = [isbn_to_id[b["isbn"]] for b in books
+              if b["isbn"] in cue["isbns"] and b["isbn"] in isbn_to_id and b.get("unread")]
+    ask = (f"{'・'.join(unread)} はまだ読んでいない本なので、この並びに置いたのはどんな期待からかをたずねてください"
+           if unread else "持ち主にとってどんな関係かをたずねてください")
     note = ("\n" + f"（{why}。最初のひと言では、この並び {names} について、"
-            "持ち主にとってどんな関係かをたずねてください。focus にはこれらの本を入れてください）")
+            f"{ask}。focus にはこれらの本を入れてください）")
     return {**cue, "note": note}
 
 

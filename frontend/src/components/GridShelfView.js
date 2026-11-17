@@ -165,6 +165,7 @@ export default function GridShelfView() {
   const [pendingRecs, setPendingRecs] = useState({});   // { recommendation_id: 推薦（理由つき） }
   const [openRecBook, setOpenRecBook] = useState(null);  // 理由を出している仮置きの本
   const [moveRecBook, setMoveRecBook] = useState(null);  // 「別の場所に置く」を選んだ本
+  const [reopenRecId, setReopenRecId] = useState(null);  // 別の場所に置いた推薦（もう一度カードを出す）
   const hasProvisional = useMemo(
     () => (myBookshelf?.shelves || []).some(sh => (sh.books || []).some(b => b.provisional)),
     [myBookshelf]
@@ -183,6 +184,21 @@ export default function GridShelfView() {
     () => (myBookshelf?.shelves || []).flatMap(s => s.books || []),
     [myBookshelf]
   );
+  // 別の場所に置いた仮置きの本は、まだ本棚の本ではない。置いた場所でもう一度カードを出し、棚に加えるかをたずねる
+  useEffect(() => {
+    if (!reopenRecId) return undefined;
+    const b = books.find(x => x.provisional && x.recommendation_id === reopenRecId);
+    if (!b) return undefined;
+    let alive = true;
+    fetchPendingRecommendations().then(p => {
+      if (!alive) return;
+      setPendingRecs(p);
+      setMoveRecBook(null);
+      setOpenRecBook(b);
+      setReopenRecId(null);
+    });
+    return () => { alive = false; };
+  }, [reopenRecId, books]);
   const cols = myBookshelf?.grid_cols || GRID_COLS;
   const [changingCols, setChangingCols] = useState(false);
 
@@ -292,9 +308,12 @@ export default function GridShelfView() {
           dialogue_session_id: dialogueSessionIdRef.current,
         }),
       });
-      // 仮置きの本を別の場所に置いた → 持ち主の本になったので、本棚を取り直す（半透明が消える）
+      // 仮置きの本を別の場所に置いた → 場所が記録された（まだ仮置きのまま）。本棚を取り直し、カードをもう一度出す
       const saved = await res.json().catch(() => ({}));
-      if (saved.moved_recommendations?.length) fetchBookshelf();
+      if (saved.moved_recommendations?.length) {
+        setReopenRecId(saved.moved_recommendations[0]);
+        fetchBookshelf();
+      }
       setSaveState("saved");
       clearTimeout(savedTimerRef.current);
       savedTimerRef.current = setTimeout(() => setSaveState(st => (st === "saved" ? null : st)), 4000);

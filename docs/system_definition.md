@@ -716,6 +716,31 @@ LLM の出力が JSON として読めないときは1回出し直させ、それ
 
 アブレーション（できれば）：proposed から意味の経路（件名・検索語）を外した条件を加え、意味づけの中身が候補に効いているかを確かめる。
 
+## 4.9 実装メモ（改訂版で決めたこと）
+
+仕様に書かれていない細部は、次のように実装した。
+
+| 項目 | 実装 |
+|---|---|
+| 内容の合い方のならし方 | コサイン類似度の 0 未満を 0 にする（`max(0, cos)`）。(cos+1)/2 だと合わない本も 0.5 前後になり、`min_fit` が効かないため |
+| 意味づけの文 | 理由の文・テーマのラベル・根拠の発話をつないだもの。候補の経路ごとに測り、いちばん高い値を候補の内容の合い方にする |
+| 出版年の順と10冊 | 30件を出版年の新しい順に並べ、そのノードを本当に持つ本（訳者などを除いたもの）を `keep_per_node`（10）冊まで残す |
+| 著者の上限 | `max_per_author` は全ノードを通した、1人の著者の候補の数 |
+| つながりの起点 | 書誌ノード・件名・検索語を持つ方の本を起点（anchor）にし、経路はもう1冊から connection を通って始まる。件名・検索語は2冊それぞれを起点にした経路を作る |
+| 内容紹介の保存 | まだ知識グラフにない候補の分は `(:BookDescription {isbn, text, source, checked_at})` に持ち、推薦した本を取り込んだときに `Book.description`・`description_source` に写す。取れなかったことも `checked_at` で残す |
+| 外部 API | openBD はまとめて1回、Google Books は1冊ずつ（環境変数 `GOOGLE_BOOKS_API_KEY` があれば使う）。どちらも1秒以上あける。落ちていても推薦は書誌の経路で続ける |
+| 関係 ID | 内容紹介は `DESCRIPTION:ISBN`。部分グラフでは ALIGNED_WITH・HAS_TERM・MATCHES を `confirmed: false`、書誌と内容紹介を `confirmed: null` で渡す |
+| 検証で落ちた記録 | `(:RecommendationRejection {condition, book_id, check, problem, run_id, created_at})-[:FOR_USER]->(:User)`。check は `not_candidate`・`anchor_not_origin`・`anchor_unread`・`no_grounding`・`relation_not_in_subgraph`・`no_confirmed_meaning`・`baseline_non_bib_relation`・`reason_too_long`・`pushy`・`reason_no_title`・`quote_missing`・`quote_too_short`・`quote_not_in_utterance`・`baseline_quote`・`bad_link_type`・`content_without_description`・`content_low_fit`・`evidence_not_in_description`・`bibliographic_without_bib_relation`・`author_overlap`・`anchor_over_limit` |
+| 「いらない」の経路 | `Recommendation.rejected_paths` に「起点のISBN\|候補の1つ手前のノード」を残し、`recommend_exclusions` が集める（実験開始より前の分は数えない） |
+| 別の場所に置く | ドラッグを保存すると `Recommendation.moved_at`・`moved_neighbors`（左隣・右隣）・`move_count` を記録し、response は空のまま。画面がカードを出し直し、「棚に加える」で accepted（問いの候補は今の場所の左隣・この本・右隣）、「いらない」で rejected |
+| 問いの候補 | `QuestionCue.kind` は `placement`（`source` が accepted か moved）と `read_completed`。前の版の kind accepted・moved は placement として読む |
+| 自動の推薦（4.7） | 確認の結果に `basis` を載せ、対話パネルは experience の確認だけを数える |
+| 先回りの検索 | 意味づけの件名・検索語を作り終えたあと、同じ裏の処理で `Recommender.prefetch` を呼ぶ（分類を除くノードを、推薦と同じ順に探して使い回しの結果に入れる） |
+| 評価の集計（4.8） | `python scripts/recommendation_metrics.py [--practice] [--json 出力]` |
+
+テスト: `tests/kg/test_recommender.py`（段階A〜C）、`tests/kg/test_recommendations_api.py`（段階D・E）、
+`tests/kg/test_description.py`（内容紹介）、`tests/test_recommendation_metrics.py`（4.8 の集計）。
+
 ---
 
 # 付録 実装用プロンプト（Claude Code に渡す）
@@ -768,7 +793,8 @@ LLM の出力が JSON として読めないときは1回出し直させ、それ
 
 | 項目 | 状況 |
 |---|---|
-| 推薦の確認 | 実際の LLM（Claude）・実際の NDL での推薦と、画面（仮置き・理由のカード・別の場所に置く）のブラウザでの確認 |
+| 推薦の確認 | 実際の LLM（Claude）・実際の NDL・openBD・Google Books での推薦と、画面（仮置き・理由のカードの内容紹介・別の場所に置いたあとのカード）のブラウザでの確認 |
+| min_fit・w4 | 予備実験で調整する（今は 0.30・0.8）。実際の埋め込みでの内容の合い方の分布はまだ見ていない |
 | 問いの対象 | `find_question_targets` はあるが、アプリの対話のきっかけ選びには使っていない（今のグラフの「並びのずれ」と、推薦から作った次の問いの候補を使う） |
 | 「グループに寄せる」 | 拡張の提案で選んだ本を本棚で寄せる任意の機能は入れていない |
 | Work・Genre | 作っていない |

@@ -2,11 +2,14 @@
 
   POST /recommendations/generate         段階A〜C で推薦を作り、起点の本の右隣に仮置きする（段階D）
   GET  /recommendations/pending          仮置き中の推薦（理由つき）
-  POST /recommendations/{id}/accept      「棚に加える」: 所持にし、起点の本との関係を次の問いの候補にする
-  POST /recommendations/{id}/reject      「いらない」: 本棚から外し、次からの推薦に出さない
+  POST /recommendations/{id}/accept      「棚に加える」: 所持にし（read_status = unread・acquired_via = recommendation）、
+                                         起点の本との組（別の場所に置いたあとなら、新しい場所の左隣・この本・右隣）を
+                                         次の問いの候補（placement）にする
+  POST /recommendations/{id}/reject      「いらない」: 本棚から外し、次からの推薦に出さない。経路を rejected_paths に残す
   GET  /recommendations/runs[?user_id=]  研究者用: 推薦の記録の一覧（/runs/users・/runs/{id}・/{id}/run も）
   別の場所に置く: 仮置きの本をドラッグして並べ替えを保存すると（/bookshelf/sync-layout）、
-                  settle_moved_provisional が所持にし、その並びを次の問いの候補にする
+                  record_moved_provisional が置いた場所を記録する。ドラッグしただけでは本棚の本にしない
+                  （第4部 改訂版 4.6）。画面はもう一度カードを出し、「棚に加える／いらない」を選んでもらう
 
 仮置きは本棚（SQLite の ShelfLayout）の provisional=True の行。持ち主の本ではないので、
 知識グラフ（今のアプリのグラフ・確定スキーマ）・対話・評価の並びには含めない。
@@ -196,9 +199,20 @@ def _provisional_row(db: Session, participant_id: str, recommendation_id: str) -
     return row
 
 
+def _neighbors(db: Session, participant_id: str, row: ShelfLayout) -> list[str]:
+    """本棚でその行の左隣・この本・右隣（仮置きの本は除く）。"""
+    same = db.query(ShelfLayout).filter(
+        ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT,
+        ShelfLayout.shelf_index == row.shelf_index).all()
+    left = max((r for r in same if r.order_index < row.order_index), key=lambda r: r.order_index, default=None)
+    right = min((r for r in same if r.order_index > row.order_index), key=lambda r: r.order_index, default=None)
+    return [x.isbn for x in (left,) if x and not x.provisional] + [row.isbn] +            [x.isbn for x in (right,) if x and not x.provisional]
+
+
 def _settle(db: Session, participant_id: str, row: ShelfLayout, response: str, cue_isbns: list[str],
-            background_tasks: BackgroundTasks) -> None:
-    """仮置きの本を持ち主の本にする（accepted / moved）。反応を記録し、次の問いの候補を残す。"""
+            background_tasks: BackgroundTasks, cue_source: str = "accepted") -> None:
+    """仮置きの本を持ち主の本にする（accepted）。反応を記録し、次の問いの候補（placement）を残す。
+    推薦から入れた本は読んでない本なので、次の対話の問いは期待をたずねる形になる。"""
     from graph.main_kg.neo4j_crud import add_book_with_meaning
     from graph.main_kg.summarize import schedule_summaries
 
@@ -212,7 +226,8 @@ def _settle(db: Session, participant_id: str, row: ShelfLayout, response: str, c
     rs.set_status(db, participant_id, [row], rs.UNREAD, acquired_via=rs.RECOMMENDATION)
     _call(_repo().record_response, row.recommendation_id, ResponseIn(response=response))
     try:
-        _repo().create_question_cue(participant_id, response, cue_isbns, recommendation_id=row.recommendation_id)
+        _repo().create_question_cue(participant_id, "placement", cue_isbns, recommendation_id=row.recommendation_id,
+                                    source=cue_source)
     except Exception as e:  # noqa: BLE001 - 問いの候補が残らなくても、本は棚に加わる
         logger.warning("次の問いの候補を残せませんでした %s: %s", row.recommendation_id, e)
     schedule_summaries(background_tasks, [row.isbn])
@@ -228,10 +243,15 @@ def _after_settle(db: Session, participant_id: str, background_tasks: Background
 @router.post("/{recommendation_id}/accept")
 def accept(recommendation_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db),
            participant_id: str = Depends(resolve_participant_id)):
-    """「棚に加える」。起点の本（ANCHORED_AT）とこの本の組を、次の問いの候補にする。"""
+    """「棚に加える」。起点の本（ANCHORED_AT）とこの本の組を、次の問いの候補にする。
+    別の場所に置いたあと（moved_at あり）なら、今の場所の左隣・この本・右隣を問いの候補にする。"""
     row = _provisional_row(db, participant_id, recommendation_id)
-    anchor = _repo().get_recommendation(recommendation_id)["anchor_isbn"]
-    _settle(db, participant_id, row, "accepted", [i for i in (anchor, row.isbn) if i], background_tasks)
+    rec = _repo().get_recommendation(recommendation_id)
+    if rec.get("moved_at"):
+        cue, source = _neighbors(db, participant_id, row), "moved"
+    else:
+        cue, source = [i for i in (rec["anchor_isbn"], row.isbn) if i], "accepted"
+    _settle(db, participant_id, row, "accepted", cue, background_tasks, cue_source=source)
     db.commit()
     _after_settle(db, participant_id, background_tasks)
     return {"status": "accepted", "isbn": row.isbn}
@@ -259,11 +279,12 @@ def reject_removed_provisional(participant_id: str, row: ShelfLayout) -> None:
         logger.warning("仮置きの本を外したことを記録できませんでした %s: %s", row.recommendation_id, e)
 
 
-def settle_moved_provisional(db: Session, participant_id: str, layout: list, background_tasks: BackgroundTasks,
+def record_moved_provisional(db: Session, participant_id: str, layout: list,
                              moved_isbns: list[str] | None = None) -> list[str]:
-    """並べ替えの保存（/bookshelf/sync-layout）から呼ぶ。持ち主がドラッグして別の場所に動かした仮置きの本を
-    持ち主の本にし（moved）、新しい場所の左右の本との並びを次の問いの候補にする。
-    layout は保存前に読む（行の位置がまだ変わっていないうちに、動いたかを確かめる）。"""
+    """並べ替えの保存（/bookshelf/sync-layout）から呼ぶ。持ち主がドラッグして別の場所に動かした仮置きの本の
+    場所（左隣・右隣）を推薦に記録する。ドラッグしただけでは本棚の本にしない（仮置きのまま。第4部 改訂版 4.6）。
+    layout は保存前に読む（行の位置がまだ変わっていないうちに、動いたかを確かめる）。動かした推薦の id を返す
+    （画面はその推薦のカードをもう一度出し、「棚に加える／いらない」を選んでもらう）。"""
     moved = set(moved_isbns or [])
     rows = {r.id: r for r in db.query(ShelfLayout).filter(
         ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT,
@@ -273,7 +294,7 @@ def settle_moved_provisional(db: Session, participant_id: str, layout: list, bac
     by_cell = {(p.shelf_index, p.order_index): p for p in layout}
     isbn_of = {r.id: r.isbn for r in db.query(ShelfLayout.id, ShelfLayout.isbn).filter(
         ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT)}
-    settled = []
+    out = []
     for p in layout:
         row = rows.get(p.id)
         if row is None or row.isbn not in moved:
@@ -282,13 +303,19 @@ def settle_moved_provisional(db: Session, participant_id: str, layout: list, bac
             continue
         left = by_cell.get((p.shelf_index, p.order_index - 1))
         right = by_cell.get((p.shelf_index, p.order_index + 1))
-        cue = [isbn_of[x.id] for x in (left,) if x and x.id in isbn_of and x.id not in rows] + [row.isbn] + \
-              [isbn_of[x.id] for x in (right,) if x and x.id in isbn_of and x.id not in rows]
+        neighbors = [isbn_of[x.id] for x in (left, right) if x and x.id in isbn_of and x.id not in rows]
         try:
-            _settle(db, participant_id, row, "moved", cue, background_tasks)
-            settled.append(row.recommendation_id)
-        except HTTPException as e:
-            logger.warning("動かした仮置きの本を棚に加えられませんでした %s: %s", row.recommendation_id, e.detail)
-    if settled:
-        db.commit()   # 知識グラフへの並びの反映は、続けて sync-layout が行う
-    return settled
+            rec = _repo().get_recommendation(row.recommendation_id)
+            if rec is None or rec["response"] or rec.get("withdrawn_at"):
+                continue
+            _repo().record_moved(row.recommendation_id, neighbors)
+            out.append(row.recommendation_id)
+        except Exception as e:  # noqa: BLE001 - 記録できなくても並べ替えは保存する
+            logger.warning("動かした仮置きの本の場所を記録できませんでした %s: %s", row.recommendation_id, e)
+    return out
+
+
+# 古い名前（呼び出し側の互換のため）
+def settle_moved_provisional(db: Session, participant_id: str, layout: list, background_tasks: BackgroundTasks,
+                             moved_isbns: list[str] | None = None) -> list[str]:
+    return record_moved_provisional(db, participant_id, layout, moved_isbns)

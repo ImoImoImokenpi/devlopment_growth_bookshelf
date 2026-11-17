@@ -179,31 +179,42 @@ class MockClient:
     @staticmethod
     def _rerank(messages: list[dict]) -> str:
         """推薦の再ランキングのモック（graph/kg/recommender.py の段階C）。上の候補から順に、最初の経路の
-        起点の本と、確認済みの意味づけの関係の最初の発話（先頭12文字）を使って理由を書く。"""
+        起点の本と、確認済みの意味づけの関係の最初の発話（先頭12文字）を使って理由を書く。
+        経路に書誌の関係があれば bibliographic、なければ内容紹介の先頭を evidence_text にして content にする。
+        著者が重なる候補・同じ起点の3冊目は選ばない。"""
         data = json.loads(messages[0]["content"]) if messages else {}
-        out = []
+        out, authors, anchors = [], set(), []
+        bib_types = ("WRITTEN_BY", "HAS_SUBJECT", "CLASSIFIED_AS")
         for c in data.get("candidates", []):
             if len(out) >= int(data.get("pick", 3)):
                 break
+            if authors & set(c.get("authors") or []):
+                continue
             g = data["subgraphs"].get(c["book_id"], {})
-            path = (g.get("paths") or [None])[0]
+            path = next((p for p in g.get("paths") or [] if anchors.count(p["anchor_book_id"]) < 2), None)
             if not path:
                 continue
             rels = {r["relation_id"]: r for r in g.get("relations", [])}
             title = re.split(r"\s[:：]\s|[:：]", path["anchor_title"])[0][:14]
             meaning = next((rels[i] for i in path["relation_ids"]
                             if i in rels and rels[i].get("confirmed") and rels[i].get("utterances")), None)
+            bib = next((i for i in path["relation_ids"] if i in rels and rels[i]["type"] in bib_types), None)
+            desc = c.get("description")
+            if not bib and not desc:
+                continue
+            link = {"link_type": "bibliographic", "evidence_text": ""} if bib else \
+                {"link_type": "content", "evidence_text": desc[:30]}
+            grounding = [x for x in (meaning["relation_id"] if meaning else None, bib) if x]
             if meaning:
                 quote = re.sub(r"[。、！？!?\s]+$", "", meaning["utterances"][0]["text"])[:12]
                 reason = f"『{title}』を「{quote}」と話していました。（モック）この本も同じ流れです。"
-                out.append({"book_id": c["book_id"], "anchor_book_id": path["anchor_book_id"], "reason": reason,
-                            "grounding_relation_ids": [meaning["relation_id"]], "quoted_text": quote})
             else:
-                bib = next((i for i in path["relation_ids"] if i in rels), None)
-                if bib:
-                    out.append({"book_id": c["book_id"], "anchor_book_id": path["anchor_book_id"],
-                                "reason": f"『{title}』と書誌でつながる本です。（モック）",
-                                "grounding_relation_ids": [bib]})
+                quote = ""
+                reason = f"『{title}』と書誌でつながる本です。（モック）"
+            out.append({"book_id": c["book_id"], "anchor_book_id": path["anchor_book_id"], "reason": reason,
+                        "grounding_relation_ids": grounding, "quoted_text": quote, **link})
+            authors |= set(c.get("authors") or [])
+            anchors.append(path["anchor_book_id"])
         return json.dumps({"recommendations": out}, ensure_ascii=False)
 
     @staticmethod

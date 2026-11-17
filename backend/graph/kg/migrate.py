@@ -23,6 +23,8 @@ UNIQUE = [
     ("Theme", "id"),
     ("Recommendation", "id"),
     ("Term", "text"),
+    ("BookDescription", "isbn"),
+    ("RecommendationRejection", "id"),
 ]
 
 NODE_INDEXES = [

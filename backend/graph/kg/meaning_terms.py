@@ -152,11 +152,17 @@ class MeaningTermEnricher:
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="meaning-terms")
 
 
-def enrich_in_background(enricher: MeaningTermEnricher, meaning_id: str) -> None:
-    """裏で1つずつ作る（LLM と NDL の問い合わせで数秒かかるため、確認の操作を待たせない）。"""
+def enrich_in_background(enricher: MeaningTermEnricher, meaning_id: str, after=None) -> None:
+    """裏で1つずつ作る（LLM と NDL の問い合わせで数秒かかるため、確認の操作を待たせない）。
+    after を渡せば、作り終えたあとに呼ぶ（推薦の段階A の先回りの検索。graph/kg/recommender.py の prefetch）。"""
     def run():
         try:
             enricher.enrich(meaning_id)
         except Exception as e:  # noqa: BLE001
             logger.warning("意味づけの件名・検索語を作れませんでした %s: %s", meaning_id, e)
+        if after is not None:
+            try:
+                after()
+            except Exception as e:  # noqa: BLE001
+                logger.info("先回りの検索ができませんでした %s: %s", meaning_id, e)
     _executor.submit(run)

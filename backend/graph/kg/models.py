@@ -282,6 +282,7 @@ class MeaningOut(_Model):
     status: MeaningStatus
     valid_from: UtcDatetime
     invalid_at: UtcDatetime | None = None
+    ended_by: str | None = None         # invalid_at を付けた理由（experiment_start: 実験の開始で練習の意味づけを終えた）
     created_at: UtcDatetime
     decided_at: UtcDatetime | None = None
     quote_text: str | None = None

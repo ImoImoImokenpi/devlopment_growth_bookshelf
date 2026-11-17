@@ -72,6 +72,10 @@ class ExperimentStartTest(RecommenderTestBase):
         self.assertEqual(self.repo.pending_recommendations(USER), [])
         self.assertIsNone(self.repo.take_question_cue(USER, "S2"))
         self.assertEqual(self.repo.get_recommendation(self.r8.id)["withdrawn_at"], self.start)
+        # 終えた練習の意味づけも読み出せる（ended_by を型が受け付けないと、第2段階の候補づくりで落ちた）
+        ended = [m for m in self.repo.list_meanings(user_id=USER) if m.ended_by == "experiment_start"]
+        self.assertTrue(ended)
+        self.assertTrue(all(m.invalid_at == self.start for m in ended))
         # 開始後の意味づけは使える
         s = self.repo.create_session(USER, session_id="S2", started_at=self.start + timedelta(minutes=1))
         self.repo.add_utterance(s.id, "user", "実験の発話", utterance_id="UX", created_at=self.start + timedelta(minutes=2))

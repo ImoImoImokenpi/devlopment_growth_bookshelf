@@ -12,9 +12,9 @@
 // 確かめたものだけが本棚の意味づけになり、そのあと「ほかにも当てはまる本」を尋ねる（拡張の提案）。
 // 「あとで答える」にした拡張の提案は、次の対話の最初に出す。
 //
-// 推薦: 意味づけをすべて確かめ終え、1件でも確かめた意味づけがあれば、自動で推薦を作って本棚に仮置きする
-// （/recommendations/generate。graph/kg/recommender.py）。仮置きの本を選ぶと理由が出て、
-// 「棚に加える」「いらない」「別の場所に置く」を選べる（GridShelfView・recommend/Provisional.js）。
+// 推薦: 意味づけをすべて確かめ終え、読んだ本についての意味づけを1件でも確かめていれば、自動で推薦を作って
+// 起点の本の右隣に配置する（/recommendations/generate。graph/kg/recommender.py）。仮置きはしない。
+// 配置した本は「未読」で入り、「新」の札が付いているあいだ選ぶと理由が出る（GridShelfView・recommend/Provisional.js）。
 // 推薦を作るのは、この自動の1回だけ（本棚の上の「推薦を見る」はなくした）。
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { MyBookshelfContext } from "../../context/MyBookshelfContext";
@@ -132,7 +132,7 @@ export default function DialoguePanel({ onClose, origin }) {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
   }, [messages, busy, auto]);
 
-  // 確かめた意味づけをもとに推薦を作り、本棚に仮置きする（理由は仮置きの本を選ぶと出る）
+  // 確かめた意味づけをもとに推薦を作り、本棚に配置する（理由は「新」の札の本を選ぶと出る）
   // 本棚には「本を探し中」の札と、根拠の本から伸びるツタで新しい本が育つ演出を出す（recommend/Provisional.js）
   const autoRecommend = useCallback(async (round) => {
     setAuto({ status: "loading", round });
@@ -353,7 +353,7 @@ export default function DialoguePanel({ onClose, origin }) {
   );
 }
 
-// 締めくくりのあとの推薦。仮置きした本の一覧（理由は本棚で仮置きの本を選ぶと出る）。
+// 締めくくりのあとの推薦。配置した本の一覧（理由は本棚で「新」の札の本を選ぶと出る）。
 // 研究者用に、その回のロジック（/research/recommendations）を新しいタブで開くリンクを付ける
 function AutoRecommendBlock({ auto, titleByIsbn }) {
   if (auto.status === "loading") {
@@ -375,14 +375,14 @@ function AutoRecommendBlock({ auto, titleByIsbn }) {
   }
   return (
     <div style={s.review}>
-      <div style={s.reviewTitle}>本棚に{auto.recs.length}冊が育ちました（仮置き）</div>
+      <div style={s.reviewTitle}>本棚に{auto.recs.length}冊が育ちました</div>
       {auto.recs.map(r => (
         <div key={r.id} style={s.item}>
           <div style={s.recTitle}>『{r.title}』</div>
           <div style={s.recMeta}>『{titleByIsbn[r.anchor_isbn] || "起点の本"}』の右隣</div>
         </div>
       ))}
-      <div style={s.recMeta}>半透明の本を選ぶと、理由と「棚に加える・いらない・別の場所に置く」が出ます。</div>
+      <div style={s.recMeta}>「未読」の本として入りました。「新」の札の本を選ぶと、理由が出ます。読み終えたら、本のメニューで「読んだ」にしてください。</div>
       {logic}
     </div>
   );

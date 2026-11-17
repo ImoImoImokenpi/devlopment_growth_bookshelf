@@ -26,10 +26,7 @@ import { MyHandContext } from "../context/MyHandContext";
 import { useShelfWorkspace } from "../context/ShelfWorkspaceContext";
 import ShelfSizeAdjuster from "./ShelfSizeAdjuster";
 import { FEATURES } from "../config/features";
-import ProvisionalCard, {
-  MoveHint, PROVISIONAL_BADGE, PROVISIONAL_TILE,
-  fetchPendingRecommendations, respondRecommendation,
-} from "./recommend/Provisional";
+import RecommendationCard, { fetchShelfRecommendations } from "./recommend/Provisional";
 
 const API = "http://localhost:8000";
 export const GRID_COLS = 8;               // 1行のマス数の既定値
@@ -160,22 +157,20 @@ export default function GridShelfView() {
   } = useShelfWorkspace();
   const shelfRef = useRef(null);
 
-  // ── 推薦の仮置き（recommend/Provisional.js・routers/recommendations.py） ──
-  // 半透明の本を選ぶと理由のカードを出す。「別の場所に置く」を選んだら、ドラッグで置いてもらう
-  const [pendingRecs, setPendingRecs] = useState({});   // { recommendation_id: 推薦（理由つき） }
-  const [openRecBook, setOpenRecBook] = useState(null);  // 理由を出している仮置きの本
-  const [moveRecBook, setMoveRecBook] = useState(null);  // 「別の場所に置く」を選んだ本
-  const [reopenRecId, setReopenRecId] = useState(null);  // 別の場所に置いた推薦（もう一度カードを出す）
-  const hasProvisional = useMemo(
-    () => (myBookshelf?.shelves || []).some(sh => (sh.books || []).some(b => b.provisional)),
+  // ── 推薦で配置した本（recommend/Provisional.js・routers/recommendations.py） ──
+  // 「新」の札が付いているあいだ（次の対話が終わるまで）、選ぶと理由のカードを出す（理由を見るだけ）
+  const [shelfRecs, setShelfRecs] = useState({});        // { recommendation_id: 推薦（理由つき） }
+  const [openRecBook, setOpenRecBook] = useState(null);  // 理由を出している本
+  const hasNewRec = useMemo(
+    () => (myBookshelf?.shelves || []).some(sh => (sh.books || []).some(b => b.recommendation_id && b.is_new)),
     [myBookshelf]
   );
   useEffect(() => {
-    if (!hasProvisional) { setPendingRecs({}); return undefined; }
+    if (!hasNewRec) { setShelfRecs({}); return undefined; }
     let alive = true;
-    fetchPendingRecommendations().then(p => { if (alive) setPendingRecs(p); });
+    fetchShelfRecommendations().then(p => { if (alive) setShelfRecs(p); });
     return () => { alive = false; };
-  }, [myBookshelf, hasProvisional]);
+  }, [myBookshelf, hasNewRec]);
   // つながりの表示中にマウスを乗せている本（その本への線を太くし、理由を横に出す）
   const [hoverIsbn, setHoverIsbn] = useState(null);
   useEffect(() => { if (!connections) setHoverIsbn(null); }, [connections]);
@@ -184,21 +179,6 @@ export default function GridShelfView() {
     () => (myBookshelf?.shelves || []).flatMap(s => s.books || []),
     [myBookshelf]
   );
-  // 別の場所に置いた仮置きの本は、まだ本棚の本ではない。置いた場所でもう一度カードを出し、棚に加えるかをたずねる
-  useEffect(() => {
-    if (!reopenRecId) return undefined;
-    const b = books.find(x => x.provisional && x.recommendation_id === reopenRecId);
-    if (!b) return undefined;
-    let alive = true;
-    fetchPendingRecommendations().then(p => {
-      if (!alive) return;
-      setPendingRecs(p);
-      setMoveRecBook(null);
-      setOpenRecBook(b);
-      setReopenRecId(null);
-    });
-    return () => { alive = false; };
-  }, [reopenRecId, books]);
   const cols = myBookshelf?.grid_cols || GRID_COLS;
   const [changingCols, setChangingCols] = useState(false);
 
@@ -308,12 +288,7 @@ export default function GridShelfView() {
           dialogue_session_id: dialogueSessionIdRef.current,
         }),
       });
-      // 仮置きの本を別の場所に置いた → 場所が記録された（まだ仮置きのまま）。本棚を取り直し、カードをもう一度出す
-      const saved = await res.json().catch(() => ({}));
-      if (saved.moved_recommendations?.length) {
-        setReopenRecId(saved.moved_recommendations[0]);
-        fetchBookshelf();
-      }
+      if (!res.ok) throw new Error(`sync-layout ${res.status}`);
       setSaveState("saved");
       clearTimeout(savedTimerRef.current);
       savedTimerRef.current = setTimeout(() => setSaveState(st => (st === "saved" ? null : st)), 4000);
@@ -321,7 +296,7 @@ export default function GridShelfView() {
       console.error("Sync failed", err);
       setSaveState("error");
     }
-  }, [period, dialogueSessionIdRef, fetchBookshelf]);
+  }, [period, dialogueSessionIdRef]);
   useEffect(() => () => clearTimeout(savedTimerRef.current), []);
 
   // 対話の開始時などに、待ち中の並べ替えを今すぐ保存する
@@ -395,14 +370,6 @@ export default function GridShelfView() {
   // ── ドラッグ ──
   const endDrag = () => { setDragId(null); setOverCell(null); setOverTrash(false); };
 
-  // 仮置きの本への答え（accept: 棚に加える / reject: いらない）
-  const respondRec = async (action) => {
-    const b = openRecBook;
-    await respondRecommendation(b.recommendation_id, action);
-    setOpenRecBook(null);
-    await fetchBookshelf();
-  };
-
   const dropOnCell = (row, col) => {
     const group = dragGroup;
     endDrag();
@@ -417,7 +384,6 @@ export default function GridShelfView() {
       const moved = books.find(b => b.id === id);
       if (moved) movedIsbnsRef.current.add(moved.isbn);
     });
-    if (moveRecBook && group.includes(moveRecBook.id)) setMoveRecBook(null);
     scheduleSync(next);
     showUndo({
       text: group.length > 1 ? `${group.length}冊を動かしました` : "本を動かしました",
@@ -694,7 +660,7 @@ export default function GridShelfView() {
               selected={selectedIds.has(tb.id)}
               onHover={connections ? (on) => setHoverIsbn(on ? tb.isbn : (h => (h === tb.isbn ? null : h))) : undefined}
               onClick={(e) => {
-                if (tb.provisional) setOpenRecBook(tb);   // 仮置きの本は理由を出す
+                if (tb.recommendation_id && tb.is_new) setOpenRecBook(tb);   // 推薦で配置した新しい本は理由を出す
                 else if (e.shiftKey || e.ctrlKey || e.metaKey) toggleSelect(tb.id);
                 else setFocusIsbn(tb.isbn);
               }}
@@ -820,17 +786,13 @@ export default function GridShelfView() {
         {rowsView}
         {myBookshelf && visibleBooks.length === 0 && <EmptyShelf />}
         {openRecBook && (
-          <ProvisionalCard
+          <RecommendationCard
             book={openRecBook}
-            rec={pendingRecs[openRecBook.recommendation_id]}
-            anchorTitle={books.find(b => b.isbn === pendingRecs[openRecBook.recommendation_id]?.anchor_isbn)?.title}
-            onAccept={() => respondRec("accept")}
-            onReject={() => respondRec("reject")}
-            onMove={() => { setMoveRecBook(openRecBook); setOpenRecBook(null); }}
+            rec={shelfRecs[openRecBook.recommendation_id]}
+            anchorTitle={books.find(b => b.isbn === shelfRecs[openRecBook.recommendation_id]?.anchor_isbn)?.title}
             onClose={() => setOpenRecBook(null)}
           />
         )}
-        {moveRecBook && <MoveHint title={moveRecBook.title} onCancel={() => setMoveRecBook(null)} />}
         {lineGeom && (
           <svg style={s.lines} width={lineGeom.w} height={lineGeom.h} aria-hidden="true">
             {/* マウスを乗せた本への線は最後に描いて、いちばん上に出す */}
@@ -1101,7 +1063,7 @@ function BookTile({ book, mark, dimmed, dragging, hidden, arrived, fx, selected,
   useEffect(() => { setSrc(book.cover || proxy); setFailed(false); }, [book.cover, proxy]);
 
   const p = PALETTES[hashCode(book.isbn || "") % PALETTES.length];
-  const tip = book.provisional ? `おすすめ（仮置き）：${book.title}　選ぶと理由が出ます` : (book.is_new ? "【新しく加わった本】" : "") + (book.recommended
+  const tip = (book.recommendation_id && book.is_new) ? `おすすめで加わった本：${book.title}　選ぶと理由が出ます` : (book.is_new ? "【新しく加わった本】" : "") + (book.recommended
     ? `おすすめ：${book.title}${book.recommended_for ? `（${book.recommended_for}から）` : ""}`
     : book.title);
 
@@ -1124,7 +1086,6 @@ function BookTile({ book, mark, dimmed, dragging, hidden, arrived, fx, selected,
       style={{
         ...s.tile,
         opacity: hidden ? 0 : dragging ? 0.35 : dimmed ? 0.22 : 1,
-        ...(book.provisional && !hidden && !dragging ? PROVISIONAL_TILE : {}),
         ...(mark ? {
           outline: `${mark.width}px ${mark.dashed ? "dashed" : "solid"} ${mark.color}`,
           outlineOffset: 3,
@@ -1145,7 +1106,6 @@ function BookTile({ book, mark, dimmed, dragging, hidden, arrived, fx, selected,
         <div style={{ ...s.card, background: p.bg, color: p.text }}>{book.title}</div>
       )}
       {book.recommended && <span style={s.badge}>✦</span>}
-      {book.provisional && <span style={PROVISIONAL_BADGE}>仮置き</span>}
       {book.is_new && <span style={s.newBadge}>新</span>}
       {book.unread && <span style={s.unreadBadge} title="まだ読んでいない本">未読</span>}
       {selected && <span style={s.checkBadge}>✓</span>}

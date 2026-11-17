@@ -1,4 +1,4 @@
-"""推薦 API（routers/recommendations.py）: 仮置き（段階D）と反応（段階E）。
+"""推薦 API（routers/recommendations.py）: 配置（段階D）と、研究者用の推薦の記録。
 
 本棚は SQLite（メモリ）、知識グラフはテスト用データベース。今のアプリのグラフ（"neo4j"）に書く関数と、
 NDL・表紙の取得は差し替えて、本番のデータには触れない。
@@ -111,106 +111,81 @@ class RecommendationsApiTest(KgTestCase):
     def response(self, rid):
         return self.repo.get_recommendation(rid)["response"]
 
-    def test_generate_places_provisional_right_of_anchor(self):
+    def layout(self, isbn_):
+        db = self.Session()
+        try:
+            return db.query(ShelfLayout).filter(ShelfLayout.isbn == isbn_).one()
+        finally:
+            db.close()
+
+    def test_generate_places_right_of_anchor_as_unread_owned_books(self):
+        """仮置きはしない。推薦した本は起点の右隣に、未読・推薦から入れた本として置き、知識グラフにすぐ写す。"""
         recs = self.post("/recommendations/generate")["recommendations"]
         self.assertEqual([r["isbn"] for r in recs], [nb(i).isbn for i in (1, 2, 5)])
         rows = self.rows()
-        # 本1（起点）の右隣から仮置きが並び、本2 は押し出される。候補5 は本2 の右隣。行のほかのグループ（2行目）は動かない
+        # 本1（起点）の右隣から並び、本2 は押し出される。候補5 は本2 の右隣。2行目は動かない
         self.assertEqual([rows[(0, c)][:2] for c in range(5)],
-                         [(isbn(1), False), (nb(1).isbn, True), (nb(2).isbn, True), (isbn(2), False), (nb(5).isbn, True)])
-        self.assertEqual(rows[(1, 0)][:2], (isbn(3), False))
-        self.assertEqual(recs[0]["basis_isbns"], [isbn(1)])               # ツタを伸ばす元の本
-        prog = self.c.get("/recommendations/progress/none").json()
-        self.assertEqual(prog, {})
-        pending = self.c.get("/recommendations/pending").json()["recommendations"]
-        self.assertEqual({p["id"] for p in pending}, {r["id"] for r in recs})
-        self.assertTrue(all(p["reason_text"] and p["link_type"] == "bibliographic" for p in pending))
-        self.assertEqual({p["anchor_isbn"] for p in pending}, {isbn(1), isbn(2)})
+                         [(isbn(1), False), (nb(1).isbn, False), (nb(2).isbn, False), (isbn(2), False),
+                          (nb(5).isbn, False)])
+        self.assertEqual([rows[(1, c)][0] for c in range(2)], [isbn(3), isbn(4)])
+        for i in (1, 2, 5):
+            row = self.layout(nb(i).isbn)
+            self.assertEqual((row.read_status, row.acquired_via, row.provisional), ("unread", "recommendation", False))
+            self.assertIsNotNone(row.recommendation_id)
+        self.assertEqual(self.mocks[2].call_count, 3)            # 今のアプリのグラフに写す
+        self.mocks[4].assert_called()                            # 並びをすぐ写す（_sync_chain_from_db）
+        self.assertEqual(recs[0]["basis_isbns"], [isbn(1)])      # ツタを伸ばす元の本
+        self.assertEqual(self.c.get("/recommendations/progress/none").json(), {})
+        # 理由のカード用: 本棚にある推薦の本の理由
+        shelf = self.c.get("/recommendations/pending").json()["recommendations"]
+        self.assertEqual({p["id"] for p in shelf}, {r["id"] for r in recs})
+        self.assertTrue(all(p["reason_text"] and p["link_type"] == "bibliographic" and p["layout_id"] for p in shelf))
+        self.assertEqual({p["anchor_isbn"] for p in shelf}, {isbn(1), isbn(2)})
+        # 反応の API はない
+        self.post(f"/recommendations/{recs[0]['id']}/accept", status=404)
+        self.post(f"/recommendations/{recs[0]['id']}/reject", status=404)
+        # 次の対話の問いの候補は作らない
+        self.assertEqual(self.q("MATCH (q:QuestionCue) RETURN count(q) AS n")[0]["n"], 0)
 
-    def test_accept_reject_and_exclusion(self):
-        recs = self.post("/recommendations/generate")["recommendations"]
-        r1, r2, r3 = (r["id"] for r in recs)
-
-        self.post(f"/recommendations/{r1}/accept")
-        self.assertEqual(self.response(r1), "accepted")
-        prov = {v[0]: v[1] for v in self.rows().values()}
-        self.assertFalse(prov[nb(1).isbn])                       # 所持扱い（仮置きの印が外れる）
+    def test_full_row_gets_one_more_slot(self):
+        """行に空きがなければ1行の冊数を1つ増やす。ほかの段の本は動かない。"""
+        from utils.shelf_utils import ShelfService
         db = self.Session()
-        row = db.query(ShelfLayout).filter(ShelfLayout.isbn == nb(1).isbn).one()
-        self.assertEqual((row.read_status, row.acquired_via), ("unread", "recommendation"))   # 推薦から入れた本は読んでない
+        ShelfService().set_grid_cols(db, USER, "present", 2)   # 1行2冊: 1行目 本1・本2 で満杯
+        db.commit()
         db.close()
-        self.mocks[2].assert_called_once()                       # 今のアプリのグラフにも加える
-        cue = self.q("MATCH (q:QuestionCue) RETURN q.kind AS kind, q.source AS source, q.isbns AS isbns")[0]
-        self.assertEqual((cue["kind"], cue["source"], cue["isbns"]), ("placement", "accepted", [isbn(1), nb(1).isbn]))
-        self.post(f"/recommendations/{r1}/accept", status=409)  # 2回は答えられない
+        self.post("/recommendations/generate")
+        rows = self.rows()
+        self.assertEqual([rows[(0, c)][0] for c in range(5)],
+                         [isbn(1), nb(1).isbn, nb(2).isbn, isbn(2), nb(5).isbn])
+        self.assertEqual([rows[(1, c)][0] for c in range(2)], [isbn(3), isbn(4)])
+        self.assertEqual(sorted(k for k in rows if k[0] == 1), [(1, 0), (1, 1)])
+        db = self.Session()
+        self.assertEqual(ShelfService().grid_cols(db, USER, "present"), 5)
+        db.close()
 
-        self.post(f"/recommendations/{r2}/reject")
-        self.assertEqual(self.response(r2), "rejected")
-        self.assertNotIn(nb(2).isbn, [v[0] for v in self.rows().values()])
-
-        # 断った推薦の経路（本1 → 件名「職業」）は、次から得点が下がる
-        self.assertEqual(self.repo.recommend_exclusions(USER)["rejected_paths"], [f"{isbn(1)}|Subject:s-work"])
-
-        # 次の推薦: 断った本（2）・仮置き中の本（5）は出ない。所持にした本（1）も出ない
-        self.repo.add_ownership(USER, nb(1).isbn, since=at(70))
-        self.llm.outputs = [{"recommendations": [self.good(i) for i in (1, 2, 3, 4, 5)]}]
+    def test_next_recommendation_skips_placed_books(self):
+        self.post("/recommendations/generate")
+        self.llm.outputs = [{"recommendations": [self.good(i) for i in (1, 2, 3, 4)]}]
         again = self.post("/recommendations/generate")["recommendations"]
         self.assertEqual([r["isbn"] for r in again], [nb(3).isbn, nb(4).isbn])
         offered = {c["book_id"] for c in self.llm.calls[-1]["candidates"]}
         self.assertEqual(offered, {nb(3).isbn, nb(4).isbn})
-        self.assertEqual(self.response(r3), None)
 
-    def test_moved_provisional_is_not_owned_until_accepted(self):
-        """ドラッグしただけの仮置きの本は本棚の本にならない。置いた場所を記録し、棚に加えたら新しい並びを問いにする。"""
-        recs = self.post("/recommendations/generate")["recommendations"]
-        r2 = recs[1]   # 列2 に置かれた候補2
-        db = self.Session()
-        try:
-            layout = [mock.Mock(id=r.id, shelf_index=r.shelf_index, order_index=r.order_index)
-                      for r in db.query(ShelfLayout).all()]
-            moving = next(p for p in layout if p.id == r2["layout_id"])
-            moving.shelf_index, moving.order_index = 1, 2      # 2行目の 本3・本4 の右へ
-            # ドラッグしていない本は動いても「別の場所に置いた」にはならない
-            self.assertEqual(api.record_moved_provisional(db, USER, layout, []), [])
-            got = api.record_moved_provisional(db, USER, layout, [nb(2).isbn])
-            # 並べ替えの保存（sync-layout）と同じに、位置を書き換える
-            row = db.query(ShelfLayout).filter(ShelfLayout.id == r2["layout_id"]).one()
-            row.shelf_index, row.order_index = 1, 2
-            db.commit()
-        finally:
-            db.close()
-        self.assertEqual(got, [r2["id"]])
-        rec = self.repo.get_recommendation(r2["id"])
-        self.assertIsNone(rec["response"])                         # まだ答えていない
-        self.assertEqual(rec["moved_neighbors"], [isbn(4)])         # 左隣は 本4、右隣はない
-        self.assertTrue(self.rows()[(1, 2)][1])                     # 仮置きのまま
-        self.assertEqual(self.q("MATCH (q:QuestionCue) RETURN count(q) AS n")[0]["n"], 0)
-        self.mocks[2].assert_not_called()                           # 今のアプリのグラフにも加えない
-        pending = {p["id"]: p for p in self.c.get("/recommendations/pending").json()["recommendations"]}
-        self.assertIsNotNone(pending[r2["id"]]["moved_at"])         # 画面はもう一度カードを出す
-
-        self.post(f"/recommendations/{r2['id']}/accept")
-        self.assertEqual(self.response(r2["id"]), "accepted")
-        self.assertFalse(self.rows()[(1, 2)][1])
-        cue = self.q("MATCH (q:QuestionCue) RETURN q.kind AS kind, q.source AS source, q.isbns AS isbns")[0]
-        self.assertEqual((cue["kind"], cue["source"], cue["isbns"]), ("placement", "moved", [isbn(4), nb(2).isbn]))
-
-    def test_take_question_cue_oldest_first_and_once(self):
+    def test_take_question_cue_only_read_completed(self):
         self.repo.create_question_cue(USER, "placement", [isbn(1), isbn(2)], source="accepted", at=at(1))
-        self.repo.create_question_cue(USER, "placement", [isbn(3), isbn(5)], source="moved", at=at(2))   # 本5 は所持していない
-        self.repo.create_question_cue(USER, "moved", [isbn(3), isbn(4)], at=at(3))   # 古い形の記録
-        first = self.repo.take_question_cue(USER, "S2")
-        self.assertEqual((first["kind"], first["source"], first["isbns"]), ("placement", "accepted", [isbn(1), isbn(2)]))
-        old = self.repo.take_question_cue(USER, "S3")
-        self.assertEqual((old["kind"], old["source"], old["isbns"]), ("placement", "moved", [isbn(3), isbn(4)]))
-        self.assertIsNone(self.repo.take_question_cue(USER, "S4"))
+        self.repo.create_question_cue(USER, "moved", [isbn(3), isbn(4)], at=at(2))   # 前の版の記録
+        self.repo.create_question_cue(USER, "read_completed", [isbn(5)], at=at(3))    # 本5 は所持していない
+        self.repo.create_question_cue(USER, "read_completed", [isbn(3)], at=at(4))
+        got = self.repo.take_question_cue(USER, "S2")
+        self.assertEqual((got["kind"], got["isbns"]), ("read_completed", [isbn(3)]))
+        self.assertIsNone(self.repo.take_question_cue(USER, "S3"))
 
     def test_errors(self):
-        self.post("/recommendations/no-such-id/accept", status=404)
         # 根拠のある推薦がひとつもなければ、何も置かない
         self.llm.outputs = [{"recommendations": [dict(self.good(1), grounding_relation_ids=["x"])]}]
         self.assertEqual(self.post("/recommendations/generate")["recommendations"], [])
-        self.assertTrue(all(not v[1] for v in self.rows().values()))
+        self.assertEqual(len(self.rows()), 4)
 
     # ---- 研究者用: 推薦の記録
     def get(self, path, status=200):

@@ -37,7 +37,7 @@ const SKIPPED = {
   enough_without_ndc: "探していない（著者・件名で足りた）",
 };
 const DROPPED = {
-  owned: "所持したことがある", rejected: "「いらない」と答えた", pending: "仮置き中",
+  owned: "所持したことがある", rejected: "「いらない」と答えた", pending: "推薦した本（答えを待つ）",
   same_title_as_owned: "手持ちと同じ書名", lacks_node: "その書誌ノード・言葉を持っていない（訳者など）",
   author_cap: "同じ著者の上限を超えた",
   over_keep_per_node: "1つのノードで残す冊数を超えた（古い本）",
@@ -110,7 +110,7 @@ export default function RecommendationTrace() {
       "",
       "・今の本棚の並びを、実験の最初の配置として記録し直します（それまでの並びは履歴として残ります）",
       "・これまでの意味づけ・対話・推薦は練習として扱い、対話の材料・推薦・この画面の一覧には使いません",
-      "・本棚の仮置きの本（まだ答えていない推薦）は外します",
+      "・前の版の仮置きの本が本棚に残っていれば外します",
       "",
       "何も削除しません。もう一度押すと、その時刻から始め直します。始めますか？",
     ].join("\n"));
@@ -223,7 +223,7 @@ function RunView({ run, focusRec }) {
     { name: "A 候補", main: `${(t.found ?? 0) - (t.merged_same_title ?? 0)} 冊`, note: `NDL で ${hits} 件 → 除いた ${dropped} 件・同じ書名をまとめた ${t.merged_same_title ?? 0} 件` },
     { name: "B 得点", main: `上位 ${ranked.length} 冊`, note: `score = ${settings.w1}×強さ + ${settings.w2}×近さ − ${settings.w3}×重複` },
     { name: "C LLM", main: `提案 ${proposals.length} 件`, note: `${rounds.length} 回たずねた・捨てた ${proposals.filter(p => p.result === "discarded").length} 件` },
-    { name: "D 仮置き", main: `${run.recommendations.length} 冊`, note: "検証を通った推薦だけ" },
+    { name: "D 配置", main: `${run.recommendations.length} 冊`, note: "検証を通った推薦だけ" },
   ];
 
   return (
@@ -263,11 +263,11 @@ function RunView({ run, focusRec }) {
                 <span style={s.recTitle}>『{r.title}』</span>
                 <span style={s.muted}>{c?.authors?.join("、")}</span>
                 <span style={{ ...s.badge, background: r.response ? "#6b5a3e" : "#b5a98a" }}>
-                  {r.response ? RESPONSE[r.response] || r.response : "まだ答えていない（仮置き中）"}
+                  {r.response ? RESPONSE[r.response] || r.response : "配置した"}
                 </span>
               </div>
               <div style={s.reason}><Highlight text={r.reason_text} quote={r.quoted_text} /></div>
-              <div style={s.label}>起点: 『{labels[`Book:${r.anchor_isbn}`] || r.anchor_isbn}』の右隣に仮置き</div>
+              <div style={s.label}>起点: 『{labels[`Book:${r.anchor_isbn}`] || r.anchor_isbn}』の右隣に配置</div>
               {path && <><div style={s.label}>経路</div><PathChain path={path} labels={labels} meanings={meanings} grounding={r.grounding} /></>}
               <div style={s.label}>根拠にした関係（LLM が示し、サーバーが検証した）</div>
               {r.grounding.map(g => <Grounding key={g} id={g} meaning={meanings[g]} quote={r.quoted_text} />)}

@@ -859,10 +859,12 @@ class KnowledgeGraphRepository:
         return rows[0]["uid"] if rows else None
 
     def shelf_books(self, user_id: str) -> list[dict]:
-        """所持中の本と今の段・位置（並んでいなければ空）: isbn・title・tier・position・read_status。"""
+        """所持中の本と今の段・位置（並んでいなければ空）: isbn・title・tier・position・read_status。
+        推薦で入ってまだ読んでいない本（眠っている本）は含めない。読み終えるまでは、対話・意味づけの
+        材料にしない（docs/system_definition.md 第4部 改訂版 4.5）。"""
         return self._run(
             """
-            MATCH (u:User {id: $uid})-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL
+            MATCH (u:User {id: $uid})-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL AND NOT (o.acquired_via = 'recommendation' AND coalesce(o.read_status, 'read') = 'unread')
             OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
             RETURN DISTINCT b.isbn AS isbn, b.title AS title, p.tier AS tier, p.position AS position,
                    coalesce(o.read_status, 'read') AS read_status
@@ -995,7 +997,7 @@ class KnowledgeGraphRepository:
                              RETURN DISTINCT n.isbn } AS neighbors,
                    COLLECT { MATCH (m)-[e:EXTENSION_PROPOSED]->(b:Book)
                              RETURN {isbn: b.isbn, round: e.round, result: e.result, score: e.score} } AS proposed,
-                   COLLECT { MATCH (u)-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL
+                   COLLECT { MATCH (u)-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL AND NOT (o.acquired_via = 'recommendation' AND coalesce(o.read_status, 'read') = 'unread')
                              OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
                              RETURN {isbn: b.isbn, title: b.title, tier: p.tier,
                                      themes: COLLECT {
@@ -1278,6 +1280,35 @@ class KnowledgeGraphRepository:
             ORDER BY created_at DESC, rank
             """,
             {"uid": user_id}, read=True,
+        )
+
+    def dormant_isbns(self, user_id: str) -> list[str]:
+        """推薦で入ってまだ読んでいない本（眠っている本）。読み終えるまで、対話・意味づけ・拡張の提案の
+        材料にしない（第4部 改訂版 4.5）。読了状態は本棚（SQLite）から OWNS に写したもの。"""
+        rows = self._run(
+            """
+            MATCH (:User {id: $uid})-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL AND (o.acquired_via = 'recommendation' AND coalesce(o.read_status, 'read') = 'unread')
+            RETURN DISTINCT b.isbn AS isbn ORDER BY isbn
+            """,
+            {"uid": user_id}, read=True,
+        )
+        return [r["isbn"] for r in rows]
+
+    def recommendations_by_ids(self, user_id: str, ids: list[str]) -> list[dict]:
+        """推薦（理由のカード用）: id・isbn・title・reason_text・quoted_text・anchor_isbn・grounding・
+        link_type・evidence_text・description・created_at。その利用者の推薦だけ。"""
+        return self._run(
+            """
+            MATCH (:User {id: $uid})<-[:FOR_USER]-(r:Recommendation)-[:RECOMMENDS]->(b:Book)
+            WHERE r.id IN $ids
+            RETURN r.id AS id, b.isbn AS isbn, b.title AS title, r.reason_text AS reason_text,
+                   r.quoted_text AS quoted_text, r.rank AS rank, r.created_at AS created_at,
+                   head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
+                   coalesce(r.grounding_relation_ids, []) AS grounding,
+                   r.link_type AS link_type, r.evidence_text AS evidence_text, b.description AS description
+            ORDER BY created_at DESC, rank
+            """,
+            {"uid": user_id, "ids": list(ids)}, read=True,
         )
 
     def get_recommendation(self, recommendation_id: str) -> dict | None:
@@ -1651,11 +1682,12 @@ class KnowledgeGraphRepository:
 
     def take_question_cue(self, user_id: str, session_id: str | None = None, *,
                           at: datetime | None = None) -> dict | None:
-        """まだ使っていない問いの候補のうち、いちばん古いものを1つ取り出し、使った印（used_at）を付ける。
-        対象の本がもう所持されていなければ飛ばす。"""
+        """まだ使っていない問いの候補（read_completed）のうち、いちばん古いものを1つ取り出し、使った印（used_at）を付ける。
+        対象の本がもう所持されていなければ飛ばす。前の版の placement・accepted・moved の候補は使わない。"""
         rows = self._run(
             """
             MATCH (u:User {id: $uid})<-[:FOR_USER]-(q:QuestionCue) WHERE q.used_at IS NULL
+              AND q.kind = 'read_completed'   // 推薦の並びについての問い（placement）は使わない（第4部 改訂版 4.5）
               AND all(i IN q.isbns WHERE EXISTS { MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL })
             WITH q ORDER BY CASE q.kind WHEN 'read_completed' THEN 0 ELSE 1 END, q.created_at LIMIT 1
             SET q.used_at = $at, q.used_in = $sid

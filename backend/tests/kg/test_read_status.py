@@ -4,6 +4,7 @@
 - 読んでない本についての意味づけは expectation になり、推薦の起点にならない
 - 読んでない → 読んだ で、次の対話の問いの候補 read_completed ができ、ほかの候補より先に取り出される
 - 推薦から入れた本は unread・recommendation で入る
+- 推薦から入れてまだ読んでいない本（眠っている本）は、読み終えるまで対話・意味づけ・拡張の提案の材料にしない（4.5）
 """
 from unittest import mock
 
@@ -113,10 +114,7 @@ class ReadStatusTest(RecommenderTestBase):
             self.assertEqual(cue["kind"], "read_completed")                     # 読み終えた本を先に
             self.assertIn("『本1』を読み終えました", cue["note"])
             self.assertIn("転職のヒントになりそう", cue["note"])                   # 読む前の期待と比べる
-            books[3]["unread"] = True                                             # 推薦から入れた本（読んでない）
-            nxt = dialogue._question_cue(USER, books, ids)
-            self.assertEqual((nxt["kind"], nxt["source"]), ("placement", "accepted"))
-            self.assertIn("B4 はまだ読んでいない本なので", nxt["note"])                # 期待をたずねる
+            self.assertIsNone(dialogue._question_cue(USER, books, ids))         # 推薦の並びについては問わない
         self.assertEqual([m["text"] for m in self.repo.expectation_meanings(USER, isbn(1))], ["転職のヒントになりそう"])
 
     def test_sync_writes_states(self):
@@ -125,3 +123,28 @@ class ReadStatusTest(RecommenderTestBase):
         self.db.commit()
         sync_participant(USER, self.db, repo=self.repo, fetcher=lambda i: None)
         self.assertEqual(self.owns(4)["s"], "unread")
+
+    def test_dormant_books_are_not_material_until_read(self):
+        """推薦で入って未読の本は、読み終えるまで対話・意味づけ・拡張の提案の材料にしない。"""
+        rs.set_status(self.db, USER, self.rows(3), rs.UNREAD, acquired_via=rs.RECOMMENDATION)
+        rs.set_status(self.db, USER, self.rows(4), rs.UNREAD)                     # 自分で置いた未読の本
+        self.assertEqual(rs.dormant_isbns(self.db, USER), {isbn(3)})
+        self.assertEqual(self.repo.dormant_isbns(USER), [isbn(3)])
+        shelf = {b["isbn"] for b in self.repo.shelf_books(USER)}                  # 意味づけの抽出が使う本
+        self.assertNotIn(isbn(3), shelf)
+        self.assertIn(isbn(4), shelf)                                             # 自分で置いた未読の本は材料にする
+        m = self.evoc(1)
+        owned = {b["isbn"] for b in self.repo.extension_context(m.id)["owned"]}   # 拡張の提案の候補
+        self.assertNotIn(isbn(3), owned)
+        # 対話の本の一覧と、前回からの変化からも外す
+        books = [{"isbn": isbn(n), "title": f"本{n}"} for n in (1, 2, 3, 4)]
+        with mock.patch.object(dialogue.store, "get_shelf_books", return_value=books),              mock.patch.object(dialogue, "_dormant", return_value={isbn(3)}):
+            self.assertEqual([b["isbn"] for b in dialogue._active_books(USER)], [isbn(1), isbn(2), isbn(4)])
+        changes = dialogue._without_dormant({"added_isbns": [isbn(3), isbn(4)], "moved": [{"isbn": isbn(3)}],
+                                             "recommended": {isbn(3): "x"}}, {isbn(3)})
+        self.assertEqual((changes["added_isbns"], changes["moved"], changes["recommended"]), ([isbn(4)], [], {}))
+        # 読み終えたら材料に戻り、読み終えた本の問いが出る
+        rs.set_status(self.db, USER, self.rows(3), rs.READ)
+        self.assertEqual(rs.dormant_isbns(self.db, USER), set())
+        self.assertIn(isbn(3), {b["isbn"] for b in self.repo.shelf_books(USER)})
+        self.assertEqual(self.repo.take_question_cue(USER)["isbns"], [isbn(3)])

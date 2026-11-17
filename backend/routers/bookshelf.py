@@ -182,7 +182,8 @@ def fetch_bookshelf(
     possessed_since_map: dict[str, str | None] = {}
     # 意味づけからのおすすめで加わった本（routers/recommend.py）。本棚では別の見た目で描く
     recommended_map: dict[str, str] = {}
-    # 前回の対話より後に加わった本（画面で「新」の印を付ける）。次の対話が始まると消える。
+    # 終わった対話のうち最後に始まったものより後に加わった本（画面で「新」の印を付ける）。
+    # 次の対話が終わると消える（推薦で配置した本も同じ。docs/system_definition.md 第4部 改訂版 4.5）。
     # 対話をまだしていないうちは、それまでの追加は整理なので印を付けない（対話のきっかけと同じ決まり）。
     new_isbns: set[str] = set()
     # まだ読んでいない本（graph/main_kg/reading.py。おすすめの根拠にしない）
@@ -196,7 +197,7 @@ def fetch_bookshelf(
                 f"""
                 MATCH (b:Book) WHERE b.isbn IN $isbns
                 OPTIONAL MATCH (:Participant {{participantId: $pid}})-[own:OWNS]->(b)
-                OPTIONAL MATCH (s:DialogueSession {{participantId: $pid}})
+                OPTIONAL MATCH (s:DialogueSession {{participantId: $pid}}) WHERE s.endedAt IS NOT NULL
                 WITH b, own, max(s.startedAt) AS since
                 RETURN b.isbn AS isbn, b.title AS title, toString(own.possessedSince) AS possessed_since,
                        own.addedBy AS added_by, own.recommendedFor AS recommended_for,
@@ -312,13 +313,6 @@ async def sync_layout(
     period: str = Depends(_period_param),
 ):
     try:
-        # 推薦の仮置きの本が動かされたら「別の場所に置いた」として場所を記録する（routers/recommendations.py）。
-        # 本棚の本にはしない（画面がもう一度カードを出し、「棚に加える／いらない」を選んでもらう）。
-        # 動いたかを確かめるため、位置を書き換える前に呼ぶ
-        moved_recs = []
-        if period == PRESENT:
-            from routers.recommendations import record_moved_provisional
-            moved_recs = record_moved_provisional(db, participant_id, body.layout, body.moved_isbns)
         for pos in body.layout:
             # idで1冊ごとに更新する（isbnだけだと、同じ本が2冊あるとき
             # どちらの行を更新すべきか特定できない）。
@@ -379,7 +373,7 @@ async def sync_layout(
             # 確定スキーマの知識グラフ（書誌・配置）へ写す（graph/kg/sync.py）
             background_tasks.add_task(kg_sync_in_background, participant_id)
 
-        return {"status": "success", "moved_recommendations": moved_recs}
+        return {"status": "success"}
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -432,11 +426,9 @@ def remove_book_from_shelf(
     if not layout:
         raise HTTPException(status_code=404, detail="本が見つかりません")
     isbn = layout.isbn
+    # 前の版の推薦の仮置きの行（持ち主の本ではないので、知識グラフは触らない）。
+    # 今の推薦は配置した時点で持ち主の本なので、外してもふつうの本と同じに扱う
     provisional = bool(layout.provisional)
-    if provisional:
-        # 推薦の仮置きの本: 「いらない」と同じに扱う（持ち主の本ではないので、知識グラフは触らない）
-        from routers.recommendations import reject_removed_provisional
-        reject_removed_provisional(participant_id, layout)
     db.delete(layout)
     db.commit()
     if period != PRESENT or provisional:

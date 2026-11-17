@@ -616,7 +616,7 @@ def _plan_row_insert(slots: list, anchor, side: str, new) -> list | None:
 
 def _insert_into_grid(
     db: Session, participant_id: str, book: RegisteredBook, anchor_isbn: str | None, side: str,
-    _widened: bool = False,
+    _widened: bool = False, widen_first: bool = False,
 ) -> tuple[ShelfLayout, bool]:
     """グリッド版。基準の本の左か右に置き、本棚の「グループ」（空きマスで区切られた本のひと続き）を崩さない。
 
@@ -624,6 +624,8 @@ def _insert_into_grid(
          （_plan_row_insert）。ほかのグループの本は入れ替わらず、グループの間の空きも残る
       2. 行に余りがなければ、基準の本のグループを新しい本ごと、すぐ下に足した行へ移す
       3. グループが1行いっぱいなら、1行の冊数を1つ増やしてから 1 をやり直す
+    widen_first=True（推薦の配置。docs/system_definition.md 第4部 改訂版 4.5）のときは 2 をとばし、
+    行に空きがなければ1行の冊数を1つ増やして（1枠足して）1 をやり直す。ほかの段の本は動かない。
     戻り値は (置いた行, 基準の本の隣に置けたか)。"""
     service = ShelfService()
     service.normalize_grid(db, participant_id, PRESENT)
@@ -674,6 +676,12 @@ def _insert_into_grid(
                 place(r, row, c)
         return finish(True)
 
+    # 推薦の配置: 行に空きがなければ1枠足す（ほかの段に影響を与えない）
+    if widen_first and cols < GRID_MAX_COLS:
+        service.set_grid_cols(db, participant_id, PRESENT, cols + 1)
+        db.flush()
+        return _insert_into_grid(db, participant_id, book, anchor_isbn, side, widen_first=True)
+
     # 基準の本のグループ（空きマスを挟まずに並んだひと続き）
     a = anchor.order_index
     start = a
@@ -712,12 +720,13 @@ def _insert_into_grid(
 
 def _insert_into_shelf(
     db: Session, participant_id: str, book: RegisteredBook, anchor_isbn: str | None, side: str,
+    widen_first: bool = False,
 ) -> tuple[ShelfLayout, bool]:
     """基準の本の左か右に差し込む。本棚の幅は固定なので、段に収まらなくなったら
     右端からあふれた本を、すぐ下の段の左端へ移す（収まらなければすぐ下に段を足す）。
     戻り値は (置いた行, 基準の本と同じ段に置けたか)。"""
     if SHELF_MODE == "grid":
-        return _insert_into_grid(db, participant_id, book, anchor_isbn, side)
+        return _insert_into_grid(db, participant_id, book, anchor_isbn, side, widen_first=widen_first)
     rows = (
         db.query(ShelfLayout)
         .filter(ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT)

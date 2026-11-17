@@ -682,6 +682,35 @@ class StartRequest(BaseModel):
     prompt: StartPrompt | None = None
 
 
+def _active_books(participant_id: str) -> list[dict]:
+    """対話の材料にする本棚の本。推薦で入ってまだ読んでいない本（眠っている本）は、読み終えるまで
+    対話の材料にしない（話題にしない・問わない。docs/system_definition.md 第4部 改訂版 4.5）。"""
+    books = _neo4j_guard(store.get_shelf_books, participant_id)
+    dormant = _dormant(participant_id)
+    return [b for b in books if b["isbn"] not in dormant]
+
+
+def _dormant(participant_id: str) -> set[str]:
+    import read_status as rs
+    from database import SessionLocal
+    db = SessionLocal()
+    try:
+        return rs.dormant_isbns(db, participant_id)
+    except Exception as e:  # noqa: BLE001 - 読めなければ、すべての本を材料にする
+        logger.warning("眠っている本を読めませんでした %s: %s", participant_id, e)
+        return set()
+    finally:
+        db.close()
+
+
+def _without_dormant(changes: dict, dormant: set[str]) -> dict:
+    """前回の対話からの変化から、眠っている本を除く（加えた・動かした本として話題にしない）。"""
+    return {**changes,
+            "added_isbns": [i for i in changes.get("added_isbns", []) if i not in dormant],
+            "moved": [m for m in changes.get("moved", []) if m.get("isbn") not in dormant],
+            "recommended": {k: v for k, v in (changes.get("recommended") or {}).items() if k not in dormant}}
+
+
 def _kg_guard(fn, *args, **kwargs):
     """確定スキーマの知識グラフへの書き込み。失敗しても対話は止めず、記録だけ残す。"""
     if not kg_sync_enabled():
@@ -726,10 +755,11 @@ def start_dialogue(
     body = body or StartRequest()
     if _LLM_MODE == "off":
         raise HTTPException(status_code=503, detail=OFF_MESSAGE)
-    books = _neo4j_guard(store.get_shelf_books, participant_id)
+    books = _active_books(participant_id)
     if not books:
         raise HTTPException(status_code=400, detail="本棚に本がありません。「本を探す」から本を加えてください。")
-    changes = _neo4j_guard(store.get_changes_since_last_dialogue, participant_id)
+    changes = _without_dormant(_neo4j_guard(store.get_changes_since_last_dialogue, participant_id),
+                               _dormant(participant_id))
 
     recent = _neo4j_guard(store.get_recent_dialogues, participant_id, RECENT_DIALOGUES)
 
@@ -788,7 +818,7 @@ def start_dialogue(
 
 
 def _question_cue(participant_id: str, books: list[dict], isbn_to_id: dict[str, str]) -> dict | None:
-    """まだ使っていない「次の問いの候補」を1つ取り出し、最初のひと言への指示にする。"""
+    """まだ使っていない「次の問いの候補」（読み終えた本 read_completed）を1つ取り出し、最初のひと言への指示にする。"""
     from routers.recommendations import _repo
     cue = _repo().take_question_cue(participant_id)
     if not cue:
@@ -805,23 +835,8 @@ def _question_cue(participant_id: str, books: list[dict], isbn_to_id: dict[str, 
                 "最初のひと言では、読み終えたことにふれ、読んでみてどうだったかをたずねてください"
                 + ("（読む前の期待と比べて）" if hopes else "") + f"。focus には {isbn_to_id[isbn]} を入れてください）")
         return {**cue, "note": note}
-    ids = [isbn_to_id[i] for i in cue["isbns"] if i in isbn_to_id]
-    if len(ids) < 2:
-        return None
-    titles = {b["isbn"]: _short_title(b.get("title") or "") for b in books}
-    names = "・".join(f"{isbn_to_id[i]}『{titles.get(i, '')}』" for i in cue["isbns"] if i in isbn_to_id)
-    # kind は placement（第4部 改訂版 4.6）。source: accepted（起点の隣のまま）/ moved（自分で選んだ場所）
-    source = cue.get("source") or cue["kind"]
-    why = ("持ち主が、おすすめの本を棚に加えました（最後の本がその本です）" if source == "accepted"
-           else "持ち主が、おすすめの本を自分で選んだ場所に置いて棚に加えました（真ん中の本がその本です）")
-    # 推薦から入れた本は「まだ読んでない」で棚に入る（4.0）。読んでいなければ、期待をたずねる
-    unread = [isbn_to_id[b["isbn"]] for b in books
-              if b["isbn"] in cue["isbns"] and b["isbn"] in isbn_to_id and b.get("unread")]
-    ask = (f"{'・'.join(unread)} はまだ読んでいない本なので、この並びに置いたのはどんな期待からかをたずねてください"
-           if unread else "持ち主にとってどんな関係かをたずねてください")
-    note = ("\n" + f"（{why}。最初のひと言では、この並び {names} について、"
-            f"{ask}。focus にはこれらの本を入れてください）")
-    return {**cue, "note": note}
+    # 推薦の並びについての問い（placement）は使わない（第4部 改訂版 4.5。take_question_cue も返さない）
+    return None
 
 
 def _deferred_extension(participant_id: str):
@@ -837,7 +852,7 @@ def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bo
     """会話の続きを LLM に書かせる。締めくくり（done）のときだけ、対話全体から
     まとめた意味づけの候補を保存して返す（会話の途中では候補を出さない）。"""
     # 会話の途中で並べ替えや意味づけが増えていることがあるので、本棚は毎回読み直す
-    books = _neo4j_guard(store.get_shelf_books, participant_id)
+    books = _active_books(participant_id)
     turns = _neo4j_guard(store.get_turns, participant_id, session_id)
     session_moves = _neo4j_guard(store.get_session_moves, participant_id, session_id)
     accepted = _neo4j_guard(store.get_accepted_meanings, participant_id, session_id)

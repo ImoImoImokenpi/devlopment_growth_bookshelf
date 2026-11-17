@@ -420,23 +420,13 @@ LLM の出力が JSON として読めないときは1回出し直させ、それ
 通った推薦は、候補の本を書誌層に取り込んでから `save_recommendation` で記録する（GROUNDED_IN は根拠にした Meaning、VIA は経路の書誌ノード、ANCHORED_AT は起点の本）。
 `save_recommendation` は、根拠の Meaning がない推薦を baseline の利用者のときだけ受け付ける。
 
-## 4.5 段階D 仮置き
+## 4.5 段階D 配置
 
-- 推薦した本を、起点の本の**右隣**に置く（グリッドの本棚の挿入の決まり。行のグループを崩さない）。1位が起点のすぐ右に来る
-- 本棚（SQLite の shelflayout）の `provisional = 1`・`recommendation_id` の行。画面では半透明・点線の枠・「仮置き」の札で描く
-- 仮置きの本は持ち主の本ではないので、知識グラフ（今のグラフ・確定スキーマ）・対話の材料・評価の並び・本棚の冊数には含めない
-- 仮置きの本を選ぶと、理由のカードが出る（理由・起点の本・3つの操作）
-
-## 4.6 段階E 反応（評価は質問紙で別にとるので、画面では聞かない）
-
-| 操作 | すること | Recommendation.response | 次の問いの候補 |
-|---|---|---|---|
-| 棚に加える | 仮置きの印を外し、持ち主の本にする（今のグラフ・確定スキーマにも写す） | accepted | 起点の本と、この本の組 |
-| いらない | 本棚から外す。次からの推薦に出さない | rejected | なし |
-| 別の場所に置く | カードを閉じ、置きたい場所へドラッグしてもらう。並べ替えの保存のときに、持ち主がドラッグして位置が変わった仮置きの本を持ち主の本にする | moved | 新しい場所の左隣・この本・右隣 |
-
-本棚の「外す」で仮置きの本を外したときも「いらない」と同じに扱う。
-次の対話を始めるとき（持ち主が本や問いを選んで始めたときを除く）、まだ使っていない次の問いの候補をいちばん古いものから1つ取り出し、最初のひと言でその並びについてたずねるよう LLM に伝える（`take_question_cue`。対象の本をもう持っていなければ飛ばす）。
+- 推薦した本を、起点となった本の**右となり**に置く。
+- 本の追加の際に、その棚の収納可能な最大値を超えた場合は、１枠追加する。ほかの段に影響を与えないため。
+- 配置した本は知識グラフ（今のグラフ・確定スキーマ）に即座に反映させる。未読状態のステータスは持たせる
+- 新のバッチをつけておく
+- 本を選ぶと、理由のカードが出る（理由・起点の本・3つの操作）
 
 ## 4.7 いつ推薦するか
 
@@ -448,10 +438,9 @@ LLM の出力が JSON として読めないときは1回出し直させ、それ
 | メソッド | パス | すること |
 |---|---|---|
 | POST | `/recommendations/generate` | 段階A〜C で推薦を作り、仮置きする。起点がなければ 404（「推薦の起点になる、確かめた意味づけがまだありません」） |
-| GET | `/recommendations/pending` | 仮置き中の推薦（理由・起点の本・本棚の行 id） |
-| POST | `/recommendations/{id}/accept` | 棚に加える |
-| POST | `/recommendations/{id}/reject` | いらない |
-| （`/bookshelf/sync-layout`） | | 仮置きの本をドラッグして保存すると moved として棚に加える。応答の `moved_recommendations` |
+| GET | `/recommendations/pending` | 推薦（理由・起点の本・本棚の行 id） |
+| POST | `/recommendations/{id}` | 棚に加える |
+
 
 | GET | `/recommendations/runs?user_id=` ・ `/runs/users` ・ `/runs/{run_id}` ・ `/{id}/run` | 研究者用: 推薦の記録（4.9） |
 
@@ -502,6 +491,8 @@ LLM の出力が JSON として読めないときは1回出し直させ、それ
 > - 意味づけの**中身**から候補を探す経路を足す。意味づけを、起点の本を選ぶためだけに使わない（4.1・4.2）
 > - つながりの経路は、2冊に**共通する**書誌ノードを条件にしない（4.1）
 > - 候補の**内容紹介**を取り、意味づけと内容が合うかを点数と検証に入れる。内容に触れる理由は、内容紹介の文で裏づける（4.3・4.4）
+> - **仮置きはしない**。推薦した本は起点の本の右隣にそのまま本棚の本として置き、知識グラフにすぐ写す。「未読」で入り、
+>   **読み終えるまでは対話・意味づけ・拡張の提案の材料にしない**（4.5）。棚に加える・いらない・別の場所に置く、の反応はなくした
 
 ## 4.0 読了状態
 
@@ -517,8 +508,8 @@ LLM の出力が JSON として読めないときは1回出し直させ、それ
 
 - OWNS は「この人の本棚にある」という意味で使う。実際に持っているかどうかは扱わない
 - 自分で置いた本の初期値は `read`。置くときのダイアログに「まだ読んでない」の切り替えを出す
-- 推薦から入れた本（4.6 の「棚に加える」）は、必ず `unread` で入る
-- 画面では、読んでない本に「未読」の小さな札を付ける。仮置き（点線・半透明）とは見た目を分ける。本を選んだときのメニューで「読んだ／まだ読んでない」を切り替えられる
+- 推薦で配置した本（4.5）は、必ず `unread`・`acquired_via = recommendation` で入る
+- 画面では、読んでない本に「未読」の小さな札を付ける。本を選んだときのメニューで「読んだ／まだ読んでない」を切り替えられる
 
 ### 意味づけの basis
 
@@ -530,6 +521,7 @@ LLM の出力が JSON として読めないときは1回出し直させ、それ
 ### 読んだに変わったとき
 
 - `unread` → `read` に変わったら、次の問いの候補に `read_completed`（その本）を入れる（4.6 の `take_question_cue` で使う）。
+  推薦で入った本は、ここで初めて対話の話題になる（4.5）
   問いかけ：「『○○』を読み終えたんですね。読む前は『（期待の意味づけの要約）』とのことでしたが、読んでみてどうでしたか？」
 - 答えから取り出した意味づけは `experience` として確かめる。期待の意味づけは、既存の「改める（revise）」の流れで、残すか、書き換えるか、取り下げるかを本人に選んでもらう
 - `read` → `unread` に戻したとき（誤操作など）は、その本を起点にしないだけにする。すでにある `experience` の意味づけは消さない
@@ -679,24 +671,33 @@ LLM の出力が JSON として読めないときは1回出し直させ、それ
 `link_type` と `evidence_text` も Recommendation に保存する。
 `save_recommendation` は、根拠の Meaning がない推薦を baseline の利用者のときだけ受け付ける。
 
-## 4.5 段階D 仮置き
+## 4.5 段階D 配置
+
+仮置きはしない。推薦した本は、配置した時点で持ち主の本棚の本になる。
 
 - 推薦した本を、起点の本の**右隣**に置く（グリッドの本棚の挿入の決まり。行のグループを崩さない）。1位が起点のすぐ右に来る
-- 本棚（SQLite の shelflayout）の `provisional = 1`・`recommendation_id` の行。画面では半透明・点線の枠・「仮置き」の札で描く
-- 仮置きの本は本棚の本ではないので、知識グラフ（今のグラフ・確定スキーマ）・対話の材料・評価の並び・本棚の冊数には含めない
-- 仮置きの本を選ぶと、理由のカードが出る（理由・起点の本・`link_type = content` のときは内容紹介の該当部分・3つの操作）
+- 起点の本の行に空きがなければ、1行の冊数を1つ増やして（1枠足して）置く。ほかの段の本は動かさない
+- 本棚（SQLite の shelflayout）の行は `recommendation_id` を持ち、`read_status = unread`・`acquired_via = recommendation` で入る（4.0。`read_status_log` にも残る）
+- 配置した本は、その場で知識グラフ（今のグラフ・確定スキーマ。所持・配置・読了状態）に写す
+- 画面では「新」の札を付ける。札は、次の対話が終わるまで出す（終わった対話のうち最後に始まったものより後に加わった本に付ける。推薦以外で加えた本も同じ）
+- 「新」の札が付いているあいだ、本を選ぶと理由のカードが出る（理由・起点の本・`link_type = content` のときは内容紹介の該当部分）。カードは理由を見るだけで、操作はない
+- **読み終える（`read` にする）までは、その本に反応しない**: 対話の本の一覧・前回からの変化（加えた本・動かした本）・意味づけの抽出・拡張の提案の候補に含めない。
+  推薦の並びについての次の問いも作らない。`read` になったら、読み終えた本の問い（`read_completed`、4.0）で初めて話題にする。
+  自分で置いた未読の本は、これまでどおり材料にし、期待をたずねる
 
-## 4.6 段階E 反応（評価は質問紙で別にとるので、画面では聞かない）
+## 4.6 段階E 反応
 
-| 操作 | すること | Recommendation.response | 次の問いの候補 |
-|---|---|---|---|
-| 棚に加える | 仮置きの印を外し、本棚の本にする。**`read_status = unread`・`acquired_via = recommendation`**。今のグラフ・確定スキーマにも写す | accepted | 起点の本と、この本の組（読んでない本なので、期待をたずねる問いになる） |
-| いらない | 本棚から外す。次からの推薦に出さない。その推薦の経路を `rejected_paths` に記録し、同じ経路（同じ起点と同じ書誌ノード・件名・検索語）の得点を次から `rejected_path_penalty`（0.5）倍にする | rejected | なし |
-| 別の場所に置く | カードを閉じ、置きたい場所へドラッグしてもらう。**ドラッグしただけでは本棚の本にしない**。置いたあと、もう一度カードを出して「棚に加える／いらない」を選んでもらう | moved（場所を記録）→ そのあと accepted か rejected | 棚に加えたら、新しい場所の左隣・この本・右隣 |
+画面では反応を聞かない（評価は質問紙で別にとる）。
 
-- 本棚の「外す」で仮置きの本を外したときも「いらない」と同じに扱う
-- 次の対話を始めるとき（持ち主が本や問いを選んで始めたときを除く）、まだ使っていない次の問いの候補をいちばん古いものから1つ取り出し、最初のひと言でその並びについてたずねるよう LLM に伝える（`take_question_cue`）。
-  候補の種類は `placement`（並びについて）と `read_completed`（読み終えた本について、4.0）。`read_completed` を先に取る。対象の本がもう本棚になければ飛ばす
+- 推薦で入った本をあとで本棚から外したときは、ふつうの本と同じに扱う（推薦への反応は記録しない。本棚にあったことのある本として、次からの推薦には出ない）
+- 次の対話を始めるとき（持ち主が本や問いを選んで始めたときを除く）、まだ使っていない次の問いの候補 `read_completed` をいちばん古いものから1つ取り出し、
+  最初のひと言で、読み終えた本について（読む前の期待と比べて）たずねるよう LLM に伝える（`take_question_cue`）。対象の本がもう本棚になければ飛ばす
+- 前の版の、いらない（`rejected`）の経路の得点を下げる仕組み（`rejected_paths`・`rejected_path_penalty`）は、記録が残っている分にだけ効く
+
+| メソッド | パス | すること |
+|---|---|---|
+| POST | `/recommendations/generate` | 段階A〜C で推薦を作り、起点の本の右隣に配置する（段階D）。起点がなければ 404 |
+| GET | `/recommendations/pending` | 本棚にある推薦の本の理由（理由・起点の本・link_type・evidence_text・本棚の行 id）。理由のカードに使う |
 
 ## 4.7 いつ推薦するか
 
@@ -732,8 +733,10 @@ LLM の出力が JSON として読めないときは1回出し直させ、それ
 | 関係 ID | 内容紹介は `DESCRIPTION:ISBN`。部分グラフでは ALIGNED_WITH・HAS_TERM・MATCHES を `confirmed: false`、書誌と内容紹介を `confirmed: null` で渡す |
 | 検証で落ちた記録 | `(:RecommendationRejection {condition, book_id, check, problem, run_id, created_at})-[:FOR_USER]->(:User)`。check は `not_candidate`・`anchor_not_origin`・`anchor_unread`・`no_grounding`・`relation_not_in_subgraph`・`no_confirmed_meaning`・`baseline_non_bib_relation`・`reason_too_long`・`pushy`・`reason_no_title`・`quote_missing`・`quote_too_short`・`quote_not_in_utterance`・`baseline_quote`・`bad_link_type`・`content_without_description`・`content_low_fit`・`evidence_not_in_description`・`bibliographic_without_bib_relation`・`author_overlap`・`anchor_over_limit` |
 | 「いらない」の経路 | `Recommendation.rejected_paths` に「起点のISBN\|候補の1つ手前のノード」を残し、`recommend_exclusions` が集める（実験開始より前の分は数えない） |
-| 別の場所に置く | ドラッグを保存すると `Recommendation.moved_at`・`moved_neighbors`（左隣・右隣）・`move_count` を記録し、response は空のまま。画面がカードを出し直し、「棚に加える」で accepted（問いの候補は今の場所の左隣・この本・右隣）、「いらない」で rejected |
-| 問いの候補 | `QuestionCue.kind` は `placement`（`source` が accepted か moved）と `read_completed`。前の版の kind accepted・moved は placement として読む |
+| 配置（4.5） | 仮置き・反応の API（accept・reject・別の場所に置く）はなくした。`Recommendation.response` は空のまま（実験の開始で `withdrawn_at` が付くが、本は本棚に残る）。前の版の仮置きの行（`provisional = 1`）は、知識グラフに写さず、実験の開始で外す |
+| 1枠足す | `routers/recommend.py` の `_insert_into_grid(widen_first=True)`。行に空きがなければ `grid_cols` を1つ増やしてやり直す（上限 `GRID_MAX_COLS`。上限なら前の決まりで下に行を足す） |
+| 眠っている本 | 推薦で入って未読の本。判定は本棚（SQLite）の読了状態（`read_status.dormant_isbns`）と、確定スキーマの OWNS（`repository.dormant_isbns`・`shelf_books`・`extension_context`）。同じ本を自分でも置いていれば眠っていない |
+| 問いの候補 | `take_question_cue` は `read_completed` だけを取り出す。前の版の placement・accepted・moved の候補は使わない |
 | 自動の推薦（4.7） | 確認の結果に `basis` を載せ、対話パネルは experience の確認だけを数える |
 | 先回りの検索 | 意味づけの件名・検索語を作り終えたあと、同じ裏の処理で `Recommender.prefetch` を呼ぶ（分類を除くノードを、推薦と同じ順に探して使い回しの結果に入れる） |
 | 評価の集計（4.8） | `python scripts/recommendation_metrics.py [--practice] [--json 出力]` |

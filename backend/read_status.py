@@ -67,6 +67,17 @@ def ownership_states(db: Session, participant_id: str) -> list[dict]:
     return out
 
 
+def is_dormant(state: dict | None) -> bool:
+    """推薦で入ってまだ読んでいない本（眠っている本）か。読み終えるまで、対話・意味づけ・拡張の提案の
+    材料にしない（docs/system_definition.md 第4部 改訂版 4.5）。同じ本を自分でも置いていれば眠っていない。"""
+    return bool(state) and state["read_status"] == UNREAD and state["acquired_via"] == RECOMMENDATION
+
+
+def dormant_isbns(db: Session, participant_id: str) -> set[str]:
+    """眠っている本の ISBN。"""
+    return {s["isbn"] for s in ownership_states(db, participant_id) if is_dormant(s)}
+
+
 def _mirror(db: Session, participant_id: str, isbn: str, before: dict | None) -> dict | None:
     """1冊の状態を、両方の知識グラフに写す。unread → read なら問いの候補を作る。"""
     after = aggregate(present_rows(db, participant_id, isbn))

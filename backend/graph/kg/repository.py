@@ -68,6 +68,7 @@ from .models import (
     SessionOut,
     ShelfStateIn,
     ShelfStateResult,
+    TargetClusterOut,
     Speaker,
     UtteranceOut,
     UtteranceType,
@@ -119,6 +120,7 @@ _CREATE_MEANING = """
         id: $mid, kind: $kind, reason_text: $reason_text, polarity: $polarity,
         confidence: $confidence, status: $status, valid_from: $valid_from, created_at: $at,
         quote_text: $quote_text, theme_label: $theme_label, theme_kind: $theme_kind, decided_at: $decided_at,
+        phase: $phase,
         basis: CASE WHEN any(i IN $isbns WHERE EXISTS {
                    MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL AND o.read_status = 'unread' })
                THEN 'expectation' ELSE 'experience' END
@@ -558,7 +560,7 @@ class KnowledgeGraphRepository:
 
     def add_utterance(self, session_id: str, speaker: Speaker | str, text: str, *,
                       utterance_id: str | None = None, created_at: datetime | None = None,
-                      type: UtteranceType | str = UtteranceType.SPEECH) -> UtteranceOut:
+                      type: UtteranceType | str = UtteranceType.SPEECH, cluster_id: str | None = None) -> UtteranceOut:
         """発話を足す。turn はその対話の中の順番（1から）。
         type: speech（話した内容）/ selection（選択肢を選んだ操作。選んだ文を text に入れる）/ edit（自由記述での修正）。
         selection と edit は持ち主の操作なので speaker は user にする。"""
@@ -570,16 +572,16 @@ class KnowledgeGraphRepository:
             MATCH (s:Session {id: $sid})
             WITH s, COUNT { (:Utterance)-[:SAID_IN]->(s) } AS n
             CREATE (x:Utterance {id: $id, speaker: $speaker, text: $text, turn: n + 1, created_at: $at,
-                                 type: $type})
+                                 type: $type, cluster_id: $cluster_id})
             CREATE (x)-[:SAID_IN]->(s)
             RETURN x{.*} AS x
             """,
             {"sid": session_id, "id": utterance_id or str(uuid.uuid4()), "speaker": Speaker(speaker).value,
-             "text": text, "at": _utc(created_at), "type": type},
+             "text": text, "at": _utc(created_at), "type": type, "cluster_id": cluster_id},
         )
         if not rows:
             raise NotFoundError(f"対話 {session_id!r} がありません")
-        return UtteranceOut(session_id=session_id, **rows[0]["x"])
+        return UtteranceOut(session_id=session_id, **{k: v for k, v in rows[0]["x"].items() if k != "cluster_id"})
 
     # ================================================================ 意味づけ
     @staticmethod
@@ -601,7 +603,7 @@ class KnowledgeGraphRepository:
         return {
             "mid": str(uuid.uuid4()), "kind": m.kind, "reason_text": m.reason_text, "polarity": m.polarity,
             "confidence": m.confidence, "status": status, "quote_text": m.quote_text,
-            "theme_label": (m.theme_label or "").strip() or None, "theme_kind": m.theme_kind,
+            "theme_label": (m.theme_label or "").strip() or None, "theme_kind": m.theme_kind, "phase": m.phase,
             "book_status": "confirmed" if status == MeaningStatus.CONFIRMED.value else "proposed",
             "decided_at": at if status == MeaningStatus.CONFIRMED.value else None,
             "valid_from": _utc(m.valid_from) if m.valid_from else at, "at": at,
@@ -842,12 +844,12 @@ class KnowledgeGraphRepository:
         )
 
     def session_utterances(self, session_id: str) -> list[dict]:
-        """対話の発話（順番どおり）: id・speaker・type・text・turn。"""
+        """対話の発話（順番どおり）: id・speaker・type・text・turn・cluster_id（第5部のまとまり）。"""
         return self._run(
             """
             MATCH (x:Utterance)-[:SAID_IN]->(:Session {id: $sid})
             RETURN x.id AS id, x.speaker AS speaker, coalesce(x.type, 'speech') AS type, x.text AS text,
-                   x.turn AS turn
+                   x.turn AS turn, x.cluster_id AS cluster_id
             ORDER BY x.turn
             """,
             {"sid": session_id}, read=True,
@@ -1111,6 +1113,26 @@ class KnowledgeGraphRepository:
         return self._meaning_out(row)
 
     # ================================================================ 問いの対象
+    def pair_explainability(self, pairs: list[tuple[str, str]], weights: QuestionWeights | None = None) -> list[float]:
+        """本の組ごとの「書誌情報で説明できる度合い」（同じ著者×author ＋ 同じ件名×subject ＋ 同じシリーズ×series）。
+        find_question_targets と同じ数え方（第5部 5.2 のまとまりの得点に使う）。"""
+        if not pairs:
+            return []
+        w = weights or self._weights or load_question_weights()
+        rows = self._run(
+            """
+            UNWIND range(0, size($pairs) - 1) AS k
+            MATCH (a:Book {isbn: $pairs[k][0]}), (b:Book {isbn: $pairs[k][1]})
+            RETURN k,
+                   COUNT { (a)-[:WRITTEN_BY]->(:Person)<-[:WRITTEN_BY]-(b) } * $wa
+                   + COUNT { (a)-[:HAS_SUBJECT]->(:Subject)<-[:HAS_SUBJECT]-(b) } * $ws
+                   + COUNT { (a)-[:PART_OF_SERIES]->(:Series)<-[:PART_OF_SERIES]-(b) } * $wr AS score
+            """,
+            {"pairs": [list(p) for p in pairs], "wa": w.author, "ws": w.subject, "wr": w.series}, read=True,
+        )
+        got = {r["k"]: float(r["score"]) for r in rows}
+        return [got.get(k, 0.0) for k in range(len(pairs))]
+
     def find_question_targets(self, user_id: str, limit: int = 3,
                               weights: QuestionWeights | None = None) -> list[QuestionTarget]:
         """今隣り合っている組（どちらも所持中）のうち、確認済みの connection も「特に理由はない」（no_meaning）も
@@ -1202,6 +1224,9 @@ class KnowledgeGraphRepository:
                              MATCH (t)<-[:EXPRESSES]-(o:Meaning {status: 'confirmed'})-[:HELD_BY]->(u)
                              WHERE o.invalid_at IS NULL AND o.polarity = 1 AND coalesce(o.basis, 'experience') = 'experience'
                              RETURN DISTINCT {id: o.id, kind: o.kind, theme_id: t.id, confidence: o.confidence,
+                                     books: COLLECT { MATCH (o)-[:ABOUT_BOOK {status: 'confirmed'}]->(ob:Book)
+                                                      WHERE EXISTS { MATCH (u)-[oo:OWNS]->(ob) WHERE oo.removed_at IS NULL }
+                                                      RETURN ob.isbn },
                                      last_said: head(COLLECT { MATCH (o)-[:DERIVED_FROM]->(y:Utterance)
                                                                RETURN y.created_at ORDER BY y.created_at DESC })}
                            } AS theme_meanings,
@@ -1353,7 +1378,7 @@ class KnowledgeGraphRepository:
                     id: $id, rank: $rank, score: $score, reason_text: $reason_text, quoted_text: $quoted_text,
                     condition: coalesce($condition, u.condition), created_at: $at,
                     grounding_relation_ids: $grounding, paths: $paths,
-                    link_type: $link_type, evidence_text: $evidence_text
+                    link_type: $link_type, evidence_text: $evidence_text, shown: $shown, batch_id: $batch_id
                 })
                 CREATE (r)-[:FOR_USER]->(u)
                 CREATE (r)-[:RECOMMENDS]->(b)
@@ -1378,7 +1403,8 @@ class KnowledgeGraphRepository:
              "at": _utc(rec.created_at), "via_subject": via["Subject"], "via_person": via["Person"],
              "via_ndc": via["NDC"], "via_series": via["Series"], "via_term": via["Term"],
              "grounding": list(rec.grounding_relation_ids), "paths": rec.paths_json,
-             "link_type": rec.link_type, "evidence_text": rec.evidence_text},
+             "link_type": rec.link_type, "evidence_text": rec.evidence_text, "shown": rec.shown,
+             "batch_id": rec.batch_id},
         )
         if not rows:
             raise NotFoundError(f"利用者 {rec.user_id!r} または本 {rec.isbn!r} がありません")
@@ -1515,23 +1541,193 @@ class KnowledgeGraphRepository:
             {"isbn": isbn, "text": text},
         )
 
+    def mark_presented(self, recommendation_id: str, display_order: int, *, at: datetime | None = None) -> None:
+        """参加者に見せた順番と時刻（第4部 4.5。1冊ずつ配置して見せる）。"""
+        rows = self._run(
+            """
+            MATCH (r:Recommendation {id: $id})
+            SET r.display_order = $order, r.presented_at = coalesce(r.presented_at, $at)
+            RETURN r.id AS id
+            """,
+            {"id": recommendation_id, "order": display_order, "at": _utc(at)},
+        )
+        if not rows:
+            raise NotFoundError(f"推薦 {recommendation_id!r} がありません")
+
+    def session_recommendations(self, session_id: str) -> list[dict]:
+        """その対話のあとに作った、参加者に見せる推薦（proposed・shown）を順位の順に。
+        id・isbn・title・reason_text・quoted_text・anchor_isbn・link_type・evidence_text・display_order・presented_at。"""
+        return self._run(
+            """
+            MATCH (x:RecommendationRun {session_id: $sid}) WHERE coalesce(x.shown, true)
+            MATCH (r:Recommendation)-[:IN_RUN]->(x), (r)-[:RECOMMENDS]->(b:Book)
+            RETURN r.id AS id, b.isbn AS isbn, b.title AS title, r.reason_text AS reason_text,
+                   r.quoted_text AS quoted_text, r.rank AS rank, r.link_type AS link_type,
+                   r.evidence_text AS evidence_text, b.description AS description,
+                   r.display_order AS display_order, r.presented_at AS presented_at,
+                   head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
+                   coalesce(r.grounding_relation_ids, []) AS grounding
+            ORDER BY r.rank
+            """,
+            {"sid": session_id}, read=True,
+        )
+
+    def session_runs(self, session_id: str) -> list[dict]:
+        """その対話のあとに作った推薦の回（condition・status・shown）。同じ対話で作り直さないために見る。"""
+        return self._run(
+            """
+            MATCH (x:RecommendationRun {session_id: $sid})
+            RETURN x.id AS id, x.condition AS condition, x.status AS status, coalesce(x.shown, true) AS shown,
+                   x.batch_id AS batch_id
+            ORDER BY x.created_at
+            """,
+            {"sid": session_id}, read=True,
+        )
+
+    # ================================================================ 2段階の対話（第5部）
+    def get_session(self, session_id: str) -> SessionOut | None:
+        rows = self._run(
+            "MATCH (s:Session {id: $id})-[:HELD_BY]->(u:User) RETURN s{.*} AS s, u.id AS user_id",
+            {"id": session_id}, read=True,
+        )
+        if not rows:
+            return None
+        return SessionOut(user_id=rows[0]["user_id"],
+                          **{k: v for k, v in rows[0]["s"].items() if k in SessionOut.model_fields})
+
+    def set_session_phase(self, session_id: str, *, phase: int | None, phase1_ended_at: datetime | None = None,
+                          phase2_started_at: datetime | None = None, end_reason: str | None = None) -> None:
+        """対話の段階を変える。日時と end_reason は、渡したものだけを書く（前の値は消さない）。"""
+        self._run(
+            """
+            MATCH (s:Session {id: $id})
+            SET s.phase = $phase,
+                s.phase1_ended_at = coalesce($p1, s.phase1_ended_at),
+                s.phase2_started_at = coalesce($p2, s.phase2_started_at),
+                s.end_reason = coalesce($reason, s.end_reason)
+            """,
+            {"id": session_id, "phase": phase, "p1": _utc(phase1_ended_at) if phase1_ended_at else None,
+             "p2": _utc(phase2_started_at) if phase2_started_at else None, "reason": end_reason},
+        )
+
+    def create_target_clusters(self, session_id: str, clusters: list[dict]) -> list[TargetClusterOut]:
+        """問いかけのまとまりを残す。clusters: [{id, isbns, explainability, order, status, kind}]。"""
+        self._run(
+            """
+            MATCH (s:Session {id: $sid})
+            UNWIND $clusters AS c
+            CREATE (t:TargetCluster {id: c.id, session_id: $sid, isbns: c.isbns, explainability: c.explainability,
+                                     order: c.order, status: c.status, turns: 0, kind: c.kind})
+            CREATE (s)-[:TARGETS]->(t)
+            WITH t, c
+            CALL (t, c) { UNWIND c.isbns AS i MATCH (b:Book {isbn: i}) CREATE (t)-[:INCLUDES]->(b) }
+            """,
+            {"sid": session_id, "clusters": clusters},
+        )
+        return self.target_clusters(session_id)
+
+    def target_clusters(self, session_id: str) -> list[TargetClusterOut]:
+        rows = self._run(
+            """
+            MATCH (:Session {id: $sid})-[:TARGETS]->(t:TargetCluster)
+            RETURN t{.*} AS t ORDER BY coalesce(t.order, 1000000), t.id
+            """,
+            {"sid": session_id}, read=True,
+        )
+        return [TargetClusterOut(**{k: v for k, v in r["t"].items() if k in TargetClusterOut.model_fields})
+                for r in rows]
+
+    def update_cluster(self, cluster_id: str, *, status: str | None = None, turns: int | None = None) -> None:
+        self._run(
+            """
+            MATCH (t:TargetCluster {id: $id})
+            SET t.status = coalesce($status, t.status), t.turns = coalesce($turns, t.turns)
+            """,
+            {"id": cluster_id, "status": status, "turns": turns},
+        )
+
+    def add_target_cluster(self, session_id: str, cluster: dict) -> TargetClusterOut:
+        """あとから足すまとまり（第2段階の思い入れの本）。"""
+        self.create_target_clusters(session_id, [cluster])
+        return next(c for c in self.target_clusters(session_id) if c.id == cluster["id"])
+
+    def add_cherish(self, user_id: str, isbn: str, *, session_id: str, chosen_from: str,
+                    at: datetime | None = None) -> None:
+        """思い入れのある本（第5部 5.4）。chosen_from: top_candidates / other。"""
+        rows = self._run(
+            """
+            MATCH (u:User {id: $uid}), (b:Book {isbn: $isbn})
+            CREATE (u)-[:CHERISHES {session_id: $sid, chosen_from: $from, at: $at}]->(b)
+            RETURN b.isbn AS isbn
+            """,
+            {"uid": user_id, "isbn": isbn, "sid": session_id, "from": chosen_from, "at": _utc(at)},
+        )
+        if not rows:
+            raise NotFoundError(f"利用者 {user_id!r} または本 {isbn!r} がありません")
+
+    def cherished_isbns(self, user_id: str) -> list[str]:
+        """思い入れのある本（実験を始めた利用者は、開始より後に選んだものだけ。今も本棚にある本）。"""
+        rows = self._run(
+            """
+            MATCH (u:User {id: $uid})-[c:CHERISHES]->(b:Book)
+            WHERE (u.experiment_started_at IS NULL OR c.at >= u.experiment_started_at)
+              AND EXISTS { MATCH (u)-[o:OWNS]->(b) WHERE o.removed_at IS NULL }
+            RETURN DISTINCT b.isbn AS isbn ORDER BY isbn
+            """,
+            {"uid": user_id}, read=True,
+        )
+        return [r["isbn"] for r in rows]
+
+    def answered_isbns(self, session_id: str) -> list[str]:
+        """その対話で「答えあり」になった本（第5部 5.3）: その対話の発話から取り出して確認済みになった意味づけ
+        （ABOUT_BOOK.status = confirmed）の本、確認済みの no_meaning の本、外した本で c・d を選んだ本。"""
+        rows = self._run(
+            """
+            MATCH (s:Session {id: $sid})
+            WITH s, COLLECT { MATCH (m:Meaning)-[:DERIVED_FROM]->(:Utterance)-[:SAID_IN]->(s) RETURN DISTINCT m } AS ms
+            WITH s, ms,
+                 COLLECT { UNWIND ms AS m MATCH (m)-[:ABOUT_BOOK {status: 'confirmed'}]->(b:Book)
+                           WHERE m.status = 'confirmed' AND m.invalid_at IS NULL RETURN DISTINCT b.isbn } AS confirmed,
+                 COLLECT { UNWIND ms AS m MATCH (e:MeaningEvent {action: 'confirm_book', meaning_id: m.id})
+                           WHERE e.result IN ['c', 'd'] RETURN DISTINCT e.isbn } AS declined
+            RETURN confirmed + declined AS isbns
+            """,
+            {"sid": session_id}, read=True,
+        )
+        return sorted(set(rows[0]["isbns"])) if rows else []
+
+    def cluster_turns(self, user_id: str) -> list[dict]:
+        """評価用: まとまりごとの往復数（本1冊あたりの往復数のばらつきを見る。第5部 5.6）。"""
+        return self._run(
+            """
+            MATCH (u:User {id: $uid})<-[:HELD_BY]-(s:Session)-[:TARGETS]->(t:TargetCluster)
+            WHERE t.status <> 'skipped'
+            RETURN s.id AS session_id, t.id AS cluster_id, t.kind AS kind, t.isbns AS isbns, t.turns AS turns,
+                   t.status AS status
+            """,
+            {"uid": user_id}, read=True,
+        )
+
     # ---------------------------------------------------------------- 推薦の記録（研究者用）
     def save_recommendation_run(self, user_id: str, run_id: str, *, condition: str | None, status: str,
                                 error: str | None, trace_json: str, recommendation_ids: list[str],
-                                at: datetime | None = None) -> None:
+                                at: datetime | None = None, shown: bool = True, batch_id: str | None = None,
+                                session_id: str | None = None) -> None:
         """1回の推薦の記録（RecommendationRun）。trace は JSON の文字列（graph/kg/recommender.py）。
         記録した推薦は (Recommendation)-[:IN_RUN]->(RecommendationRun) でつなぐ。"""
         self._run(
             """
             MATCH (u:User {id: $uid})
             CREATE (x:RecommendationRun {id: $id, condition: coalesce($condition, u.condition), status: $status,
-                                         error: $error, created_at: $at, trace: $trace})
+                                         error: $error, created_at: $at, trace: $trace, shown: $shown,
+                                         batch_id: $batch_id, session_id: $session_id})
             CREATE (x)-[:FOR_USER]->(u)
             WITH x
             CALL (x) { UNWIND $rids AS rid MATCH (r:Recommendation {id: rid}) CREATE (r)-[:IN_RUN]->(x) }
             """,
             {"uid": user_id, "id": run_id, "condition": condition, "status": status, "error": error,
-             "at": _utc(at), "trace": trace_json, "rids": list(recommendation_ids)},
+             "at": _utc(at), "trace": trace_json, "rids": list(recommendation_ids), "shown": shown,
+             "batch_id": batch_id, "session_id": session_id},
         )
 
     def list_recommendation_runs(self, user_id: str, limit: int = 50, since: datetime | None = None) -> list[dict]:

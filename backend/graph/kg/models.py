@@ -29,6 +29,9 @@ class _Model(BaseModel):
 class Condition(str, Enum):
     BASELINE = "baseline"
     PROPOSED = "proposed"
+    # 推薦手法の評価のために裏で作る条件（第4部 4.7。利用者の条件にはしない）
+    NO_MEANING_PATHS = "no_meaning_paths"
+    NO_CONTENT_CHECK = "no_content_check"
 
 
 class Speaker(str, Enum):
@@ -264,6 +267,7 @@ class MeaningIn(_Model):
     # テーマを Theme にする前のラベルと種類（確認されたあとにテーマの統合判定をして、Theme か Subject につなぐ）
     theme_label: str | None = None
     theme_kind: ThemeKind | None = None
+    phase: Literal["even", "deep"] | None = None   # 第5部: even（第1段階）/ deep（第2段階）
 
 
 class MeaningOut(_Model):
@@ -271,6 +275,7 @@ class MeaningOut(_Model):
     user_id: str
     kind: MeaningKind
     basis: str = "experience"           # experience（読んだ本）/ expectation（読んでない本についての期待）
+    phase: str | None = None            # even / deep（第5部）
     reason_text: str | None = None
     polarity: int
     confidence: float
@@ -296,6 +301,22 @@ class SessionOut(_Model):
     started_at: UtcDatetime
     ended_at: UtcDatetime | None = None
     condition: Condition
+    phase: int | None = None                       # 第5部: 1・2（終わったら null）
+    phase1_ended_at: UtcDatetime | None = None
+    phase2_started_at: UtcDatetime | None = None
+    end_reason: str | None = None                  # all_answered / time_limit
+
+
+class TargetClusterOut(_Model):
+    """問いかけのまとまり（第5部 5.2）。"""
+    id: str
+    session_id: str
+    isbns: list[str]
+    explainability: float
+    order: int | None = None                       # 問う順（skipped は null）
+    status: str = "pending"                        # pending / asked / answered / skipped
+    turns: int = 0                                 # 使った往復数
+    kind: str = "even"                             # even（第1段階）/ read_completed（読み終えた本）/ deep（第2段階）
 
 
 class UtteranceOut(_Model):
@@ -352,6 +373,8 @@ class RecommendationIn(_Model):
     via: list[ViaNode] = []
     link_type: Literal["bibliographic", "content"] | None = None   # 理由を書誌のつながりで書いたか、内容で書いたか
     evidence_text: str | None = None    # link_type = content のとき、内容紹介から抜き出した部分
+    shown: bool = True                  # 参加者に見せる推薦か（裏で作った比較用の条件は false。4.7）
+    batch_id: str | None = None         # 同じ時点で作った4条件の推薦を束ねる id
     condition: Condition | None = None  # なければ利用者の condition を写す
     created_at: UtcDatetime | None = None
 
@@ -379,6 +402,10 @@ class RecommendationOut(_Model):
     responded_at: UtcDatetime | None = None
     link_type: str | None = None
     evidence_text: str | None = None
+    shown: bool | None = None
+    batch_id: str | None = None
+    display_order: int | None = None
+    presented_at: UtcDatetime | None = None
 
 
 # ============================================================ 本の詳細（書誌）

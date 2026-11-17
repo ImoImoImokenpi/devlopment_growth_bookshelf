@@ -25,6 +25,7 @@ UNIQUE = [
     ("Term", "text"),
     ("BookDescription", "isbn"),
     ("RecommendationRejection", "id"),
+    ("TargetCluster", "id"),
 ]
 
 NODE_INDEXES = [

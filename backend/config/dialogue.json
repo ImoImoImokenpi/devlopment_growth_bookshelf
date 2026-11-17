@@ -1,0 +1,9 @@
+{
+  "_comment": "2段階の対話の設定（graph/kg/dialogue_flow.py。docs/育つ本棚_実装定義_改訂.md 第5部 5.7）。explainable_threshold と phase1_time_limit_min は仮の値で、予備実験で決める",
+  "cluster_size": 4,
+  "explainable_threshold": 3,
+  "max_turns_per_cluster": 2,
+  "phase1_time_limit_min": 25,
+  "cherished_candidates": 3,
+  "max_turns_phase2": 3
+}

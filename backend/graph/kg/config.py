@@ -48,6 +48,29 @@ def load_question_weights(path: str | os.PathLike | None = None) -> QuestionWeig
     return QuestionWeights(**{k: float(data[k]) for k in ("author", "subject", "series") if k in data})
 
 
+DEFAULT_DIALOGUE_PATH = Path(__file__).resolve().parents[2] / "config" / "dialogue.json"
+
+
+@dataclass(frozen=True)
+class DialogueSettings:
+    """2段階の対話の設定（backend/config/dialogue.json。環境変数 KG_DIALOGUE_SETTINGS で変更可。第5部 5.7）。"""
+    cluster_size: int = 4                # まとまりの冊数（段ごとに左から区切る）
+    explainable_threshold: float = 3.0   # 書誌で説明できる度合いがこれ以上のまとまりは問わない（仮）
+    max_turns_per_cluster: int = 2       # 1つのまとまりで深掘りする往復の上限
+    phase1_time_limit_min: float = 25.0  # 第1段階の上限時間（分。仮）
+    cherished_candidates: int = 3        # 第2段階で示す思い入れの本の候補の数
+    max_turns_phase2: int = 3            # 第2段階で深掘りする往復の上限
+
+
+def load_dialogue_settings(path: str | os.PathLike | None = None) -> DialogueSettings:
+    p = Path(path or os.environ.get("KG_DIALOGUE_SETTINGS") or DEFAULT_DIALOGUE_PATH)
+    if not p.exists():
+        return DialogueSettings()
+    data = json.loads(p.read_text(encoding="utf-8"))
+    fields = DialogueSettings.__dataclass_fields__
+    return DialogueSettings(**{k: v for k, v in data.items() if k in fields})
+
+
 DEFAULT_RECOMMEND_PATH = Path(__file__).resolve().parents[2] / "config" / "recommend.json"
 
 

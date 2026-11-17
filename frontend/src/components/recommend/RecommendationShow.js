@@ -1,0 +1,175 @@
+// 対話のあとの推薦（docs/育つ本棚_実装定義_改訂.md 第4部 4.5・4.7）。対話パネルを閉じたあと、本棚の上で見せる。
+//   1. 対話パネルのあった右側から、本棚へ種が飛んでいく
+//   2. 本棚の下の札で、本を探す進み具合を 100% まで見せる（/recommendations/generate。recFx の seeking）
+//   3. 1冊ずつ: 起点の本の右隣に配置して育てる（/recommendations/{id}/present）→ 本棚の上にモーダルで理由を出す
+//      → 「次の推薦へ」。これを推薦の数（最大3回）くり返す。評価の聞き取りはこのモーダルを見ながら行う
+//   4. 見せ終えたら（0冊でも）アンケートの案内を出し、「閉じる」で終わる
+import { useContext, useEffect, useRef, useState } from "react";
+import { MyBookshelfContext } from "../../context/MyBookshelfContext";
+import { useShelfWorkspace } from "../../context/ShelfWorkspaceContext";
+import { FEATURES } from "../../config/features";
+import { GROW_MS, createRecommendations, showRecommendation } from "./Provisional";
+
+const SEEDS = 9;
+const SEED_MS = 1300;
+
+export default function RecommendationShow({ sessionId, onDone }) {
+  const { myBookshelf, fetchBookshelf } = useContext(MyBookshelfContext);
+  const { flushLayoutSync, setRecFx, setHighlightIsbns } = useShelfWorkspace();
+  // step: seeking（探し中）/ growing（1冊を育てている）/ card（理由を見せている）/ end / error
+  const [state, setState] = useState({ step: "seeking", recs: [], index: 0 });
+  const [seeds, setSeeds] = useState(true);
+  const startedRef = useRef(false);
+
+  const titleOf = (isbn) => {
+    for (const sh of myBookshelf?.shelves || []) {
+      const b = (sh.books || []).find(x => x.isbn === isbn);
+      if (b) return b.title;
+    }
+    return null;
+  };
+
+  const present = async (recs, index) => {
+    if (index >= recs.length) { setState({ step: "end", recs, index }); return; }
+    setState({ step: "growing", recs, index });
+    try {
+      await showRecommendation(recs[index], { fetchBookshelf, setRecFx, setHighlightIsbns });
+      await new Promise(r => setTimeout(r, GROW_MS));
+      setState({ step: "card", recs, index });
+    } catch (err) {
+      setState({ step: "error", recs, index, error: err.message });
+    }
+  };
+
+  useEffect(() => {
+    if (startedRef.current) return;   // StrictMode の二重実行で2回作らないように
+    startedRef.current = true;
+    const t = setTimeout(() => setSeeds(false), SEED_MS + 400);
+    (async () => {
+      try {
+        const recs = await createRecommendations({ sessionId, flushLayoutSync, setRecFx });
+        await present(recs, 0);
+      } catch (err) {
+        setState({ step: "error", recs: [], index: 0, error: err.message });
+      }
+    })();
+    return () => clearTimeout(t);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const close = () => {
+    setHighlightIsbns([]);
+    onDone();
+  };
+
+  const { step, recs, index } = state;
+  const rec = recs[index];
+  return (
+    <>
+      {seeds && <SeedFlight />}
+      {step === "card" && rec && (
+        <Modal>
+          <div style={s.label}>おすすめ {index + 1} / {recs.length}</div>
+          <div style={s.title}>『{rec.title}』</div>
+          <div style={s.head}>理由</div>
+          <div style={s.reason}>{rec.reason_text}</div>
+          {rec.link_type === "content" && rec.evidence_text && (
+            <>
+              <div style={s.head}>内容紹介より</div>
+              <div style={s.evidence}>…{rec.evidence_text}…</div>
+            </>
+          )}
+          <div style={s.meta}>
+            『{titleOf(rec.anchor_isbn) || "起点の本"}』の右隣に置きました。「未読」の本として入っています。
+          </div>
+          {FEATURES.researchLinks && (
+            <a style={s.research} href={`/research/recommendations?rec=${rec.id}`} target="_blank" rel="noopener noreferrer">
+              この推薦のロジックを見る（研究者用）↗
+            </a>
+          )}
+          <div style={s.actions}>
+            <button style={s.primary} onClick={() => present(recs, index + 1)}>
+              {index + 1 < recs.length ? "次の推薦へ" : "おすすめを終える"}
+            </button>
+          </div>
+        </Modal>
+      )}
+      {(step === "end" || step === "error") && (
+        <Modal>
+          <div style={s.title}>{recs.length ? "おすすめは以上です" : "今回は、おすすめできる本が見つかりませんでした"}</div>
+          {step === "error" && <div style={s.error}>推薦を作れませんでした（{state.error}）</div>}
+          <div style={s.meta}>アンケートに進んでください。</div>
+          <div style={s.actions}>
+            <button style={s.primary} onClick={close}>閉じる</button>
+          </div>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+function Modal({ children }) {
+  return (
+    <div style={s.overlay} data-no-marquee>
+      <div style={s.card} role="dialog" aria-label="おすすめ">{children}</div>
+    </div>
+  );
+}
+
+// 右側（閉じた対話パネルのあたり）から、本棚へ種が飛んでいく演出
+function SeedFlight() {
+  const refs = useRef([]);
+  useEffect(() => {
+    const w = window.innerWidth, h = window.innerHeight;
+    refs.current.forEach((el, i) => {
+      if (!el) return;
+      const sx = w - 120 - Math.random() * 80, sy = h * (0.35 + Math.random() * 0.3);
+      const ex = w * (0.12 + Math.random() * 0.5), ey = h * (0.25 + Math.random() * 0.5);
+      const mx = (sx + ex) / 2, my = Math.min(sy, ey) - 120 - Math.random() * 80;   // 弧を描いて飛ぶ
+      el.animate([
+        { transform: `translate(${sx}px, ${sy}px) rotate(0deg) scale(0.6)`, opacity: 0 },
+        { transform: `translate(${mx}px, ${my}px) rotate(200deg) scale(1)`, opacity: 1, offset: 0.5 },
+        { transform: `translate(${ex}px, ${ey}px) rotate(360deg) scale(0.8)`, opacity: 0 },
+      ], { duration: SEED_MS, delay: i * 70, easing: "ease-in-out", fill: "forwards" });
+    });
+  }, []);
+  return (
+    <div style={s.seedLayer} aria-hidden="true">
+      {Array.from({ length: SEEDS }, (_, i) => (
+        <span key={i} ref={el => { refs.current[i] = el; }} style={s.seed} />
+      ))}
+    </div>
+  );
+}
+
+const s = {
+  overlay: {
+    position: "fixed", inset: 0, zIndex: 3000, background: "rgba(30,20,10,0.22)",
+    display: "flex", alignItems: "center", justifyContent: "center", padding: 16,
+  },
+  card: {
+    position: "relative", width: "min(440px, 100%)", boxSizing: "border-box", padding: "22px 22px 18px",
+    borderRadius: 16, background: "#fffdf7", boxShadow: "0 18px 40px rgba(60,40,10,0.25)", color: "#2a1f0e",
+  },
+  label: { fontSize: 11.5, fontWeight: 700, color: "#7a9a5a", marginBottom: 6 },
+  title: { fontSize: 16, fontWeight: 700, lineHeight: 1.45 },
+  head: { fontSize: 11.5, fontWeight: 700, color: "#8a7a5a", marginTop: 14 },
+  reason: { fontSize: 14, lineHeight: 1.7, marginTop: 4, padding: "10px 12px", borderRadius: 10, background: "#f4efe2" },
+  evidence: {
+    fontSize: 13, lineHeight: 1.7, marginTop: 4, padding: "8px 12px", borderLeft: "3px solid #c9b98a",
+    color: "#5a4a32", background: "#faf6ea",
+  },
+  meta: { fontSize: 12, color: "#8a7a5a", marginTop: 10, lineHeight: 1.6 },
+  error: { fontSize: 12, color: "#b3261e", marginTop: 8 },
+  research: { display: "inline-block", marginTop: 10, fontSize: 11.5, color: "#8a7a5a" },
+  actions: { display: "flex", justifyContent: "flex-end", marginTop: 16 },
+  primary: {
+    padding: "9px 18px", borderRadius: 999, border: "none", background: "#c9a84c", color: "#fff",
+    fontWeight: 700, fontSize: 13, cursor: "pointer",
+  },
+  seedLayer: { position: "fixed", inset: 0, zIndex: 2500, pointerEvents: "none" },
+  seed: {
+    position: "absolute", left: 0, top: 0, width: 12, height: 8, borderRadius: "50% 50% 50% 50% / 60% 60% 40% 40%",
+    background: "radial-gradient(circle at 35% 35%, #c9b26a, #7a5a2a)", opacity: 0,
+    boxShadow: "0 1px 3px rgba(60,40,10,0.35)",
+  },
+};

@@ -420,6 +420,21 @@ class MeaningService:
                   result="confirmed", detail=",".join(m.book_isbns), elapsed_ms=elapsed_ms)
         return self.confirmation(m.id, m)
 
+    # ------------------------------------------------------------ 本人が書いた思い入れ（第5部 5.4）
+    def add_written_meaning(self, user_id: str, isbn: str, text: str, utterance_id: str, *,
+                            session_id: str | None = None, phase: str = "deep") -> MeaningOut:
+        """思い入れのある本について本人が書いた文を、その本の evocation として確定で残す（確認は出さない。
+        本人の言葉そのものなので、理由・テーマのラベル・引用はその文から作る）。確かめた直後の処理（テーマの統合・
+        件名と検索語・今のグラフの Concept）も通す。"""
+        label = _short(text, self.s.label_max_chars)
+        m = self.repo.create_meaning(user_id, MeaningIn(
+            kind="evocation", utterance_ids=[utterance_id], book_isbns=[isbn], theme_label=label,
+            reason_text=label, quote_text=_short(text, 200), confidence=1.0, status="confirmed", phase=phase))
+        self._on_confirmed(m)
+        self._log("confirm_book", user_id=user_id, session_id=session_id, meaning_id=m.id, isbn=isbn,
+                  kind="evocation", result="written")
+        return m
+
     # ------------------------------------------------------------ 確かめた直後: テーマの統合（3章）
     def _on_confirmed(self, m: MeaningOut) -> str | None:
         if m.theme_label and not m.theme_ids and not m.aligned_subjects and m.kind in ("evocation", "group", "value"):

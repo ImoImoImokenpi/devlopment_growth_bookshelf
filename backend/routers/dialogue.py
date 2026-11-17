@@ -663,7 +663,7 @@ def _neo4j_guard(fn, *args, **kwargs):
 #   POST /dialogue/start                 まとまりを作り、最初のまとまりについて問う
 #   POST /dialogue/{id}/message          持ち主の答え。まとまりを閉じたら cluster_done（画面が意味づけを確かめる）
 #   POST /dialogue/{id}/next             確認が済んだら: 次のまとまりの問い / 第2段階の問い（cherish）/ done
-#   POST /dialogue/{id}/cherish          第2段階の答え（isbn か none）
+#   POST /dialogue/{id}/cherish          第2段階の答え（選んだ本と本ごとの思い入れ。空なら「特にない」）
 #   POST /dialogue/{id}/end              終える（途中でやめるときも）
 # 上の補助関数（_shelf_text など）は、前の版のおすすめ（routers/recommend.py）が使っている。
 # ============================================================
@@ -711,7 +711,12 @@ def _flow(participant_id: str):
     def on_utterance(session_id: str, utterance_id: str, role: str, text: str) -> None:
         _neo4j_guard(store.add_turn, participant_id, session_id, utterance_id, role, text)
 
-    return DialogueFlow(get_repository(), get_llm_client(), on_utterance=on_utterance)
+    def meaning_writer(user_id, isbn, text, utterance_id, session_id=None):
+        # 書いた思い入れを確定の意味づけにし、確かめた直後の処理（テーマの統合など）も通す
+        from routers.meanings import get_service
+        return get_service().add_written_meaning(user_id, isbn, text, utterance_id, session_id=session_id)
+
+    return DialogueFlow(get_repository(), get_llm_client(), on_utterance=on_utterance, meaning_writer=meaning_writer)
 
 
 def _run(fn, *args, **kwargs):
@@ -765,8 +770,13 @@ class MessageRequest(BaseModel):
     text: str
 
 
+class CherishItem(BaseModel):
+    isbn: str
+    text: str                  # その本への思い入れ（本人が書いた文）
+
+
 class CherishRequest(BaseModel):
-    isbn: str | None = None    # 選んだ本。None なら「特にない」
+    items: list[CherishItem] = []   # 選んだ本と思い入れ。空なら「特にない」
 
 
 def _active_session(participant_id: str, session_id: str) -> dict:
@@ -798,10 +808,10 @@ def next_step(session_id: str, participant_id: str = Depends(resolve_participant
 
 @router.post("/{session_id}/cherish")
 def cherish(session_id: str, body: CherishRequest, participant_id: str = Depends(resolve_participant_id)):
-    """第2段階: 思い入れのある本を選んだ（isbn）か、「特にない」（isbn なし）。"""
+    """第2段階: 思い入れのある本（何冊でも）と、本ごとに書いた思い入れ。items が空なら「特にない」。"""
     _active_session(participant_id, session_id)
     _own_session(participant_id, session_id)
-    return _run(_flow(participant_id).cherish, session_id, body.isbn)
+    return _run(_flow(participant_id).cherish, session_id, [i.model_dump() for i in body.items])
 
 
 @router.post("/{session_id}/end")

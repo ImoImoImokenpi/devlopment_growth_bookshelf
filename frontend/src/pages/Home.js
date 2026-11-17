@@ -31,6 +31,7 @@ import { ShelvesProvider, useShelves } from "../context/ShelvesContext";
 import DialoguePanel from "../components/dialogue/DialoguePanel";
 import HelpGuide, { useFirstVisitHelp } from "../components/HelpGuide";
 import GrowthReplay from "../components/growth/GrowthReplay";
+import RecommendationShow from "../components/recommend/RecommendationShow";
 import ShelfPrompt from "../components/prompts/ShelfPrompt";
 import { FEATURES } from "../config/features";
 import {
@@ -47,27 +48,25 @@ function HomeWorkspace() {
   const { focusIsbn, setFocusIsbn, shelfWidthPct, growth } = useShelfWorkspace();
   const { activeShelf } = useShelves();
   const [isDialogueOpen, setIsDialogueOpen] = useState(false);
-  // 対話がどう始まったか（評価用）。本の詳細を開いたまま「対話する」を押したら "book"
-  const [dialogueOrigin, setDialogueOrigin] = useState(null);
   // 背表紙⇄グリッドの切り替えは「棚の設定」の中にある。デフォルトは背表紙表示。
   const [viewMode, setViewMode] = useState("spine");
   // 使い方の案内（初めて開いたときは自動で出す）
   const [helpOpen, openHelp, closeHelp] = useFirstVisitHelp();
   // 本棚の育ちの振り返り
   const [growthOpen, setGrowthOpen] = useState(false);
+  // 対話を終えたあとに、本棚の上で推薦を見せる対話の id（RecommendationShow）
+  const [recSession, setRecSession] = useState(null);
 
   const isDetailOpen = !isDialogueOpen && !!focusIsbn;
   const panelWidth = isDialogueOpen ? DIALOGUE_PANEL_W : isDetailOpen ? SIDE_PANEL_W : 0;
 
   const openDialogue = () => {
-    setDialogueOrigin({ trigger: focusIsbn ? "book" : "button", selectedIsbn: focusIsbn || null });
     setFocusIsbn(null);
     setIsDialogueOpen(true);
   };
-  // 本棚からの問いかけ（試しの機能）から対話を始める。問いがそのまま最初のひと言になる
+  // 本棚からの問いかけ（試しの機能）から対話を始める。2段階の対話では問いの中身は使わず、ふつうに始める
   const [promptKey, setPromptKey] = useState(0);
   const openDialogueFromPrompt = (prompt) => {
-    setDialogueOrigin({ trigger: "prompt", selectedIsbn: null, prompt: { text: prompt.text, isbns: prompt.isbns } });
     setFocusIsbn(null);
     setIsDialogueOpen(true);
   };
@@ -147,7 +146,14 @@ function HomeWorkspace() {
           >
             <div style={{ ...s.sideInner, width: panelWidth || SIDE_PANEL_W }}>
               {isDialogueOpen
-                ? <DialoguePanel origin={dialogueOrigin} onClose={() => { setIsDialogueOpen(false); setPromptKey(k => k + 1); }} />
+                ? <DialoguePanel
+                    onClose={(opts) => {
+                      setIsDialogueOpen(false);
+                      setPromptKey(k => k + 1);
+                      // 対話を終えたら、本棚の上で推薦を見せる（recommend/RecommendationShow.js）
+                      if (opts?.recommendSession) setRecSession(opts.recommendSession);
+                    }}
+                  />
                 : <CompanionPanel />}
             </div>
           </aside>
@@ -156,6 +162,7 @@ function HomeWorkspace() {
 
       <HelpGuide open={helpOpen} onClose={closeHelp} />
       <GrowthReplay open={growthOpen} onClose={() => setGrowthOpen(false)} />
+      {recSession && <RecommendationShow sessionId={recSession} onDone={() => setRecSession(null)} />}
     </div>
   );
 }

@@ -108,7 +108,7 @@ class DialogueFlowTest(KgTestCase):
         self.tick(26)
         return self.flow.advance("S1")
 
-    def test_phase2_fixed_question_and_choice_from_candidates(self):
+    def test_phase2_fixed_question_and_several_books_with_written_text(self):
         q = self.to_phase2()
         # 上の段の読んだ本から3冊（決まった文。LLM は使わない）
         self.assertEqual([c["isbn"] for c in q["candidates"]], [isbn(n) for n in (1, 2, 3)])
@@ -116,38 +116,45 @@ class DialogueFlowTest(KgTestCase):
                                        "ほかの段の本でもかまいません。")
         self.assertIn(isbn(6), [b["isbn"] for b in q["others"]])
         n_calls = len(self.llm.calls)
-        self.say(ASK)
-        deep = self.flow.cherish("S1", isbn(2))
-        self.assertEqual((deep["type"], deep["focus_isbns"], deep["phase"]), ("question", [isbn(2)], 2))
-        self.assertEqual(len(self.llm.calls), n_calls + 1)           # 深掘りの最初の問いだけ LLM
-        rows = self.q("MATCH (:User {id: $u})-[c:CHERISHES]->(b:Book) RETURN b.isbn AS i, c.chosen_from AS f",
-                      u=USER)
-        self.assertEqual([(r["i"], r["f"]) for r in rows], [(isbn(2), "top_candidates")])
-        self.assertEqual(self.events("cherish_choice")[0]["choice"], "top_candidates")
-        # 第2段階は3往復まで
-        self.say(MORE)
-        self.assertFalse(self.flow.reply("S1", "就職のときに")["cluster_done"])
-        self.assertFalse(self.flow.reply("S1", "何度も読みました")["cluster_done"])
-        self.assertTrue(self.flow.reply("S1", "支えでした")["cluster_done"])
         self.tick(3)
-        self.assertEqual(self.flow.advance("S1"), {"type": "done", "phase": 0})
+        done = self.flow.cherish("S1", [{"isbn": isbn(2), "text": "就職のときに何度も読んだ支えの本"},
+                                        {"isbn": isbn(7), "text": "祖父にもらった本"}])
+        self.assertEqual(done, {"type": "done", "phase": 0})
+        self.assertEqual(len(self.llm.calls), n_calls)                  # LLM は使わない
+        rows = self.q("MATCH (:User {id: $u})-[c:CHERISHES]->(b:Book) RETURN b.isbn AS i, c.chosen_from AS f "
+                      "ORDER BY i", u=USER)
+        self.assertEqual([(r["i"], r["f"]) for r in rows], [(isbn(2), "top_candidates"), (isbn(7), "other")])
+        self.assertEqual(sorted(e["choice"] for e in self.events("cherish_choice")), ["other", "top_candidates"])
+        # 書いた文は、その本の確定の意味づけ（phase = deep）。根拠はその文の発話
+        ms = {m.book_isbns[0]: m for m in self.repo.list_meanings(user_id=USER) if m.phase == "deep"}
+        self.assertEqual(set(ms), {isbn(2), isbn(7)})
+        m2 = ms[isbn(2)]
+        self.assertEqual((m2.status.value if hasattr(m2.status, "value") else m2.status, m2.quote_text),
+                         ("confirmed", "就職のときに何度も読んだ支えの本"))
+        said = {u["id"]: u["text"] for u in self.repo.session_utterances("S1")}
+        self.assertEqual(said[m2.utterance_ids[0]], "就職のときに何度も読んだ支えの本")
         self.assertEqual([e["phase"] for e in self.events("phase_end")], [1, 2])
+        self.assertEqual(self.events("phase_end")[1]["cherished_books"], 2)
 
-    def test_phase2_choice_from_other_book(self):
+    def test_phase2_needs_text_for_each_book(self):
         self.to_phase2()
-        self.say(ASK)
-        self.flow.cherish("S1", isbn(7))
-        rows = self.q("MATCH (:User)-[c:CHERISHES]->(b:Book) RETURN b.isbn AS i, c.chosen_from AS f")
-        self.assertEqual([(r["i"], r["f"]) for r in rows], [(isbn(7), "other")])
-        self.assertEqual(self.events("cherish_choice")[0]["choice"], "other")
+        with self.assertRaises(DialogueFlowError):
+            self.flow.cherish("S1", [{"isbn": isbn(2), "text": "  "}])
+        with self.assertRaises(DialogueFlowError):
+            self.flow.cherish("S1", [{"isbn": "9789999999999", "text": "x"}])
+        self.assertEqual(self.q("MATCH ()-[c:CHERISHES]->() RETURN count(c) AS n")[0]["n"], 0)
 
     def test_phase2_none(self):
         self.to_phase2()
-        self.assertEqual(self.flow.cherish("S1", None), {"type": "done", "phase": 0})
+        self.assertEqual(self.flow.cherish("S1", []), {"type": "done", "phase": 0})
         self.assertEqual(self.q("MATCH ()-[c:CHERISHES]->() RETURN count(c) AS n")[0]["n"], 0)
         self.assertEqual(len(self.events("cherish_none")), 1)
         with self.assertRaises(DialogueFlowError):
-            self.flow.cherish("S1", isbn(1))
+            self.flow.cherish("S1", [{"isbn": isbn(1), "text": "x"}])
+
+    def test_progress_counts_asked_clusters(self):
+        first = self.flow.start(USER, "S1")
+        self.assertEqual(first["progress"], {"asked": 1, "total": 2})
 
     def test_read_completed_book_is_asked_first(self):
         self.repo.create_question_cue(USER, "read_completed", [isbn(6)], at=at(5))

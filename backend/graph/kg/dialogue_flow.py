@@ -11,8 +11,9 @@ TargetCluster（status・turns）に置く。
     - 終わる条件: 対象の本すべてに答えがある（all_answered）／経過時間が phase1_time_limit_min に達した（time_limit）
       ／聞くまとまりが残っていない（all_asked）
     - 読み終えた本の問い（read_completed）があれば、その本を1冊のまとまりとして最初に聞く
-  第2段階（phase = 2）: 決まった文で思い入れのある本をたずね（LLM に作らせない）、選んだ本を max_turns_phase2 往復まで
-    深掘りする（kind = deep のまとまり）。「特にない」なら第2段階を飛ばす
+  第2段階（phase = 2）: 決まった文で思い入れのある本をたずねる（LLM に作らせない）。持ち主は本棚の読んだ本から
+    何冊でも選び、選んだ本ごとに思い入れを書く。書いた文は、その本の意味づけ（evocation・確定・phase = deep）になる
+    （meaning_writer。graph/kg/meaning_service.py の add_written_meaning）。「特にない」なら第2段階を飛ばす
   終わり（phase = 0）: 画面が推薦に進む
 
 まとまりの status: pending（まだ）→ asked（聞いている）→ closed（聞き終えた。確認待ち）→ answered（確認まで済んだ）
@@ -89,14 +90,18 @@ class DialogueFlowError(ValueError):
 class DialogueFlow:
     def __init__(self, repo, llm, settings: DialogueSettings | None = None,
                  now: Callable[[], datetime] | None = None,
-                 on_utterance: Callable[[str, str, str, str], None] | None = None):
+                 on_utterance: Callable[[str, str, str, str], None] | None = None,
+                 meaning_writer: Callable[..., object] | None = None):
         """on_utterance(session_id, utterance_id, role, text): 発話を確定スキーマに残したあとに呼ぶ
-        （今のアプリのグラフにも同じ ID で残すため。role は user / assistant）。"""
+        （今のアプリのグラフにも同じ ID で残すため。role は user / assistant）。
+        meaning_writer(user_id, isbn, text, utterance_id, session_id=): 第2段階で書いた思い入れを意味づけにする。
+        省けば確定の evocation を直接作る（確かめた直後の処理は通さない。テスト用）。"""
         self.repo = repo
         self.llm = llm
         self.s = settings or load_dialogue_settings()
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.on_utterance = on_utterance
+        self.meaning_writer = meaning_writer or self._write_meaning
 
     # ---------------------------------------------------------------- 記録
     def _say(self, session_id: str, role: str, text: str, cluster_id: str | None, type: str = "speech") -> str:
@@ -133,8 +138,13 @@ class DialogueFlow:
         """対話の材料にする本（眠っている本は含まない。repository.shelf_books）。"""
         return {b["isbn"]: b for b in self.repo.shelf_books(user_id)}
 
+    def _progress(self, session_id: str) -> dict:
+        """画面に出す進み具合: 聞き終えた（または聞いている）まとまりの数と、聞くまとまりの数。"""
+        cs = [c for c in self._clusters(session_id) if c.kind != "deep" and c.status != "skipped"]
+        return {"asked": sum(1 for c in cs if c.status != "pending"), "total": len(cs)}
+
     def _max_turns(self, cluster) -> int:
-        return self.s.max_turns_phase2 if cluster.kind == "deep" else self.s.max_turns_per_cluster
+        return self.s.max_turns_per_cluster
 
     # ---------------------------------------------------------------- LLM
     def _turn(self, user_id: str, session_id: str, cluster, remaining: int, first: bool) -> TurnOut:
@@ -150,9 +160,6 @@ class DialogueFlow:
             hopes = [m["text"] for m in self.repo.expectation_meanings(user_id, cluster.isbns[0]) if m.get("text")]
             note = ("\n# このまとまりについて\n持ち主はこの本を読み終えました。読み終えたことにふれ、読んでみてどうだったかを"
                     "たずねてください。" + (f"読む前は「{'」「'.join(hopes[:2])}」という期待でした。" if hopes else ""))
-        elif cluster.kind == "deep":
-            note = ("\n# このまとまりについて\n持ち主が「特に思い入れのある本」として選んだ本です。"
-                    "どんな思い入れがあるのかを、少しずつ深くたずねてください。")
         history = []
         for u in self.repo.session_utterances(session_id):
             if u.get("cluster_id") == cluster.id:
@@ -174,7 +181,7 @@ class DialogueFlow:
         self._log("cluster_start", user_id=user_id, session_id=session_id, cluster_id=cluster.id,
                   detail=",".join(cluster.isbns), kind=cluster.kind)
         return {"type": "question", "message": out.message.strip(), "cluster_id": cluster.id,
-                "focus_isbns": list(cluster.isbns), "phase": PHASE2 if cluster.kind == "deep" else PHASE1}
+                "focus_isbns": list(cluster.isbns), "phase": PHASE1, "progress": self._progress(session_id)}
 
     # ---------------------------------------------------------------- 操作
     def start(self, user_id: str, session_id: str) -> dict:
@@ -209,7 +216,7 @@ class DialogueFlow:
         if done:
             self.repo.update_cluster(cluster.id, status="closed")
         return {"type": "answer", "message": out.message.strip(), "cluster_id": cluster.id, "cluster_done": done,
-                "focus_isbns": list(cluster.isbns), "phase": PHASE2 if cluster.kind == "deep" else PHASE1}
+                "focus_isbns": list(cluster.isbns), "phase": PHASE1, "progress": self._progress(session_id)}
 
     def advance(self, session_id: str, user_id: str | None = None) -> dict:
         """まとまりの確認が済んだら呼ぶ。次のまとまりの問い・第2段階の問い・終わり（done）のどれかを返す。"""
@@ -265,35 +272,54 @@ class DialogueFlow:
         self._say(session_id, "assistant", text, None)
         return {"type": "cherish", "message": text, "candidates": cands, "others": others, "phase": PHASE2}
 
-    def cherish(self, session_id: str, isbn: str | None, chosen_from: str | None = None) -> dict:
-        """第2段階の答え。isbn が None なら「特にない」（第2段階を飛ばす）。"""
+    def _write_meaning(self, user_id: str, isbn: str, text: str, utterance_id: str, *, session_id=None):
+        from .models import MeaningIn
+        label = text.strip()[:20]
+        return self.repo.create_meaning(user_id, MeaningIn(
+            kind="evocation", utterance_ids=[utterance_id], book_isbns=[isbn], theme_label=label, reason_text=label,
+            quote_text=text.strip()[:200], confidence=1.0, status="confirmed", phase="deep"), at=self.now())
+
+    def cherish(self, session_id: str, items: list[dict] | None) -> dict:
+        """第2段階の答え。items: [{isbn, text}]（選んだ本と、本ごとに書いた思い入れ）。空か None なら「特にない」。
+        本ごとに CHERISHES（chosen_from: 候補から top_candidates / ほかの本 other）と、書いた文の発話
+        （Utterance。その本の kind = deep のまとまり）と、確定の意味づけを残す。"""
         sess = self._session(session_id)
-        if sess.phase != PHASE2 or any(c.kind == "deep" for c in self._clusters(session_id)):
+        if sess.phase != PHASE2:
             raise DialogueFlowError("今は思い入れの本をたずねていません")
         cands, others = self._cherish_candidates(sess.user_id)
         shown = ",".join(c["isbn"] for c in cands)
-        if isbn is None:
+        items = [i for i in (items or []) if i.get("isbn")]
+        if not items:
             self._say(session_id, "user", NO_CHERISH_TEXT, None, type="selection")
             self._log("cherish_none", user_id=sess.user_id, session_id=session_id, detail=shown)
             return self._finish(sess.user_id, session_id, sess)
         titles = {b["isbn"]: b["title"] for b in cands + others}
-        if isbn not in titles:
-            raise DialogueFlowError("この本棚の読んだ本から選んでください")
-        chosen_from = "top_candidates" if isbn in {c["isbn"] for c in cands} else "other"
-        self.repo.add_cherish(sess.user_id, isbn, session_id=session_id, chosen_from=chosen_from, at=self.now())
-        self._say(session_id, "user", f"『{_short(titles[isbn], 40)}』", None, type="selection")
-        self._log("cherish_choice", user_id=sess.user_id, session_id=session_id, isbn=isbn, choice=chosen_from,
-                  detail=shown)
-        deep = self.repo.add_target_cluster(session_id, {"id": str(uuid.uuid4()), "isbns": [isbn],
-                                                         "explainability": 0.0, "order": None,
-                                                         "status": "pending", "kind": "deep"})
-        return self._ask(sess.user_id, session_id, deep)
+        isbns = [i["isbn"] for i in items]
+        if len(set(isbns)) != len(isbns):
+            raise DialogueFlowError("同じ本が2回選ばれています")
+        for it in items:
+            if it["isbn"] not in titles:
+                raise DialogueFlowError("この本棚の読んだ本から選んでください")
+            if not (it.get("text") or "").strip():
+                raise DialogueFlowError(f"『{_short(titles[it['isbn']])}』の思い入れを書いてください")
+        top = {c["isbn"] for c in cands}
+        for it in items:
+            isbn, text = it["isbn"], it["text"].strip()
+            chosen_from = "top_candidates" if isbn in top else "other"
+            self.repo.add_cherish(sess.user_id, isbn, session_id=session_id, chosen_from=chosen_from, at=self.now())
+            deep = self.repo.add_target_cluster(session_id, {"id": str(uuid.uuid4()), "isbns": [isbn],
+                                                             "explainability": 0.0, "order": None,
+                                                             "status": "answered", "kind": "deep"})
+            uid = self._say(session_id, "user", text, deep.id)
+            self.meaning_writer(sess.user_id, isbn, text, uid, session_id=session_id)
+            self._log("cherish_choice", user_id=sess.user_id, session_id=session_id, isbn=isbn, choice=chosen_from,
+                      detail=shown, chars=len(text))
+        return self._finish(sess.user_id, session_id, sess)
 
     def _finish(self, user_id: str, session_id: str, sess) -> dict:
         self.repo.set_session_phase(session_id, phase=DONE)
         elapsed = ((self.now() - sess.phase2_started_at).total_seconds() / 60) if sess.phase2_started_at else 0.0
         deep = [c for c in self._clusters(session_id) if c.kind == "deep"]
         self._log("phase_end", user_id=user_id, session_id=session_id, phase=2,
-                  end_reason="cherished" if deep else "none", elapsed_min=round(elapsed, 3),
-                  turns=sum(c.turns for c in deep))
+                  end_reason="cherished" if deep else "none", elapsed_min=round(elapsed, 3), cherished_books=len(deep))
         return {"type": "done", "phase": DONE}

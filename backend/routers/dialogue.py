@@ -658,57 +658,20 @@ def _neo4j_guard(fn, *args, **kwargs):
 
 
 # ============================================================
-# エンドポイント
+# エンドポイント（2段階の対話。graph/kg/dialogue_flow.py・docs/育つ本棚_実装定義_改訂.md 第5部）
+#
+#   POST /dialogue/start                 まとまりを作り、最初のまとまりについて問う
+#   POST /dialogue/{id}/message          持ち主の答え。まとまりを閉じたら cluster_done（画面が意味づけを確かめる）
+#   POST /dialogue/{id}/next             確認が済んだら: 次のまとまりの問い / 第2段階の問い（cherish）/ done
+#   POST /dialogue/{id}/cherish          第2段階の答え（isbn か none）
+#   POST /dialogue/{id}/end              終える（途中でやめるときも）
+# 上の補助関数（_shelf_text など）は、前の版のおすすめ（routers/recommend.py）が使っている。
 # ============================================================
 
 @router.get("/mode")
 def llm_mode():
     """画面に今のLLMのモードを出すため（off / mock / live）。"""
     return {"mode": _LLM_MODE}
-
-
-class StartPrompt(BaseModel):
-    text: str
-    isbns: list[str] = []
-
-
-class StartRequest(BaseModel):
-    # 対話がどう始まったか（評価用に記録する）。
-    # button: 見出しの「対話する」/ book: 本を選んで / prompt: 本棚の問いかけから / other
-    trigger: str = "button"
-    # 始めたときに本の詳細で開いていた本（なければ None）
-    selected_isbn: str | None = None
-    # 本棚の問いかけ（graph/prompts）から始めたときの問い。あれば、それを最初のひと言にする（LLM は呼ばない）
-    prompt: StartPrompt | None = None
-
-
-def _active_books(participant_id: str) -> list[dict]:
-    """対話の材料にする本棚の本。推薦で入ってまだ読んでいない本（眠っている本）は、読み終えるまで
-    対話の材料にしない（話題にしない・問わない。docs/system_definition.md 第4部 改訂版 4.5）。"""
-    books = _neo4j_guard(store.get_shelf_books, participant_id)
-    dormant = _dormant(participant_id)
-    return [b for b in books if b["isbn"] not in dormant]
-
-
-def _dormant(participant_id: str) -> set[str]:
-    import read_status as rs
-    from database import SessionLocal
-    db = SessionLocal()
-    try:
-        return rs.dormant_isbns(db, participant_id)
-    except Exception as e:  # noqa: BLE001 - 読めなければ、すべての本を材料にする
-        logger.warning("眠っている本を読めませんでした %s: %s", participant_id, e)
-        return set()
-    finally:
-        db.close()
-
-
-def _without_dormant(changes: dict, dormant: set[str]) -> dict:
-    """前回の対話からの変化から、眠っている本を除く（加えた・動かした本として話題にしない）。"""
-    return {**changes,
-            "added_isbns": [i for i in changes.get("added_isbns", []) if i not in dormant],
-            "moved": [m for m in changes.get("moved", []) if m.get("isbn") not in dormant],
-            "recommended": {k: v for k, v in (changes.get("recommended") or {}).items() if k not in dormant}}
 
 
 def _kg_guard(fn, *args, **kwargs):
@@ -720,13 +683,6 @@ def _kg_guard(fn, *args, **kwargs):
     except Exception as e:  # noqa: BLE001
         logger.warning("確定スキーマの知識グラフに書けませんでした（%s）: %s", getattr(fn, "__name__", fn), e)
         return None
-
-
-def _add_turn(participant_id: str, session_id: str, turn_id: str, role: str, text: str,
-              is_wrap_up: bool = False) -> None:
-    """発言を今のグラフ（DialogueTurn）と確定スキーマ（Utterance。同じ ID）の両方に残す。"""
-    _neo4j_guard(store.add_turn, participant_id, session_id, turn_id, role, text, is_wrap_up=is_wrap_up)
-    _kg_guard(kg_meaning.add_utterance, session_id, turn_id, role, text)
 
 
 def _with_db(fn, *args):
@@ -747,96 +703,30 @@ def _evaluation_guard(fn, *args, **kwargs):
         return None
 
 
-@router.post("/start")
-def start_dialogue(
-    body: StartRequest | None = None,
-    participant_id: str = Depends(resolve_participant_id),
-):
-    body = body or StartRequest()
-    if _LLM_MODE == "off":
+def _flow(participant_id: str):
+    """2段階の対話の進行役。発話は確定スキーマ（Utterance。まとまりの id つき）と今のグラフ（DialogueTurn。同じ ID）に残す。"""
+    from graph.kg.dialogue_flow import DialogueFlow
+    from graph.kg.sync import get_repository
+
+    def on_utterance(session_id: str, utterance_id: str, role: str, text: str) -> None:
+        _neo4j_guard(store.add_turn, participant_id, session_id, utterance_id, role, text)
+
+    return DialogueFlow(get_repository(), get_llm_client(), on_utterance=on_utterance)
+
+
+def _run(fn, *args, **kwargs):
+    from graph.kg.dialogue_flow import DialogueFlowError
+    from graph.kg.llm_json import LLMOutputError
+    try:
+        return fn(*args, **kwargs)
+    except LLMDisabledError:
         raise HTTPException(status_code=503, detail=OFF_MESSAGE)
-    books = _active_books(participant_id)
-    if not books:
-        raise HTTPException(status_code=400, detail="本棚に本がありません。「本を探す」から本を加えてください。")
-    changes = _without_dormant(_neo4j_guard(store.get_changes_since_last_dialogue, participant_id),
-                               _dormant(participant_id))
-
-    recent = _neo4j_guard(store.get_recent_dialogues, participant_id, RECENT_DIALOGUES)
-
-    isbn_to_id, id_to_isbn = _book_ids(books)
-    changes_text, discussed = _changes_text(changes, books, isbn_to_id, recent)
-    history_text = _history_text(recent)
-    concepts = _neo4j_guard(store.get_concept_list, participant_id)
-    gaps = _find_gaps(books, concepts, recent, isbn_to_id)
-
-    system_blocks = _system_blocks(books, isbn_to_id, changes_text, history_text, _concept_ids(concepts), gaps)
-    prompt_text = (body.prompt.text.strip() if body.prompt else "")[:200]
-    opening = _opening_message(body.trigger, body.selected_isbn, prompt_text, books, isbn_to_id)
-    messages = [
-        {"role": "user", "content": opening},
-        {"role": "system", "content": "最初のひと言を書いてください（最初のひと言のきまりに従う）。"},
-    ]
-    # 推薦の本を棚に加えた・別の場所に置いたときに残した「次の問いの候補」（routers/recommendations.py）。
-    # 持ち主が本や問いを選んで始めたときは使わない
-    cue = None
-    if not prompt_text and body.trigger != "book":
-        cue = _kg_guard(_question_cue, participant_id, books, isbn_to_id)
-        if cue:
-            messages[-1]["content"] += cue["note"]
-    if prompt_text:
-        # 本棚の問いかけから始めたときは、その問いをそのまま最初のひと言にする
-        message = prompt_text
-        focus_isbns = [i for i in (body.prompt.isbns or []) if i in isbn_to_id]
-    else:
-        data = _call_llm(system_blocks, messages, max_tokens=500)
-        message = data["message"].strip()
-        focus_isbns = _ids_to_isbns(data.get("focus"), id_to_isbn)
-    session_id = str(uuid.uuid4())
-    # 終える操作がないまま残った前の対話は、ここで「終わり」の記録を付けて閉じる
-    _evaluation_guard(evaluation.close_open_sessions, participant_id)
-    _neo4j_guard(
-        store.create_session, participant_id, session_id, discussed, changes_text,
-        opened_with_isbns=focus_isbns, history_text=history_text,
-    )
-    # 評価用: どう始まったかと、始まったときの本棚・意味づけの状態
-    _evaluation_guard(evaluation.record_start, participant_id, session_id, body.trigger, body.selected_isbn,
-                      llm_mode=_LLM_MODE, prompt=prompt_text or None)
-    _evaluation_guard(evaluation.take_snapshot, participant_id, session_id, "start")
-    # 確定スキーマの知識グラフ: 本棚を同期してから対話（Session）を作る。発言は Utterance として残す
-    _kg_guard(_with_db, kg_meaning.start_session, participant_id, session_id)
-    _add_turn(participant_id, session_id, str(uuid.uuid4()), "assistant", message)
-
-    # 「あとで答える」にした拡張の提案があれば、対話の最初に出す（graph/kg/meaning_service.py）
-    deferred = _kg_guard(_deferred_extension, participant_id)
-    return {
-        "session_id": session_id,
-        "message": message,
-        "focus_isbns": focus_isbns,
-        "discussed_isbns": discussed,
-        "deferred_extension": deferred,
-    }
-
-
-def _question_cue(participant_id: str, books: list[dict], isbn_to_id: dict[str, str]) -> dict | None:
-    """まだ使っていない「次の問いの候補」（読み終えた本 read_completed）を1つ取り出し、最初のひと言への指示にする。"""
-    from routers.recommendations import _repo
-    cue = _repo().take_question_cue(participant_id)
-    if not cue:
-        return None
-    if cue["kind"] == "read_completed":
-        # 読み終えた本: 読む前の期待（expectation の意味づけ）と比べて、読んでみてどうだったかをたずねる
-        isbn = cue["isbns"][0]
-        if isbn not in isbn_to_id:
-            return None
-        title = next((_short_title(b.get("title") or "") for b in books if b["isbn"] == isbn), "")
-        hopes = [m["text"] for m in _repo().expectation_meanings(participant_id, isbn) if m.get("text")]
-        before = (f"読む前は「{'」「'.join(hopes[:2])}」という期待でした。" if hopes else "")
-        note = ("\n" + f"（持ち主が、{isbn_to_id[isbn]}『{title}』を読み終えました。{before}"
-                "最初のひと言では、読み終えたことにふれ、読んでみてどうだったかをたずねてください"
-                + ("（読む前の期待と比べて）" if hopes else "") + f"。focus には {isbn_to_id[isbn]} を入れてください）")
-        return {**cue, "note": note}
-    # 推薦の並びについての問い（placement）は使わない（第4部 改訂版 4.5。take_question_cue も返さない）
-    return None
+    except LLMOutputError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    except DialogueFlowError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except ServiceUnavailable:
+        raise HTTPException(status_code=503, detail="知識グラフ(Neo4j)に接続できません。Neo4jを起動してください。")
 
 
 def _deferred_extension(participant_id: str):
@@ -844,63 +734,39 @@ def _deferred_extension(participant_id: str):
     return get_service().deferred_extension(participant_id)
 
 
+def _own_session(participant_id: str, session_id: str) -> None:
+    from graph.kg.sync import get_repository
+    if get_repository().session_user(session_id) != participant_id:
+        raise HTTPException(status_code=404, detail="対話が見つかりません")
+
+
+@router.post("/start")
+def start_dialogue(participant_id: str = Depends(resolve_participant_id)):
+    """2段階の対話を始める。本棚を確定スキーマに合わせてから Session とまとまりを作り、最初のまとまりについて問う。
+    聞くまとまりがなければ、すぐ第2段階（思い入れの本）の問いを返す。"""
+    if _LLM_MODE == "off":
+        raise HTTPException(status_code=503, detail=OFF_MESSAGE)
+    if not kg_sync_enabled():
+        raise HTTPException(status_code=503, detail="知識グラフの同期が止まっています（KG_SYNC=0）。対話には必要です。")
+    session_id = str(uuid.uuid4())
+    # 終える操作がないまま残った前の対話は、ここで「終わり」の記録を付けて閉じる
+    _evaluation_guard(evaluation.close_open_sessions, participant_id)
+    _neo4j_guard(store.create_session, participant_id, session_id, [], "", opened_with_isbns=[], history_text="")
+    _evaluation_guard(evaluation.record_start, participant_id, session_id, "two_phase", None, llm_mode=_LLM_MODE)
+    _evaluation_guard(evaluation.take_snapshot, participant_id, session_id, "start")
+    _run(_with_db, kg_meaning.start_session, participant_id, session_id)
+    out = _run(_flow(participant_id).start, participant_id, session_id)
+    # 「あとで答える」にした拡張の提案があれば、対話の最初に出す（graph/kg/meaning_service.py）
+    deferred = _kg_guard(_deferred_extension, participant_id)
+    return {"session_id": session_id, **out, "deferred_extension": deferred}
+
+
 class MessageRequest(BaseModel):
     text: str
 
 
-def _respond(session_id: str, participant_id: str, info: dict, force_wrap_up: bool = False) -> dict:
-    """会話の続きを LLM に書かせる。締めくくり（done）のときだけ、対話全体から
-    まとめた意味づけの候補を保存して返す（会話の途中では候補を出さない）。"""
-    # 会話の途中で並べ替えや意味づけが増えていることがあるので、本棚は毎回読み直す
-    books = _active_books(participant_id)
-    turns = _neo4j_guard(store.get_turns, participant_id, session_id)
-    session_moves = _neo4j_guard(store.get_session_moves, participant_id, session_id)
-    accepted = _neo4j_guard(store.get_accepted_meanings, participant_id, session_id)
-    isbn_to_id, id_to_isbn = _book_ids(books)
-
-    if force_wrap_up:
-        progress = "持ち主が対話を終えようとしています。今回で必ず締めくくる（done は true）。"
-        ask = "締めくくりのきまりに従って、この対話を振り返ってください。"
-    else:
-        progress = _wrap_up_rule(turns)
-        ask = "持ち主の最後の発言に返事をしてください。対話の中で本を動かしていれば、その移動にも自然に触れてかまいません。"
-
-    concepts = _neo4j_guard(store.get_concept_list, participant_id)
-    cid_map = _concept_ids(concepts)
-    recent = _neo4j_guard(store.get_recent_dialogues, participant_id, RECENT_DIALOGUES + 1)
-    recent = [d for d in recent if d.get("first_question") != (turns[0]["text"] if turns else None)][:RECENT_DIALOGUES]
-    system_blocks = _system_blocks(
-        books, isbn_to_id, info.get("changes_text") or "（なし）", info.get("history_text") or "",
-        cid_map, _find_gaps(books, concepts, recent, isbn_to_id),
-    )
-    note = (
-        f"# 会話の進み具合\n{progress}\n\n"
-        "# この対話の中で持ち主が動かした本（会話を受けて並べ替えた可能性がある）\n"
-        f"{_session_moves_text(session_moves, books, isbn_to_id)}\n\n"
-        f"# この対話で本棚に加わった意味づけ\n{_accepted_text(accepted, isbn_to_id)}\n\n"
-        f"{ask}"
-    )
-    opening = _opening_message(info.get("start_trigger"), info.get("start_selected_isbn"),
-                               info.get("start_prompt"), books, isbn_to_id)
-    messages = _conversation(turns, opening)
-    if messages[-1]["role"] != "user":
-        # 補足(system)は持ち主の発言の後ろにしか置けない。途中で終えるときは
-        # 「対話を終える」を押したことを持ち主側の合図として置く
-        messages.append({"role": "user", "content": "（持ち主が「対話を終える」を押しました）"})
-    messages.append({"role": "system", "content": note})
-    data = _call_llm(system_blocks, messages, max_tokens=1000)
-    message = data["message"].strip()
-    done = force_wrap_up or data.get("done") is True
-
-    assistant_turn_id = str(uuid.uuid4())
-    _add_turn(participant_id, session_id, assistant_turn_id, "assistant", message, is_wrap_up=done)
-
-    return {
-        "message": message,
-        "focus_isbns": _ids_to_isbns(data.get("focus"), id_to_isbn),
-        "done": done,
-    }
-
+class CherishRequest(BaseModel):
+    isbn: str | None = None    # 選んだ本。None なら「特にない」
 
 
 def _active_session(participant_id: str, session_id: str) -> dict:
@@ -917,30 +783,30 @@ def send_message(session_id: str, body: MessageRequest, participant_id: str = De
     text = body.text.strip()
     if not text:
         raise HTTPException(status_code=400, detail="メッセージが空です")
-    info = _active_session(participant_id, session_id)
-    _add_turn(participant_id, session_id, str(uuid.uuid4()), "user", text)
-    return _respond(session_id, participant_id, info)
-
-
-@router.post("/{session_id}/wrap-up")
-def wrap_up(session_id: str, participant_id: str = Depends(resolve_participant_id)):
-    """持ち主が途中で「対話を終える」を押したとき。LLM に締めくくらせ、
-    対話全体からまとめた意味づけを本棚に加えて返す。"""
-    info = _active_session(participant_id, session_id)
-    return _respond(session_id, participant_id, info, force_wrap_up=True)
-
-
-@router.post("/{session_id}/continue")
-def continue_dialogue(session_id: str, participant_id: str = Depends(resolve_participant_id)):
-    """締めくくりのあと「もう少し話す」を選んだとき（以前の確認待ちの候補 MeaningProposal が残っていれば置き換えにする）。"""
     _active_session(participant_id, session_id)
-    count = _neo4j_guard(store.supersede_pending_proposals, participant_id, session_id)
-    return {"superseded": count}
+    _own_session(participant_id, session_id)
+    return _run(_flow(participant_id).reply, session_id, text)
+
+
+@router.post("/{session_id}/next")
+def next_step(session_id: str, participant_id: str = Depends(resolve_participant_id)):
+    """まとまりの意味づけを確かめ終えたら呼ぶ。次のまとまりの問い・第2段階の問い・done のどれかを返す。"""
+    _active_session(participant_id, session_id)
+    _own_session(participant_id, session_id)
+    return _run(_flow(participant_id).advance, session_id)
+
+
+@router.post("/{session_id}/cherish")
+def cherish(session_id: str, body: CherishRequest, participant_id: str = Depends(resolve_participant_id)):
+    """第2段階: 思い入れのある本を選んだ（isbn）か、「特にない」（isbn なし）。"""
+    _active_session(participant_id, session_id)
+    _own_session(participant_id, session_id)
+    return _run(_flow(participant_id).cherish, session_id, body.isbn)
 
 
 @router.post("/{session_id}/end")
 def end_dialogue(session_id: str, participant_id: str = Depends(resolve_participant_id)):
-    # 評価用: 終わったときの状態（締めくくりのあとの自動のおすすめも入った状態）
+    # 評価用: 終わったときの状態
     _evaluation_guard(evaluation.take_snapshot, participant_id, session_id, "end", closed_by="end_button")
     _neo4j_guard(store.end_session, participant_id, session_id)
     _kg_guard(kg_meaning.end_session, session_id)

@@ -90,13 +90,15 @@ def _own_session(session_id: str, participant_id: str) -> None:
 
 class ExtractRequest(BaseModel):
     session_id: str
+    cluster_id: str | None = None   # 2段階の対話のまとまり（そのまとまりの発話と本だけから取り出す）
     elapsed_ms: int | None = None
 
 
 @router.post("/extract")
 def extract(body: ExtractRequest, participant_id: str = Depends(resolve_participant_id)):
     _own_session(body.session_id, participant_id)
-    return {"meanings": _call(get_service().extract, body.session_id, elapsed_ms=body.elapsed_ms)}
+    return {"meanings": _call(get_service().extract, body.session_id, cluster_id=body.cluster_id,
+                              elapsed_ms=body.elapsed_ms)}
 
 
 @router.get("")

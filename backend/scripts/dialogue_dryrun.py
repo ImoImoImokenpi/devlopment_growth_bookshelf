@@ -1,4 +1,9 @@
-"""本棚対話を、知識グラフに書き込まずに試す（プロンプト調整用）。
+"""【使えません】前の版の自由な対話を、知識グラフに書き込まずに試すスクリプト。
+対話は2段階の対話（graph/kg/dialogue_flow.py。docs/育つ本棚_実装定義_改訂.md 第5部）に置き換えたため、
+このスクリプトの前提（start_dialogue・send_message の戻り値・書き込みを止める方法）は合わなくなった。
+新しい対話は LLM_MODE=mock でアプリから確かめる。以下は前の版の説明。
+
+本棚対話を、知識グラフに書き込まずに試す（プロンプト調整用）。
 
 本棚・意味づけは実際の知識グラフから読み、LLMも実際に呼ぶ。対話の記録・意味づけの候補・
 「前回の対話以降に動かした本」の消去といった書き込みはすべて止めて、画面に出すだけにする。
@@ -25,6 +30,7 @@ from participant import DEFAULT_PARTICIPANT_ID  # noqa: E402
 
 
 def main():
+    sys.exit("2段階の対話に置き換えたため、このスクリプトは使えません（docstring を見てください）")
     ap = argparse.ArgumentParser()
     ap.add_argument("--pid", default=DEFAULT_PARTICIPANT_ID)
     ap.add_argument("--say", action="append", help="持ち主の発言（順に送る）。省略すると対話形式")

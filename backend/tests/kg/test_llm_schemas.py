@@ -9,7 +9,7 @@ import unittest
 from graph.kg.meaning_service import EXTRACTION_SCHEMA, REPHRASE_SCHEMA
 from graph.kg.meaning_terms import TERMS_SCHEMA
 from graph.kg.recommender import RECS_SCHEMA
-from routers.dialogue import RESPONSE_SCHEMA as DIALOGUE_SCHEMA
+from graph.kg.dialogue_flow import TURN_SCHEMA as DIALOGUE_SCHEMA
 
 
 def problems(schema, path="$"):

@@ -14,23 +14,29 @@ async function post(path) {
   return data;
 }
 
-// 推薦を作り、起点の本の右隣に配置する。戻り値は置いた推薦の一覧（0件のこともある）
-export async function generateRecommendations(progressId) {
-  const q = progressId ? `?progress_id=${encodeURIComponent(progressId)}` : "";
-  return (await post(`/recommendations/generate${q}`)).recommendations || [];
+// 推薦を作る（まだ配置しない。4.7）。戻り値は見せる推薦の一覧（順位の順。0件のこともある）
+export async function generateRecommendations(progressId, sessionId) {
+  const q = new URLSearchParams();
+  if (progressId) q.set("progress_id", progressId);
+  if (sessionId) q.set("session_id", sessionId);
+  return (await post(`/recommendations/generate?${q}`)).recommendations || [];
+}
+
+// 推薦を1冊、起点の本の右隣に配置して見せる（4.5。見せた順番と時刻はサーバーが残す）
+export function presentRecommendation(id) {
+  return post(`/recommendations/${id}/present`);
 }
 
 // ── 推薦の演出（本棚 GridShelfView が recFx を描く） ──
 //   探し中: 本棚の下に「本を探し中」の札（％）を出し、根拠の本をうっすら緑に光らせる
-//   見つかった: 100% まで満たしてから、1冊ずつ、根拠の本からツタを伸ばして新しい本を育てる
-//   （まだ育っていない本は見せない）
+//   見せる: 1冊ずつ、根拠の本からツタを伸ばして新しい本を育てる
 const POLL_MS = 600;   // 進み具合を読みに行く間隔
 const FILL_MS = 700;   // 100% まで満ちるのを見せる時間
-const GROW_MS = 3400;  // 1冊が育つ演出の長さ
+export const GROW_MS = 3400;  // 1冊が育つ演出の長さ
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
-// 推薦を作って、演出つきで本棚に配置する。onProgress はパネルにも進み具合を出すときに渡す
-export async function runRecommendations({ flushLayoutSync, fetchBookshelf, setRecFx, setHighlightIsbns, onProgress }) {
+// 推薦を作る（演出つき）。onProgress はパネルにも進み具合を出すときに渡す
+export async function createRecommendations({ sessionId, flushLayoutSync, setRecFx, onProgress }) {
   const id = `rec-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   let alive = true;
   let basis = [];
@@ -48,36 +54,29 @@ export async function runRecommendations({ flushLayoutSync, fetchBookshelf, setR
       show(p);
     } catch { /* 進み具合が読めなくても、推薦は続ける */ }
   }, POLL_MS);
-  let placed;
+  let recs;
   try {
     if (flushLayoutSync) await flushLayoutSync();
-    placed = await generateRecommendations(id);
-  } catch (err) {
-    setRecFx(fx => (fx?.id === id ? null : fx));
-    throw err;
+    recs = await generateRecommendations(id, sessionId);
   } finally {
     alive = false;
     clearInterval(poll);
   }
-  show({ pct: 100, next: 100, label: placed.length ? "見つかりました" : "今回は見つかりませんでした" });
+  show({ pct: 100, next: 100, label: recs.length ? "見つかりました" : "今回は見つかりませんでした" });
   await sleep(FILL_MS);
-  if (!placed.length) {
-    setRecFx(fx => (fx?.id === id ? null : fx));
-    return placed;
-  }
-  // 1冊ずつ、根拠の本からツタを伸ばして育てる。本棚を取り直す前に「育つ本」を知らせておく
-  const isbns = placed.map(r => r.isbn);
-  for (let i = 0; i < placed.length; i++) {
-    const r = placed[i];
-    setRecFx({
-      id: `${id}-${i}`, phase: "growing", basisIsbns: r.basis_isbns || [r.anchor_isbn], newIsbn: r.isbn,
-      waitingIsbns: isbns.slice(i + 1),
-    });
-    if (i === 0) await fetchBookshelf();
-    await sleep(GROW_MS);
-  }
-  setRecFx(fx => (fx && String(fx.id).startsWith(id) ? null : fx));
-  setHighlightIsbns?.(isbns);
+  setRecFx(fx => (fx?.id === id ? null : fx));
+  return recs;
+}
+
+// 1冊を配置し、根拠の本からツタを伸ばして育てる演出を出す
+export async function showRecommendation(rec, { fetchBookshelf, setRecFx, setHighlightIsbns }) {
+  const placed = await presentRecommendation(rec.id);
+  const id = `grow-${rec.id}`;
+  setRecFx({ id, phase: "growing", basisIsbns: rec.basis_isbns || [rec.anchor_isbn], newIsbn: rec.isbn,
+             waitingIsbns: [] });
+  await fetchBookshelf();
+  setHighlightIsbns?.([rec.isbn]);
+  sleep(GROW_MS).then(() => setRecFx(fx => (fx?.id === id ? null : fx)));
   return placed;
 }
 

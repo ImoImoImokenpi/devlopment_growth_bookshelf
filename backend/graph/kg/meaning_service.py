@@ -210,15 +210,27 @@ class MeaningService:
         }
 
     # ------------------------------------------------------------ 抽出（6.1）
-    def extract(self, session_id: str, *, target_isbn: str | None = None,
+    def extract(self, session_id: str, *, target_isbn: str | None = None, cluster_id: str | None = None,
                 elapsed_ms: int | None = None) -> list[dict]:
         """対話の発言から意味づけを取り出して proposed で残し、確認の情報を返す。
-        target_isbn: 「理由が違う」で聞き直したときは、その本についての意味づけだけを残す。"""
+        target_isbn: 「理由が違う」で聞き直したときは、その本についての意味づけだけを残す。
+        cluster_id: 2段階の対話（第5部）で、そのまとまりについての発話と本だけから取り出す。
+        意味づけの phase は、第2段階（思い入れの本）のまとまりなら deep、それ以外は even。"""
         user_id = self.repo.session_user(session_id)
         if not user_id:
             raise ValueError(f"対話 {session_id!r} がありません")
         utts = self.repo.session_utterances(session_id)
         books = [b for b in self.repo.shelf_books(user_id) if b["tier"] is not None]
+        phase = None
+        if cluster_id:
+            cluster = next((c for c in self.repo.target_clusters(session_id) if c.id == cluster_id), None)
+            if cluster is None:
+                raise ValueError(f"まとまり {cluster_id!r} がありません")
+            utts = [u for u in utts if u.get("cluster_id") == cluster_id]
+            books = [b for b in books if b["isbn"] in set(cluster.isbns)]
+            phase = "deep" if cluster.kind == "deep" else "even"
+            if not any(u["speaker"] == "user" for u in utts):
+                return []
         bid = {f"B{i + 1}": b["isbn"] for i, b in enumerate(books)}
         isbn_to_bid = {v: k for k, v in bid.items()}
         uid, lines, n = {}, [], 0
@@ -269,7 +281,7 @@ class MeaningService:
                     theme_label=_short(x.theme.label, self.s.label_max_chars) if x.theme else None,
                     theme_kind=x.theme.kind if x.theme else None,
                     reason_text=_short(x.reason, self.s.label_max_chars), quote_text=_short(x.quote, 200),
-                    confidence=x.confidence))
+                    confidence=x.confidence, phase=phase))
             except Exception as e:  # noqa: BLE001
                 logger.warning("意味づけの候補を残せませんでした: %s", e)
                 self._log("extract_failed", user_id=user_id, session_id=session_id, kind=x.kind, detail=str(e)[:200])

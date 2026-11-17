@@ -1,25 +1,18 @@
-// 本棚との対話パネル（育つ本棚の右ペイン）。
+// 本棚との対話パネル（育つ本棚の右ペイン）。2段階の対話（docs/育つ本棚_実装定義_改訂.md 第5部）。
 //
-// 並べ替えを終えて「本棚と話す」を押すと開く。開いたら、待ち中の並べ替えを
-// すぐ保存してから /dialogue/start を呼び、知識グラフを読んだLLMが
-// 今回の並べ替えについて問いかけるところから会話が始まる。
-//
-// 会話の途中では意味づけを出さない。LLMが会話を締めくくったとき
-// （または持ち主が途中で「対話を終える」を押したとき）に /meanings/extract で意味づけを取り出し、
-// 持ち主に本ごとに確かめてもらう（MeaningReview.js。docs/meaning_method.md の8章）。
-// 確認のカードは、会話の流れの中（締めくくりのところ）に出す。「もう少し話す」で続けた会話は、その下に続く。
-// チェックを付け終えて、カードの下の「完了」を押すと、まとめて知識グラフに反映する。
-// 確かめたものだけが本棚の意味づけになり、そのあと「ほかにも当てはまる本」を尋ねる（拡張の提案）。
-// 「あとで答える」にした拡張の提案は、次の対話の最初に出す。
-//
-// 推薦: 意味づけをすべて確かめ終え、読んだ本についての意味づけを1件でも確かめていれば、自動で推薦を作って
-// 起点の本の右隣に配置する（/recommendations/generate。graph/kg/recommender.py）。仮置きはしない。
-// 配置した本は「未読」で入り、「新」の札が付いているあいだ選ぶと理由が出る（GridShelfView・recommend/Provisional.js）。
-// 推薦を作るのは、この自動の1回だけ（本棚の上の「推薦を見る」はなくした）。
+// どのまとまりを聞くか・いつ次へ移るか・いつ段階を変えるかはサーバー（graph/kg/dialogue_flow.py）が決める。
+//   第1段階: 本棚のまとまり（隣り合う3〜5冊）について順に問う。1つのまとまりで2往復まで。
+//            まとまりを聞き終えると（cluster_done）、そのまとまりの意味づけを取り出して本ごとに確かめてもらい
+//            （/meanings/extract の cluster_id。MeaningReview.js）、すべて答えたら /dialogue/{id}/next で次へ進む
+//   第2段階: 決まった文で、特に思い入れのある本をたずねる（候補のボタン・ほかの読んだ本・「特にない」）。
+//            選んだ本を3往復まで深掘りし、同じように確かめる
+//   推薦:    2段階が終わったら推薦を作り（/recommendations/generate）、得点の順に1冊ずつ配置して理由を見せる
+//            （/recommendations/{id}/present）。「次の推薦へ」で次の1冊。見せ終えたら（0冊でも）アンケートの案内を出す
+// 「あとで答える」にした拡張の提案は、対話の最初に出す。
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { MyBookshelfContext } from "../../context/MyBookshelfContext";
 import { useShelfWorkspace } from "../../context/ShelfWorkspaceContext";
-import { runRecommendations } from "../recommend/Provisional";
+import { createRecommendations, showRecommendation } from "../recommend/Provisional";
 import { SeekProgress } from "../recommend/RecProgress";
 import { FEATURES } from "../../config/features";
 import MeaningReview, { ExtensionBox } from "./MeaningReview";
@@ -38,8 +31,7 @@ async function postJson(path, body) {
   return data;
 }
 
-// origin: 対話がどう始まったか（評価用に記録する）。{ trigger: "button" | "book" | "prompt", selectedIsbn, prompt? }
-export default function DialoguePanel({ onClose, origin }) {
+export default function DialoguePanel({ onClose }) {
   const { myBookshelf, fetchBookshelf } = useContext(MyBookshelfContext);
   const {
     flushLayoutSync, setHighlightIsbns, setConceptHighlight,
@@ -47,29 +39,26 @@ export default function DialoguePanel({ onClose, origin }) {
   } = useShelfWorkspace();
 
   const [sessionId, setSessionId] = useState(null);
-  // 会話の流れ。{ role: "assistant" | "user", text } と、締めくくりの確認 { type: "review", round }
+  // 会話の流れ。{ role: "assistant" | "user", text }・確認 { type: "review", round }・
+  // 第2段階の選択 { type: "cherish", candidates, others }
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [acceptedCount, setAcceptedCount] = useState(0);
-  // LLMが会話を締めくくったら true。入力欄の代わりに終了の操作を出す
-  const [done, setDone] = useState(false);
-  // 直近の締めくくりで加わった件数（下の帯に出す）
-  const [lastGrownCount, setLastGrownCount] = useState(0);
-  // 締めくくりごとに取り出した意味づけ（持ち主が確かめる。/meanings/extract の meanings）。reviews[round]
+  // stage: talk（答えを入力）/ review（まとまりの意味づけを確かめている）/ cherish（思い入れの本を選ぶ）/
+  //        recommend（推薦を見せている）/ end（アンケートの案内）
+  const [stage, setStage] = useState("talk");
+  const [phase, setPhase] = useState(1);
+  // まとまりごとに取り出した意味づけ（reviews[round]）と、答え終えた数
   const [reviews, setReviews] = useState([]);
-  const roundCountRef = useRef(0);
-  // 締めくくりごとの、答え終えた意味づけの数
   const [settled, setSettled] = useState({});
-  // 「あとで答える」にした拡張の提案（対話の最初に出す）
+  const advancedRef = useRef({});   // round → /next を呼んだか
+  const roundCountRef = useRef(0);
   const [deferredExt, setDeferredExt] = useState(null);
-  // この締めくくりで確かめた意味づけの数（1件でもあれば推薦を作る）と、推薦を試したか
-  const roundConfirmedRef = useRef(0);
-  const autoDoneRef = useRef(false);
   const [llmMode, setLlmMode] = useState(null); // "off" | "mock" | "live"
-  // 締めくくりのあとの推薦 { status: "loading" | "placed" | "error", round, recs, seek, error }
-  const [auto, setAuto] = useState(null);
+  // 推薦 { status: "loading" | "showing" | "error", recs, index, seek, error }
+  const [rec, setRec] = useState(null);
   const listRef = useRef(null);
   const startedRef = useRef(false);
 
@@ -79,32 +68,77 @@ export default function DialoguePanel({ onClose, origin }) {
     return map;
   }, [myBookshelf]);
 
-  const hasUserMessage = messages.some(m => m.role === "user");
+  const hover = (isbns) => setConceptHighlight(isbns?.length ? { color: HIGHLIGHT_COLOR, isbns } : null);
 
-  const start = useCallback(async () => {
+  // ── 推薦: 作って、1冊ずつ見せる ──
+  const presentAt = useCallback(async (recs, index) => {
+    if (index >= recs.length) { setStage("end"); return; }
+    setRec(r => ({ ...(r || {}), status: "showing", recs, index, placing: true }));
+    try {
+      await showRecommendation(recs[index], { fetchBookshelf, setRecFx, setHighlightIsbns });
+      setRec(r => ({ ...r, placing: false }));
+    } catch (err) {
+      setRec(r => ({ ...r, status: "error", error: err.message }));
+    }
+  }, [fetchBookshelf, setRecFx, setHighlightIsbns]);
+
+  const startRecommendations = useCallback(async (sid) => {
+    setStage("recommend");
+    setRec({ status: "loading" });
+    const onProgress = (p) => setRec(r => (r?.status === "loading" ? { ...r, seek: p } : r));
+    try {
+      const recs = await createRecommendations({ sessionId: sid, flushLayoutSync, setRecFx, onProgress });
+      if (!recs.length) { setRec({ status: "showing", recs: [], index: 0 }); setStage("end"); return; }
+      await presentAt(recs, 0);
+    } catch (err) {
+      setRec({ status: "error", error: err.message });
+      setStage("end");
+    }
+  }, [flushLayoutSync, setRecFx, presentAt]);
+
+  // ── サーバーが返した次の一歩を画面に反映する（question / answer / cherish / done） ──
+  const applyStep = useCallback(async (data, sid) => {
+    if (data.phase) setPhase(data.phase);
+    if (data.type === "done") { await startRecommendations(sid); return; }
+    if (data.type === "cherish") {
+      setMessages(prev => [...prev, { role: "assistant", text: data.message },
+        { type: "cherish", candidates: data.candidates || [], others: data.others || [] }]);
+      setHighlightIsbns((data.candidates || []).map(c => c.isbn));
+      setStage("cherish");
+      return;
+    }
+    setMessages(prev => [...prev, { role: "assistant", text: data.message }]);
+    setHighlightIsbns(data.focus_isbns || []);
+    if (!data.cluster_done) { setStage("talk"); return; }
+    // まとまりを聞き終えた: そのまとまりの意味づけを取り出し、確かめてもらう（なければすぐ次へ）
+    setStage("review");
+    const res = await postJson("/meanings/extract", { session_id: sid, cluster_id: data.cluster_id });
+    const cards = res.meanings || [];
+    if (!cards.length) {
+      await applyStep(await postJson(`/dialogue/${sid}/next`), sid);
+      return;
+    }
+    const round = roundCountRef.current++;
+    setReviews(prev => [...prev, cards]);
+    setMessages(prev => [...prev, { type: "review", round }]);
+  }, [setHighlightIsbns, startRecommendations]);
+
+  const run = useCallback(async (fn) => {
     setBusy(true);
     setError(null);
-    try {
-      await flushLayoutSync();
-      const data = await postJson("/dialogue/start", {
-        trigger: origin?.trigger || "button",
-        selected_isbn: origin?.selectedIsbn || null,
-        prompt: origin?.prompt || null, // 本棚からの問いかけから始めたとき（その問いが最初のひと言になる）
-      });
-      setSessionId(data.session_id);
-      // ここから先の並べ替えは「対話の中の移動」として記録される
-      dialogueSessionIdRef.current = data.session_id;
-      setMessages([{ role: "assistant", text: data.message }]);
-      setHighlightIsbns(data.focus_isbns || []);
-      setDeferredExt(data.deferred_extension || null);
-      // 対話が始まると「前回の対話より後に加わった本」の印は消えるので、本棚を取り直す
-      fetchBookshelf();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }, [flushLayoutSync, setHighlightIsbns, dialogueSessionIdRef, fetchBookshelf, origin]);
+    try { await fn(); } catch (err) { setError(err.message); } finally { setBusy(false); }
+  }, []);
+
+  const start = useCallback(() => run(async () => {
+    await flushLayoutSync();
+    const data = await postJson("/dialogue/start");
+    setSessionId(data.session_id);
+    // ここから先の並べ替えは「対話の中の移動」として記録される
+    dialogueSessionIdRef.current = data.session_id;
+    setDeferredExt(data.deferred_extension || null);
+    fetchBookshelf();
+    await applyStep(data, data.session_id);
+  }), [run, flushLayoutSync, dialogueSessionIdRef, fetchBookshelf, applyStep]);
 
   // モック・停止中は本番と見分けられるよう、タイトルの横に印を出す
   useEffect(() => {
@@ -127,108 +161,48 @@ export default function DialoguePanel({ onClose, origin }) {
     dialogueSessionIdRef.current = null;
   }, [setHighlightIsbns, setConceptHighlight, dialogueSessionIdRef]);
 
-  // 新しい発言や、加わった意味づけ・おすすめが出たら一番下へ
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
-  }, [messages, busy, auto]);
+  }, [messages, busy, rec, stage]);
 
-  // 確かめた意味づけをもとに推薦を作り、本棚に配置する（理由は「新」の札の本を選ぶと出る）
-  // 本棚には「本を探し中」の札と、根拠の本から伸びるツタで新しい本が育つ演出を出す（recommend/Provisional.js）
-  const autoRecommend = useCallback(async (round) => {
-    setAuto({ status: "loading", round });
-    const onProgress = (p) => setAuto(a => (a?.status === "loading" ? { ...a, seek: p } : a));
-    try {
-      const placed = await runRecommendations({ flushLayoutSync, fetchBookshelf, setRecFx, setHighlightIsbns, onProgress });
-      setAuto({ status: "placed", round, recs: placed });
-    } catch (err) {
-      setAuto({ status: "error", round, error: err.message });
-    }
-  }, [flushLayoutSync, fetchBookshelf, setRecFx, setHighlightIsbns]);
-
-  // LLMの返事を画面に反映する（返事・締めくくりで共通）。
-  // 締めくくりの意味づけはサーバー側ですでに本棚に加わっているので、見せるだけ
-  const applyResponse = async (data) => {
-    setMessages(prev => [...prev, { role: "assistant", text: data.message }]);
-    setHighlightIsbns(data.focus_isbns || []);
-    setDone(!!data.done);
-    if (!data.done) return;
-    // 意味づけを取り出し、持ち主に本ごとに確かめてもらう（確かめるまでは本棚に加えない）
-    setLastGrownCount(0);
-    roundConfirmedRef.current = 0;
-    autoDoneRef.current = false;
-    try {
-      const res = await postJson("/meanings/extract", { session_id: sessionId });
-      const cards = res.meanings || [];
-      if (!cards.length) return;
-      const round = roundCountRef.current++;
-      setReviews(prev => [...prev, cards]);
-      // 確認のカードを、締めくくりの発言のすぐ下（会話の流れの中）に置く
-      setMessages(prev => [...prev, { type: "review", round }]);
-    } catch (err) {
-      setError(err.message);
-    }
-  };
-
-  // 意味づけが本棚に加わった（確かめた・言い直した・拡張の提案で本が増えた）
-  // 推薦の起点になるのは、読んだ本についての意味づけ（basis = experience）だけ。読んでない本についての
-  // 期待（expectation）しか確かめなかった対話では、推薦を作らない（第4部 改訂版 4.7）
-  const onConfirmed = useCallback((_conceptId, meaning) => {
+  const onConfirmed = useCallback(() => {
     setAcceptedCount(n => n + 1);
-    setLastGrownCount(n => n + 1);
     refreshGrowth();
-    if (meaning && meaning.basis !== "expectation") roundConfirmedRef.current += 1;
   }, [refreshGrowth]);
   const onSettled = useCallback((round) => setSettled(prev => ({ ...prev, [round]: (prev[round] || 0) + 1 })), []);
   const onAddCards = useCallback((round, more) => setReviews(prev => prev.map((c, i) => (i === round ? [...c, ...more] : c))), []);
 
-  // いちばん新しい締めくくりの意味づけをすべて確かめ終えたら、experience の意味づけを1件でも確かめていれば推薦を1回だけ作る
+  // いちばん新しいまとまりの意味づけをすべて確かめ終えたら、次へ進む（1回だけ）
   const lastRound = reviews.length - 1;
   const lastCards = reviews[lastRound] || [];
   const lastSettled = settled[lastRound] || 0;
   useEffect(() => {
-    if (lastCards.length === 0 || autoDoneRef.current || lastSettled < lastCards.length) return;
-    autoDoneRef.current = true;
-    if (roundConfirmedRef.current > 0) autoRecommend(lastRound);
-  }, [lastSettled, lastCards.length, lastRound, autoRecommend]);
+    if (stage !== "review" || lastCards.length === 0 || lastSettled < lastCards.length) return;
+    if (advancedRef.current[lastRound]) return;
+    advancedRef.current[lastRound] = true;
+    run(async () => applyStep(await postJson(`/dialogue/${sessionId}/next`), sessionId));
+  }, [stage, lastSettled, lastCards.length, lastRound, run, applyStep, sessionId]);
 
-  const undecidedCount = Math.max(0, lastCards.length - lastSettled);
-
-  const send = async () => {
+  const send = () => {
     const text = input.trim();
-    if (!text || !sessionId || busy) return;
+    if (!text || !sessionId || busy || stage !== "talk") return;
     setInput("");
-    setError(null);
     setMessages(prev => [...prev, { role: "user", text }]);
-    setBusy(true);
-    try {
+    run(async () => {
       await flushLayoutSync();
-      applyResponse(await postJson(`/dialogue/${sessionId}/message`, { text }));
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setBusy(false);
-    }
+      await applyStep(await postJson(`/dialogue/${sessionId}/message`, { text }), sessionId);
+    });
   };
 
-  // 途中で「対話を終える」を押したとき: すぐ閉じず、LLMに締めくくらせて確認を出す
-  const wrapUp = async () => {
-    if (!sessionId || busy) return;
-    setError(null);
-    setBusy(true);
-    try {
-      await flushLayoutSync();
-      applyResponse(await postJson(`/dialogue/${sessionId}/wrap-up`));
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setBusy(false);
-    }
+  const chooseCherish = (isbn, label) => {
+    if (busy) return;
+    setMessages(prev => [...prev.filter(m => m.type !== "cherish"), { role: "user", text: label }]);
+    run(async () => applyStep(await postJson(`/dialogue/${sessionId}/cherish`, { isbn }), sessionId));
   };
 
-  // 締めくくりのあとも話を続けられる（取り出した意味づけは画面に残り、あとからでも確かめられる）
-  const continueTalking = () => {
-    setConceptHighlight(null);
-    setDone(false);
+  const nextRecommendation = () => {
+    if (!rec?.recs || rec.placing) return;
+    presentAt(rec.recs, rec.index + 1);
   };
 
   const finish = async () => {
@@ -241,12 +215,6 @@ export default function DialoguePanel({ onClose, origin }) {
     onClose();
   };
 
-  // ヘッダーの「対話を終える」: 話した内容があればまず締めくくり、なければそのまま閉じる
-  const onHeaderEnd = () => {
-    if (sessionId && !done && hasUserMessage) wrapUp();
-    else finish();
-  };
-
   const onKeyDown = (e) => {
     // 日本語入力の変換確定のEnterでは送らない
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -254,6 +222,9 @@ export default function DialoguePanel({ onClose, origin }) {
       send();
     }
   };
+
+  const undecided = Math.max(0, lastCards.length - lastSettled);
+  const current = rec?.recs?.[rec.index];
 
   return (
     <aside style={s.panel}>
@@ -264,26 +235,31 @@ export default function DialoguePanel({ onClose, origin }) {
             {llmMode === "mock" && <span style={s.modeBadge}>モック</span>}
             {llmMode === "off" && <span style={{ ...s.modeBadge, ...s.modeBadgeOff }}>停止中</span>}
           </div>
-          {acceptedCount > 0 && <div style={s.sub}>意味づけ +{acceptedCount}</div>}
+          <div style={s.sub}>
+            {stage === "recommend" || stage === "end" ? "おすすめ" : phase === 2 ? "思い入れのある本" : "本棚の並びについて"}
+            {acceptedCount > 0 && `　意味づけ +${acceptedCount}`}
+          </div>
         </div>
-        <button style={s.endBtn} onClick={onHeaderEnd} disabled={busy}>終える</button>
+        <button style={s.endBtn} onClick={finish} disabled={busy}>終える</button>
       </div>
 
       <div ref={listRef} style={s.list}>
         {messages.map((m, i) => {
           if (m.type === "review") {
             return (
-              <div key={`review-${m.round}`}>
-                <MeaningReview
-                  cards={reviews[m.round] || []}
-                  onAddCards={(more) => onAddCards(m.round, more)}
-                  onHover={(isbns) => setConceptHighlight(isbns?.length ? { color: HIGHLIGHT_COLOR, isbns } : null)}
-                  onConfirmed={onConfirmed}
-                  onSettled={() => onSettled(m.round)}
-                />
-                {auto?.round === m.round && <AutoRecommendBlock auto={auto} titleByIsbn={titleByIsbn} />}
-              </div>
+              <MeaningReview
+                key={`review-${m.round}`}
+                cards={reviews[m.round] || []}
+                onAddCards={(more) => onAddCards(m.round, more)}
+                onHover={hover}
+                onConfirmed={onConfirmed}
+                onSettled={() => onSettled(m.round)}
+              />
             );
+          }
+          if (m.type === "cherish") {
+            return <CherishChoice key={`cherish-${i}`} candidates={m.candidates} others={m.others}
+                                  disabled={busy} onChoose={chooseCherish} />;
           }
           return (
             <div key={i}>
@@ -294,18 +270,21 @@ export default function DialoguePanel({ onClose, origin }) {
               {i === 0 && deferredExt && (
                 <div style={s.review}>
                   <div style={s.reviewTitle}>前回の続き</div>
-                  <ExtensionBox
-                    meaningId={deferredExt.meaning_id}
-                    initial={deferredExt}
-                    onHover={(isbns) => setConceptHighlight(isbns?.length ? { color: HIGHLIGHT_COLOR, isbns } : null)}
-                    onConfirmed={onConfirmed}
-                  />
+                  <ExtensionBox meaningId={deferredExt.meaning_id} initial={deferredExt} onHover={hover}
+                                onConfirmed={onConfirmed} />
                 </div>
               )}
             </div>
           );
         })}
 
+        {rec && <RecommendBlock rec={rec} current={current} titleByIsbn={titleByIsbn} />}
+        {stage === "end" && (
+          <div style={s.review}>
+            <div style={s.reviewTitle}>おすすめは以上です</div>
+            <div style={s.recMeta}>アンケートに進んでください。「終える」で対話を閉じます。</div>
+          </div>
+        )}
         {busy && <div style={s.thinking}>考え中…</div>}
         {error && (
           <div style={s.error}>
@@ -315,21 +294,7 @@ export default function DialoguePanel({ onClose, origin }) {
         )}
       </div>
 
-      {done ? (
-        <div style={s.bottomBar}>
-          <div style={s.bottomText}>
-            {undecidedCount > 0
-              ? `確かめていない意味づけが${undecidedCount}件あります`
-              : lastGrownCount > 0
-                ? `✓ 意味づけが${lastGrownCount}件、本棚に加わりました`
-                : "おつかれさまでした"}
-          </div>
-          <div style={s.bottomActions}>
-            <button style={s.secondaryBtn} onClick={continueTalking}>もう少し話す</button>
-            <button style={s.primaryBtn} onClick={finish}>終える</button>
-          </div>
-        </div>
-      ) : (
+      {stage === "talk" && (
         <div style={s.inputRow}>
           <textarea
             style={s.input}
@@ -349,40 +314,93 @@ export default function DialoguePanel({ onClose, origin }) {
           </button>
         </div>
       )}
+      {stage === "review" && (
+        <div style={s.bottomBar}>
+          <div style={s.bottomText}>
+            {undecided > 0 ? `上の意味づけを確かめてください（あと${undecided}件）` : "次へ進んでいます…"}
+          </div>
+        </div>
+      )}
+      {stage === "recommend" && rec?.status === "showing" && current && (
+        <div style={s.bottomBar}>
+          <div style={s.bottomActions}>
+            <button style={{ ...s.primaryBtn, ...(rec.placing ? s.disabled : {}) }} onClick={nextRecommendation}
+                    disabled={rec.placing}>
+              {rec.index + 1 < rec.recs.length ? "次の推薦へ" : "おすすめを終える"}
+            </button>
+          </div>
+        </div>
+      )}
+      {stage === "end" && (
+        <div style={s.bottomBar}>
+          <div style={s.bottomActions}>
+            <button style={s.primaryBtn} onClick={finish}>終える</button>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }
 
-// 締めくくりのあとの推薦。配置した本の一覧（理由は本棚で「新」の札の本を選ぶと出る）。
-// 研究者用に、その回のロジック（/research/recommendations）を新しいタブで開くリンクを付ける
-function AutoRecommendBlock({ auto, titleByIsbn }) {
-  if (auto.status === "loading") {
+// 第2段階: 思い入れのある本を選ぶ（候補のボタン・ほかの読んだ本・「特にない」）
+function CherishChoice({ candidates, others, disabled, onChoose }) {
+  const [other, setOther] = useState("");
+  return (
+    <div style={s.review}>
+      <div style={s.chips}>
+        {candidates.map(c => (
+          <button key={c.isbn} style={s.choiceBtn} disabled={disabled} onClick={() => onChoose(c.isbn, `『${c.title}』`)}>
+            『{c.title}』
+          </button>
+        ))}
+      </div>
+      {others.length > 0 && (
+        <div style={s.otherRow}>
+          <select style={s.select} value={other} onChange={e => setOther(e.target.value)} disabled={disabled}>
+            <option value="">ほかの本から選ぶ</option>
+            {others.map(o => <option key={o.isbn} value={o.isbn}>{o.title}</option>)}
+          </select>
+          <button style={{ ...s.secondaryBtn, ...(!other ? s.disabled : {}) }} disabled={disabled || !other}
+                  onClick={() => onChoose(other, `『${others.find(o => o.isbn === other)?.title}』`)}>
+            この本
+          </button>
+        </div>
+      )}
+      <button style={s.linkBtn} disabled={disabled} onClick={() => onChoose(null, "特にない")}>特にない</button>
+    </div>
+  );
+}
+
+// 推薦を1冊ずつ見せる（理由・起点の本・内容紹介の該当部分）
+function RecommendBlock({ rec, current, titleByIsbn }) {
+  if (rec.status === "loading") {
     return (
       <div style={s.review}>
         <div style={s.reviewTitle}>確かめた意味づけをもとに、本を探しています</div>
-        <div style={s.item}><SeekProgress {...(auto.seek || { pct: 1, next: 8, label: "準備しています" })} /></div>
+        <div style={s.item}><SeekProgress {...(rec.seek || { pct: 1, next: 8, label: "準備しています" })} /></div>
       </div>
     );
   }
-  // 推薦があればその回、なければいちばん新しい回（失敗した回も記録されている）を開く
   const logic = FEATURES.researchLinks && (
-    <a style={s.logicLink} href={`/research/recommendations${auto.recs?.length ? `?rec=${auto.recs[0].id}` : ""}`}
+    <a style={s.logicLink} href={`/research/recommendations${current ? `?rec=${current.id}` : ""}`}
        target="_blank" rel="noopener noreferrer">この推薦のロジックを見る（研究者用）↗</a>
   );
-  if (auto.status === "error") return <div style={s.autoNote}>推薦を作れませんでした（{auto.error}）{logic}</div>;
-  if (!auto.recs?.length) {
-    return <div style={s.autoNote}>今回は、理由をはっきり示せる本が見つからなかったので、推薦はありません{logic}</div>;
+  if (rec.status === "error") return <div style={s.autoNote}>推薦を作れませんでした（{rec.error}）{logic}</div>;
+  if (!rec.recs?.length) {
+    return <div style={s.autoNote}>今回は、理由をはっきり示せる本が見つからなかったので、おすすめはありません{logic}</div>;
   }
+  if (!current) return null;
   return (
     <div style={s.review}>
-      <div style={s.reviewTitle}>本棚に{auto.recs.length}冊が育ちました</div>
-      {auto.recs.map(r => (
-        <div key={r.id} style={s.item}>
-          <div style={s.recTitle}>『{r.title}』</div>
-          <div style={s.recMeta}>『{titleByIsbn[r.anchor_isbn] || "起点の本"}』の右隣</div>
-        </div>
-      ))}
-      <div style={s.recMeta}>「未読」の本として入りました。「新」の札の本を選ぶと、理由が出ます。読み終えたら、本のメニューで「読んだ」にしてください。</div>
+      <div style={s.reviewTitle}>おすすめ {rec.index + 1} / {rec.recs.length}</div>
+      <div style={s.item}>
+        <div style={s.recTitle}>『{current.title}』</div>
+        <div style={s.recReason}>{current.reason_text}</div>
+        {current.link_type === "content" && current.evidence_text && (
+          <div style={s.recMeta}>内容紹介より: …{current.evidence_text}…</div>
+        )}
+        <div style={s.recMeta}>『{titleByIsbn[current.anchor_isbn] || "起点の本"}』の右隣に置きました（未読）</div>
+      </div>
       {logic}
     </div>
   );
@@ -488,6 +506,15 @@ const s = {
     background: "#fff", color: "#6b5a3e", fontSize: 13, fontWeight: 600, cursor: "pointer",
   },
   disabled: { opacity: 0.5, cursor: "not-allowed" },
+  choiceBtn: {
+    padding: "7px 12px", borderRadius: 999, border: `1px solid ${ACCENT}`,
+    background: "#fff", color: "#6b5a3e", fontSize: 12.5, fontWeight: 600, cursor: "pointer",
+  },
+  otherRow: { display: "flex", gap: 8, alignItems: "center", marginTop: 10, flexWrap: "wrap" },
+  select: {
+    flex: 1, minWidth: 0, padding: "7px 8px", borderRadius: 8, border: "1px solid #e0d8c0",
+    fontSize: 12.5, background: "#fff", color: "#2a1f0e",
+  },
   // おすすめ
   rec: { marginTop: 10, paddingLeft: 26 },
   recBtn: {

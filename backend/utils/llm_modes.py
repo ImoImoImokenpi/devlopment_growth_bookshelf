@@ -64,6 +64,8 @@ class MockClient:
             return self._extract_meanings(messages)
         if "options" in props:
             return self._rephrase(messages)
+        if "move_on" in props:
+            return self._cluster_turn(messages)
         books = re.findall(r"- (B\d+)「(.+?)」", "\n".join(system_blocks))
         note = messages[-1]["content"] if messages and messages[-1]["role"] == "system" else ""
         user_texts = [
@@ -175,6 +177,31 @@ class MockClient:
             if w not in words and w not in ("理由", "文", "テーマ", "ラベル"):
                 words.append(w)
         return json.dumps({"subjects": words[:3], "terms": words[:5]}, ensure_ascii=False)
+
+    @staticmethod
+    def _cluster_turn(messages: list[dict]) -> str:
+        """2段階の対話の1往復（graph/kg/dialogue_flow.py）。最初はまとまりの本の並びをたずね、
+        持ち主が「特に」「ない」と答えたか、残りの往復が 0 ならお礼を言って次へ移る。"""
+        content = messages[-1]["content"] if messages else ""
+        titles = re.findall(r"- B\d+『(.+?)』", content)
+        remaining = re.search(r"# 残りの往復\n(\d+)", content)
+        remaining = int(remaining.group(1)) if remaining else 0
+        said = re.findall(r"持ち主: (.+)", content)
+        if "最初の問い" in content:
+            if "読み終えました" in content and titles:
+                msg = f"『{titles[0]}』を読み終えたんですね。読んでみてどうでしたか？（モック）"
+            elif "思い入れ" in content and titles:
+                msg = f"『{titles[0]}』には、どんな思い入れがありますか？（モック）"
+            else:
+                names = "』と『".join(titles[:3]) or "この本"
+                msg = f"『{names}』を並べているのはなぜですか？（モック）"
+            return json.dumps({"message": msg, "move_on": False}, ensure_ascii=False)
+        last = said[-1] if said else ""
+        if remaining <= 0 or ("特に" in last and "ない" in last):
+            return json.dumps({"message": "教えてくださって、ありがとうございます。（モック）", "move_on": True},
+                              ensure_ascii=False)
+        return json.dumps({"message": "なるほど。そう感じたのは、どんなときでしたか？（モック）", "move_on": False},
+                          ensure_ascii=False)
 
     @staticmethod
     def _rerank(messages: list[dict]) -> str:

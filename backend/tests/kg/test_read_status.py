@@ -16,7 +16,6 @@ import read_status as rs
 from database import Base
 from graph.kg.models import MeaningIn, ThemeIn
 from models import ReadStatusLog, ShelfLayout
-from routers import dialogue
 
 from .base import USER, at, isbn
 from .test_recommender import A, FakeSearch, RecommenderTestBase, nb
@@ -107,14 +106,10 @@ class ReadStatusTest(RecommenderTestBase):
                                  reason_text="転職のヒントになりそう", themes=[ThemeIn(id="TH1", label="転職")]))
         self.repo.create_question_cue(USER, "placement", [isbn(3), isbn(4)], source="accepted", at=at(1))
         rs.set_status(self.db, USER, self.rows(1), rs.READ)                    # 読み終えた
-        books = [{"isbn": isbn(n), "title": f"本{n}"} for n in (1, 2, 3, 4)]
-        ids = {isbn(n): f"B{n}" for n in (1, 2, 3, 4)}
-        with mock.patch("routers.recommendations._repo", return_value=self.repo):
-            cue = dialogue._question_cue(USER, books, ids)
-            self.assertEqual(cue["kind"], "read_completed")                     # 読み終えた本を先に
-            self.assertIn("『本1』を読み終えました", cue["note"])
-            self.assertIn("転職のヒントになりそう", cue["note"])                   # 読む前の期待と比べる
-            self.assertIsNone(dialogue._question_cue(USER, books, ids))         # 推薦の並びについては問わない
+        cue = self.repo.take_question_cue(USER, "S2")
+        self.assertEqual((cue["kind"], cue["isbns"]), ("read_completed", [isbn(1)]))   # 読み終えた本の問いだけ
+        self.assertIsNone(self.repo.take_question_cue(USER, "S3"))                    # 推薦の並びについては問わない
+        # 2段階の対話では、この本を1冊のまとまりとして最初に聞き、読む前の期待と比べる（tests/kg/test_dialogue_flow.py）
         self.assertEqual([m["text"] for m in self.repo.expectation_meanings(USER, isbn(1))], ["転職のヒントになりそう"])
 
     def test_sync_writes_states(self):
@@ -136,13 +131,7 @@ class ReadStatusTest(RecommenderTestBase):
         m = self.evoc(1)
         owned = {b["isbn"] for b in self.repo.extension_context(m.id)["owned"]}   # 拡張の提案の候補
         self.assertNotIn(isbn(3), owned)
-        # 対話の本の一覧と、前回からの変化からも外す
-        books = [{"isbn": isbn(n), "title": f"本{n}"} for n in (1, 2, 3, 4)]
-        with mock.patch.object(dialogue.store, "get_shelf_books", return_value=books),              mock.patch.object(dialogue, "_dormant", return_value={isbn(3)}):
-            self.assertEqual([b["isbn"] for b in dialogue._active_books(USER)], [isbn(1), isbn(2), isbn(4)])
-        changes = dialogue._without_dormant({"added_isbns": [isbn(3), isbn(4)], "moved": [{"isbn": isbn(3)}],
-                                             "recommended": {isbn(3): "x"}}, {isbn(3)})
-        self.assertEqual((changes["added_isbns"], changes["moved"], changes["recommended"]), ([isbn(4)], [], {}))
+        # 対話の問いかけの対象（まとまり）からも外す（tests/kg/test_dialogue_plan.py）
         # 読み終えたら材料に戻り、読み終えた本の問いが出る
         rs.set_status(self.db, USER, self.rows(3), rs.READ)
         self.assertEqual(rs.dormant_isbns(self.db, USER), set())

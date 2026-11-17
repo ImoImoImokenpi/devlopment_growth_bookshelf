@@ -10,7 +10,11 @@
   経路の種類       通った推薦のうち、意味の経路（件名・検索語）を含むものの割合（Recommendation.paths）
   link_type の内訳 content と bibliographic の数
   読了             推薦から入れた本（acquired_via = recommendation）のうち、実験期間中に read になったもの（read_status_log）
-読むだけで、何も書き換えない。
+条件をまたいで:
+  書誌的な距離     推薦本が起点の本と同じ著者・同じ NDC である割合
+  条件間の重なり   同じ batch（同じ時点の4条件）で proposed と同じ本を出した割合
+  本1冊あたりの往復数 最大・最小・平均・ばらつき（第5部 5.6）
+読むだけで、何も書き換えない。第三者判定用の CSV は scripts/export_judgement_csv.py。
 """
 from __future__ import annotations
 
@@ -59,7 +63,8 @@ def summarize(runs: list[dict], recs: list[dict], rejections: list[dict], acquir
         c["runs"] += 1
         c["recommendations"] += r["recommendations"]
         c["runs_with_zero"] += r["recommendations"] == 0
-        cond_of[r["user_id"]] = r["condition"] or "unknown"
+        if r.get("shown", True):   # 推薦から入れた本は見せた推薦だけ（裏の条件は本棚に置かない）
+            cond_of[r["user_id"]] = r["condition"] or "unknown"
     for x in rejections:
         if in_period(x["user_id"], x["created_at"]):
             out[x["condition"] or "unknown"]["rejections"][x["check"]] += 1
@@ -68,7 +73,8 @@ def summarize(runs: list[dict], recs: list[dict], rejections: list[dict], acquir
         if not in_period(r["user_id"], r["created_at"]):
             continue
         c = out[r["condition"] or "unknown"]
-        cond_of.setdefault(r["user_id"], r["condition"] or "unknown")
+        if r.get("shown", True):
+            cond_of.setdefault(r["user_id"], r["condition"] or "unknown")
         passed[r["condition"] or "unknown"] += 1
         try:
             paths = json.loads(r.get("paths") or "[]")
@@ -95,6 +101,54 @@ def summarize(runs: list[dict], recs: list[dict], rejections: list[dict], acquir
     return dict(out)
 
 
+def bibliographic_distance(recs: list[dict]) -> dict:
+    """条件ごとの書誌的な距離: 推薦本が起点の本と同じ著者・同じ NDC である割合（4.8）。
+    recs: [{condition, same_author, same_ndc}]"""
+    by: dict[str, list[dict]] = defaultdict(list)
+    for r in recs:
+        by[r["condition"] or "unknown"].append(r)
+    return {c: {"n": len(rs),
+                "same_author_ratio": round(sum(1 for r in rs if r["same_author"]) / len(rs), 3),
+                "same_ndc_ratio": round(sum(1 for r in rs if r["same_ndc"]) / len(rs), 3)}
+            for c, rs in by.items() if rs}
+
+
+def condition_overlap(recs: list[dict]) -> dict:
+    """条件間の重なり: 同じ batch（同じ時点の4条件）で、proposed の推薦と同じ本を出した割合（4.8）。
+    recs: [{condition, batch_id, isbn}]。batch ごとに |proposed ∩ その条件| / |proposed| を出し、平均する。"""
+    batches: dict[str, dict[str, set]] = defaultdict(lambda: defaultdict(set))
+    for r in recs:
+        if r.get("batch_id"):
+            batches[r["batch_id"]][r["condition"]].add(r["isbn"])
+    ratios: dict[str, list[float]] = defaultdict(list)
+    for conds in batches.values():
+        prop = conds.get("proposed")
+        if not prop:
+            continue
+        for c, isbns in conds.items():
+            if c != "proposed":
+                ratios[c].append(len(prop & isbns) / len(prop))
+        for c in ("baseline", "no_meaning_paths", "no_content_check"):
+            if c not in conds:
+                ratios[c].append(0.0)
+    return {c: {"batches": len(v), "mean_overlap": round(sum(v) / len(v), 3)} for c, v in ratios.items() if v}
+
+
+def turn_spread(clusters: list[dict]) -> dict:
+    """本1冊あたりの往復数の最大・最小・ばらつき（第5部 5.6・第6部 6.4）。
+    clusters: [{session_id, isbns, turns}]（skipped を除いたまとまり）。本の往復数は、その本を含むまとまりの往復数の和。"""
+    import statistics
+    per_book: dict[tuple, int] = defaultdict(int)
+    for c in clusters:
+        for i in c["isbns"]:
+            per_book[(c["session_id"], i)] += c["turns"] or 0
+    v = list(per_book.values())
+    if not v:
+        return {"books": 0}
+    return {"books": len(v), "max": max(v), "min": min(v), "mean": round(sum(v) / len(v), 3),
+            "stdev": round(statistics.pstdev(v), 3)}
+
+
 def collect(include_practice: bool = False) -> tuple:
     from database import SessionLocal
     from graph.kg.sync import get_repository
@@ -108,13 +162,18 @@ def collect(include_practice: bool = False) -> tuple:
         """
         MATCH (u:User)<-[:FOR_USER]-(x:RecommendationRun)
         RETURN u.id AS user_id, x.condition AS condition, x.created_at AS created_at,
+               coalesce(x.shown, true) AS shown,
                COUNT { (:Recommendation)-[:IN_RUN]->(x) } AS recommendations
         """, read=True)
     recs = repo._run(
         """
-        MATCH (u:User)<-[:FOR_USER]-(r:Recommendation)
+        MATCH (u:User)<-[:FOR_USER]-(r:Recommendation)-[:RECOMMENDS]->(b:Book)
+        OPTIONAL MATCH (r)-[:ANCHORED_AT]->(a:Book)
         RETURN u.id AS user_id, r.condition AS condition, r.created_at AS created_at,
-               r.link_type AS link_type, r.paths AS paths
+               r.link_type AS link_type, r.paths AS paths, coalesce(r.shown, true) AS shown,
+               r.batch_id AS batch_id, b.isbn AS isbn,
+               a IS NOT NULL AND EXISTS { (a)-[:WRITTEN_BY]->(:Person)<-[:WRITTEN_BY]-(b) } AS same_author,
+               a IS NOT NULL AND EXISTS { (a)-[:CLASSIFIED_AS]->(:NDC)<-[:CLASSIFIED_AS]-(b) } AS same_ndc
         """, read=True)
     rejections = repo.recommendation_rejections()
     db = SessionLocal()
@@ -129,12 +188,38 @@ def collect(include_practice: bool = False) -> tuple:
     return runs, recs, rejections, acquired, logs, starts
 
 
+def collect_clusters(starts: dict) -> list[dict]:
+    """問いかけたまとまり（skipped を除く）。実験を始めた利用者は、開始より後の対話だけ。"""
+    from graph.kg.sync import get_repository
+    rows = get_repository()._run(
+        """
+        MATCH (u:User)<-[:HELD_BY]-(s:Session)-[:TARGETS]->(t:TargetCluster) WHERE t.status <> 'skipped'
+        RETURN u.id AS user_id, s.id AS session_id, s.started_at AS started_at, t.isbns AS isbns, t.turns AS turns
+        """, read=True)
+    out = []
+    for r in rows:
+        st = starts.get(r["user_id"])
+        if st is None or _utc(r["started_at"]) >= _utc(st):
+            out.append(r)
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--practice", action="store_true", help="練習の記録（実験開始より前）も含める")
     ap.add_argument("--json", help="結果を書き出す JSON のパス")
     args = ap.parse_args()
-    result = summarize(*collect(args.practice))
+    runs, recs, rejections, acquired, logs, starts = collect(args.practice)
+    result = summarize(runs, recs, rejections, acquired, logs, starts)
+
+    def in_period(r):
+        st = starts.get(r["user_id"])
+        return st is None or (r["created_at"] is not None and _utc(r["created_at"]) >= _utc(st))
+
+    period_recs = [r for r in recs if in_period(r)]
+    extra = {"bibliographic_distance": bibliographic_distance(period_recs),
+             "condition_overlap": condition_overlap(period_recs),
+             "turns_per_book": turn_spread(collect_clusters(starts))}
     for cond, c in sorted(result.items()):
         print(f"== {cond}")
         print(f"  推薦の件数: {c['runs']}回 / {c['recommendations']}冊（1回あたり {c['recommendations_per_run']}、"
@@ -143,8 +228,12 @@ def main() -> None:
         print(f"  意味の経路を含む推薦: {c['with_meaning_path']}冊（割合 {c['meaning_path_ratio']}）")
         print(f"  link_type: {c['link_type'] or 'なし'}")
         print(f"  読了: 推薦から入れた {c['acquired']}冊のうち {c['read_in_period']}冊（割合 {c['read_ratio']}）")
+    print(f"== 書誌的な距離（同じ著者・同じ NDC の割合）: {extra['bibliographic_distance']}")
+    print(f"== 条件間の重なり（proposed と同じ本の割合）: {extra['condition_overlap']}")
+    print(f"== 本1冊あたりの往復数: {extra['turns_per_book']}")
     if args.json:
-        Path(args.json).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        Path(args.json).write_text(json.dumps({"by_condition": result, **extra}, ensure_ascii=False, indent=2),
+                                   encoding="utf-8")
         print(f"書き出しました: {args.json}")
 
 

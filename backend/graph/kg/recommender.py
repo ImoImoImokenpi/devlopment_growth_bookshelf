@@ -42,6 +42,10 @@
   意味の経路は "ALIGNED_WITH:MeaningのID:件名のID"・"HAS_TERM:MeaningのID:語" と、候補側の
   "HAS_SUBJECT:ISBN:件名のID"・"MATCHES:ISBN:語:場所"（場所は title か subject）。内容紹介は "DESCRIPTION:ISBN"。
 
+条件（第4部 4.7）: proposed（すべて）・baseline（意味づけを使わず、読んだ本の書誌ノードだけ。起点の本を seed_isbns に
+  限れる）・no_meaning_paths（意味の経路を作らない）・no_content_check（min_fit で落とさず、content の fit・evidence を検証しない）。
+  参加者に見せるのは proposed だけ（shown）。同じ時点の4条件は batch_id で束ね、NDL と内容紹介の結果を使い回す。
+
 推薦の記録（RecommendationRun）: 1回の推薦ごとに、起点のノード・除いた本の数・上位の候補と得点の内訳・
 LLM の提案と検証の結果を trace（JSON）に残す。研究者用の画面（/research/recommendations）がこれを読む。
 """
@@ -472,13 +476,18 @@ class Recommender:
             + list(r.get("utterances") or [])
         return "\n".join(dict.fromkeys(p for p in parts if p))
 
-    def seed_paths(self, user_id: str, condition: str, labels: dict | None = None) -> list[SeedPath]:
-        """labels を渡せば、経路のノードの表示名（テーマ・本・書誌ノード・検索語）を入れる。"""
+    def seed_paths(self, user_id: str, condition: str, labels: dict | None = None,
+                   seed_isbns: set[str] | None = None) -> list[SeedPath]:
+        """labels を渡せば、経路のノードの表示名（テーマ・本・書誌ノード・検索語）を入れる。
+        seed_isbns を渡せば、baseline の起点をその本に限る（問いかけたまとまりの本。proposed と範囲をそろえる）。"""
         labels = {} if labels is None else labels
         if condition == "baseline":
             out = self._baseline_seeds(user_id)
+            if seed_isbns is not None:
+                out = [sp for sp in out if sp.anchor_isbn in seed_isbns]
             self._fill_labels(out, labels)
             return out
+        meaning_paths = condition != "no_meaning_paths"
         rows = self.repo.recommend_meaning_seeds(user_id)
         cherished = set(self.repo.cherished_isbns(user_id))
         # テーマごとの強さ
@@ -525,7 +534,8 @@ class Recommender:
                 out.append(SeedPath(nodes=prefix_nodes + [f"{b['label']}:{b['key']}"],
                                     relations=prefix_rels + [bib_rel_id(b["rel"], r["isbn"], b["key"])],
                                     label=b["label"], key=b["key"], value=b["value"], rel=b["rel"], **common))
-            out += self._meaning_seeds(r, prefix_nodes, prefix_rels, common, labels)
+            if meaning_paths:
+                out += self._meaning_seeds(r, prefix_nodes, prefix_rels, common, labels)
 
         # つながり（connection）: どちらか一方の本の書誌ノード、と connection の意味づけの件名・検索語
         for mid, pair in conn.items():
@@ -543,7 +553,8 @@ class Recommender:
                     out.append(SeedPath(nodes=prefix_nodes + [f"{x['label']}:{x['key']}"],
                                         relations=[mid, bib_rel_id(x["rel"], holder["isbn"], x["key"])],
                                         label=x["label"], key=x["key"], value=x["value"], rel=x["rel"], **common))
-                out += self._meaning_seeds(a, prefix_nodes, [mid], common, labels)
+                if meaning_paths:
+                    out += self._meaning_seeds(a, prefix_nodes, [mid], common, labels)
                 labels[f"Book:{other['isbn']}"] = other["title"] or other["isbn"]
         for tid, lab in theme_label.items():
             labels[f"Theme:{tid}"] = lab
@@ -667,14 +678,14 @@ class Recommender:
 
     def generate_candidates(self, user_id: str, condition: str | None = None,
                             exclusions: dict | None = None, trace: dict | None = None,
-                            progress=None) -> list[ScoredCandidate]:
+                            progress=None, seed_isbns: set[str] | None = None) -> list[ScoredCandidate]:
         """段階A。起点のノード（強い順に max_seed_nodes 個）で NDL を探し、経路つきの候補にする。
         trace を渡せば、起点のノードと除いた本の数を記録する。"""
         s = self.settings
         ex = exclusions or self.repo.recommend_exclusions(user_id)
         condition = condition or ex.get("condition") or "proposed"
         labels = trace.setdefault("labels", {}) if trace is not None else {}
-        seeds = self.seed_paths(user_id, condition, labels)
+        seeds = self.seed_paths(user_id, condition, labels, seed_isbns)
         if not seeds:
             raise RecommendError("推薦の起点になる、確かめた意味づけがまだありません" if condition != "baseline"
                                  else "推薦の起点になる本がまだありません")
@@ -845,7 +856,7 @@ class Recommender:
         low_fit = []
         for c in cands:
             # 意味の経路（件名・検索語）だけで来た候補は、内容紹介が意味づけに合うときだけ残す
-            if not c.has_bib_path and (not c.description or c.fit < s.min_fit):
+            if condition != "no_content_check" and not c.has_bib_path and (not c.description or c.fit < s.min_fit):
                 low_fit.append(c.isbn)
                 continue
             kept.append(c)
@@ -1019,10 +1030,10 @@ class Recommender:
         if rec.link_type == "content":
             if not c.description:
                 return Problem("content_without_description", "内容紹介のない本で、内容から説明しています")
-            if c.fit < s.min_fit:
+            if condition != "no_content_check" and c.fit < s.min_fit:
                 return Problem("content_low_fit", f"内容の合い方が {s.min_fit} に届きません: {c.fit:.2f}")
             ev = _norm(rec.evidence_text)
-            if not ev or ev not in _norm(c.description):
+            if condition != "no_content_check" and (not ev or ev not in _norm(c.description)):
                 return Problem("evidence_not_in_description", f"evidence_text が内容紹介にありません: {rec.evidence_text}")
         else:
             if not any(r["type"] in BIB_RELS for r in grounding):
@@ -1121,20 +1132,24 @@ class Recommender:
                        "closeness": round(self._closeness(p), 4), "via": f"{p.via[0]}:{p.via[1]}"} for p in c.paths],
         }
 
-    def recommend(self, user_id: str, progress=None) -> list[dict]:
-        """段階A〜C を通し、検証を通った推薦を知識グラフに記録して返す（仮置きは呼び出し側）。
+    def recommend(self, user_id: str, progress=None, *, condition: str | None = None, shown: bool = True,
+                  batch_id: str | None = None, session_id: str | None = None,
+                  seed_isbns: set[str] | None = None) -> list[dict]:
+        """段階A〜C を通し、検証を通った推薦を知識グラフに記録して返す（配置は呼び出し側）。
+        condition を省くと利用者の条件。shown=False は推薦手法の評価のために裏で作るだけの推薦（4.7）。
         うまくいかなかったときも含め、1回ごとの記録（RecommendationRun）を残す。"""
         run_id = str(uuid.uuid4())
         trace: dict = {"settings": asdict(self.settings), "labels": {}}
         status, error, saved = "ok", None, []
-        condition = None
         rejections: list[dict] = []
         try:
-            ex = self.repo.recommend_exclusions(user_id)
-            condition = ex.get("condition") or "proposed"
+            ex = self.repo.recommend_exclusions(user_id, ignore_batch=batch_id)
+            condition = condition or ex.get("condition") or "proposed"
+            trace["condition"], trace["shown"] = condition, shown
             trace["exclusions"] = {"owned": len(ex["owned"]), "rejected": len(ex["rejected"]),
                                    "pending": len(ex["pending"]), "rejected_paths": len(ex.get("rejected_paths") or [])}
-            found = self.generate_candidates(user_id, condition, ex, trace=trace, progress=progress)
+            found = self.generate_candidates(user_id, condition, ex, trace=trace, progress=progress,
+                                             seed_isbns=seed_isbns)
             self._progress(progress, 62, 66, f"見つかった{len(found)}冊の内容紹介を読み、点数を付けています")
             cands = self.score_candidates(found, condition, trace=trace)
             trace["ranked"] = [self._cand_trace(c, i) for i, c in enumerate(cands, start=1)]
@@ -1149,7 +1164,7 @@ class Recommender:
             read = set(ex["read"]) if ex.get("read") is not None else None
             picked, rejections = self.choose(cands, condition, trace=trace, read=read)
             self._progress(progress, 90, 96, "本棚に置いています")
-            saved = self._save(user_id, condition, picked)
+            saved = self._save(user_id, condition, picked, shown=shown, batch_id=batch_id)
             trace["chosen"] = [{k: v for k, v in r.items() if k != "book"} for r in saved]
             if not saved:
                 status = "none_valid"
@@ -1168,7 +1183,8 @@ class Recommender:
                 self.repo.save_recommendation_run(
                     user_id, run_id, condition=condition, status=status, error=error,
                     trace_json=json.dumps(trace, ensure_ascii=False, default=str),
-                    recommendation_ids=[r["id"] for r in saved], at=self.now())
+                    recommendation_ids=[r["id"] for r in saved], at=self.now(), shown=shown, batch_id=batch_id,
+                    session_id=session_id)
             except Exception as e:  # noqa: BLE001 - 記録が残せなくても推薦は返す
                 logger.warning("推薦の記録を残せませんでした: %s", e)
             try:
@@ -1176,7 +1192,8 @@ class Recommender:
             except Exception as e:  # noqa: BLE001
                 logger.warning("捨てた推薦の記録を残せませんでした: %s", e)
 
-    def _save(self, user_id: str, condition: str, picked: list[tuple[RecOut, ScoredCandidate]]) -> list[dict]:
+    def _save(self, user_id: str, condition: str, picked: list[tuple[RecOut, ScoredCandidate]], *,
+              shown: bool = True, batch_id: str | None = None) -> list[dict]:
         saved = []
         for rank, (rec, c) in enumerate(picked, start=1):
             self.repo.upsert_book(c.book)
@@ -1192,7 +1209,8 @@ class Recommender:
                 quoted_text=rec.quoted_text if condition != "baseline" else None, anchor_isbn=rec.anchor_book_id,
                 meaning_ids=meaning_ids, grounding_relation_ids=rec.grounding_relation_ids, via=via,
                 paths_json=json.dumps([p.as_dict() for p in c.paths], ensure_ascii=False),
-                link_type=rec.link_type, evidence_text=rec.evidence_text if content else None))
+                link_type=rec.link_type, evidence_text=rec.evidence_text if content else None,
+                condition=condition, shown=shown, batch_id=batch_id))
             # ツタを伸ばす元: 根拠にした経路の上の手持ちの本（起点の本・つながりのもう1冊）
             path = next((p for p in c.paths if p.anchor_isbn == rec.anchor_book_id
                          and set(rec.grounding_relation_ids) & set(p.relations)), None) \

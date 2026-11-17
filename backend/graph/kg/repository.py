@@ -1255,10 +1255,11 @@ class KnowledgeGraphRepository:
             {"uid": user_id}, read=True,
         )
 
-    def recommend_exclusions(self, user_id: str) -> dict:
+    def recommend_exclusions(self, user_id: str, ignore_batch: str | None = None) -> dict:
         """推薦から除く本: 所持したことのある本（ISBN と書名）・「いらない」と答えた本・仮置き中の本。
         あわせて利用者の実験条件（condition）、今 read の所持中の本（read。推薦の起点にできる本）、
-        「いらない」と答えた推薦の経路（rejected_paths。"起点のISBN|経由ノード"。得点を下げるのに使う）を返す。実験開始（start_experiment）より前に手放した本・
+        「いらない」と答えた推薦の経路（rejected_paths。"起点のISBN|経由ノード"。得点を下げるのに使う）を返す。
+        ignore_batch: 同じ時点の4条件（4.7）を同じ除外の決まりで作るため、その batch の推薦は除外に使わない。実験開始（start_experiment）より前に手放した本・
         「いらない」と答えた本は除かない（練習の操作で、実験の推薦が変わらないように）。"""
         rows = self._run(
             """
@@ -1275,7 +1276,9 @@ class KnowledgeGraphRepository:
                              WHERE r.response = 'rejected' AND (start IS NULL OR r.created_at >= start)
                              RETURN DISTINCT b.isbn } AS rejected,
                    COLLECT { MATCH (u)<-[:FOR_USER]-(r:Recommendation)-[:RECOMMENDS]->(b:Book)
-                             WHERE r.response IS NULL AND r.withdrawn_at IS NULL RETURN DISTINCT b.isbn } AS pending,
+                             WHERE r.response IS NULL AND r.withdrawn_at IS NULL AND coalesce(r.shown, true)
+                               AND ($batch IS NULL OR coalesce(r.batch_id, '') <> $batch)
+                             RETURN DISTINCT b.isbn } AS pending,
                    COLLECT { MATCH (u)-[o:OWNS]->(b:Book)
                              WHERE o.removed_at IS NULL AND coalesce(o.read_status, 'read') = 'read'
                              RETURN DISTINCT b.isbn } AS read,
@@ -1283,7 +1286,7 @@ class KnowledgeGraphRepository:
                              WHERE r.response = 'rejected' AND (start IS NULL OR r.created_at >= start)
                              UNWIND coalesce(r.rejected_paths, []) AS k RETURN DISTINCT k } AS rejected_paths
             """,
-            {"uid": user_id}, read=True,
+            {"uid": user_id, "batch": ignore_batch}, read=True,
         )
         if not rows:
             raise NotFoundError(f"利用者 {user_id!r} がありません")
@@ -1347,7 +1350,10 @@ class KnowledgeGraphRepository:
                    head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
                    coalesce(r.grounding_relation_ids, []) AS grounding,
                    COLLECT { MATCH (r)-[:GROUNDED_IN]->(m:Meaning) RETURN m.id } AS meaning_ids,
-                   r.paths AS paths, r.moved_at AS moved_at, coalesce(r.moved_neighbors, []) AS moved_neighbors
+                   r.paths AS paths, r.moved_at AS moved_at, coalesce(r.moved_neighbors, []) AS moved_neighbors,
+                   r.shown AS shown, r.presented_at AS presented_at,
+                   COUNT { MATCH (r)-[:IN_RUN]->(:RecommendationRun)<-[:IN_RUN]-(o:Recommendation)
+                           WHERE o.presented_at IS NOT NULL AND o <> r } AS presented_count
             """,
             {"id": recommendation_id}, read=True,
         )

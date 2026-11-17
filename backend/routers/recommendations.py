@@ -1,6 +1,7 @@
 """推薦 API（確定スキーマの知識グラフ。graph/kg/recommender.py）。docs/system_definition.md 第4部（改訂版）。
 
-  POST /recommendations/generate         段階A〜C で推薦を作り、起点の本の右隣に配置する（段階D）
+  POST /recommendations/generate         段階A〜C で推薦を作る（proposed。裏で baseline などの3条件も。4.7）
+  POST /recommendations/{id}/present     1冊を起点の本の右隣に配置して見せる（段階D。display_order・presented_at）
   GET  /recommendations/pending          本棚にある推薦の本の理由（理由のカード用。本棚の行 id つき）
   GET  /recommendations/runs[?user_id=]  研究者用: 推薦の記録の一覧（/runs/users・/runs/{id}・/{id}/run も）
 
@@ -16,7 +17,9 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+import uuid
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
@@ -117,36 +120,108 @@ def progress_of(progress_id: str):
     return progress.get(progress_id) or {}
 
 
+HIDDEN_CONDITIONS = ("baseline", "no_meaning_paths", "no_content_check")
+
+
+def _asked_isbns(session_id: str | None) -> set[str] | None:
+    """その対話で問いかけたまとまりの本（baseline の起点をそろえる。4.7）。対話がなければ None（限らない）。"""
+    if not session_id:
+        return None
+    return {i for c in _repo().target_clusters(session_id) if c.status != "skipped" for i in c.isbns}
+
+
+def _shown_list(db: Session, participant_id: str, session_id: str) -> list[dict]:
+    """その対話のあとに作った、見せる推薦（順位の順）。配置したものは本棚の行 id つき。"""
+    rows = {r.recommendation_id: r.id for r in db.query(ShelfLayout).filter(
+        ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT,
+        ShelfLayout.recommendation_id.isnot(None))}
+    out = []
+    for r in _repo().session_recommendations(session_id):
+        out.append({**r, "presented_at": r["presented_at"].isoformat() if r.get("presented_at") else None,
+                    "layout_id": rows.get(r["id"])})
+    return out
+
+
+def make_hidden_conditions(participant_id: str, batch_id: str, session_id: str | None,
+                           seed_isbns: set[str] | None) -> None:
+    """推薦手法の評価のために、同じ時点・同じ本棚・同じ除外の決まりで裏の3条件を作る（shown = false。4.7）。
+    本棚には置かず、画面にも出さない。NDL と内容紹介の結果は proposed と使い回す。"""
+    for cond in HIDDEN_CONDITIONS:
+        try:
+            get_recommender().recommend(participant_id, condition=cond, shown=False, batch_id=batch_id,
+                                        session_id=session_id,
+                                        seed_isbns=seed_isbns if cond == "baseline" else None)
+        except Exception as e:  # noqa: BLE001 - 記録は RecommendationRun に残る。ほかの条件は続ける
+            logger.info("裏の条件 %s の推薦を作れませんでした %s: %s", cond, participant_id, e)
+
+
 @router.post("/generate")
-async def generate(progress_id: str | None = None, db: Session = Depends(get_db),
-                   participant_id: str = Depends(resolve_participant_id)):
-    """推薦を作り、起点の本の右隣に配置する。検証を通った推薦だけが返る（0件のこともある）。
-    progress_id を付けると、そのあいだ GET /recommendations/progress/{progress_id} で進み具合を読める。"""
+async def generate(background_tasks: BackgroundTasks, progress_id: str | None = None, session_id: str | None = None,
+                   db: Session = Depends(get_db), participant_id: str = Depends(resolve_participant_id)):
+    """推薦を作る（まだ配置しない。見せるときに POST /recommendations/{id}/present で1冊ずつ置く。4.5）。
+    proposed（shown = true）を作って返し、裏の3条件（shown = false）をバックグラウンドで作る。
+    同じ対話（session_id）ではもう一度作らず、前に作った推薦を返す。
+    experience の意味づけがなければ no_seeds の回を残して 0冊を返す（画面は UI の評価の案内に進む）。"""
     from graph.recommendation import progress
     from routers.search import fetch_cover
+
+    if session_id:
+        runs = await run_in_threadpool(_call, _repo().session_runs, session_id)
+        if any(r["shown"] for r in runs):
+            return {"recommendations": _shown_list(db, participant_id, session_id), "reused": True}
 
     def report(pct, nxt, label, **extra):
         progress.report_pct(progress_id, pct, nxt, label, **extra)
 
     report(2, 8, "本棚を知識グラフに合わせています")
     await run_in_threadpool(_call, _sync_kg, db, participant_id)
-    recs = await run_in_threadpool(_call, get_recommender().recommend, participant_id, report)
-    placed = []
-    # 起点の右隣に順に差し込むので、下位から置く（1位が起点のすぐ右に来る）
-    for r in reversed(recs):
+    batch_id = str(uuid.uuid4())
+    seed_isbns = await run_in_threadpool(_asked_isbns, session_id)
+    def make_proposed() -> list[dict]:
+        try:
+            return get_recommender().recommend(participant_id, report, condition="proposed", shown=True,
+                                               batch_id=batch_id, session_id=session_id)
+        except RecommendError as e:   # 起点・候補がない（RecommendationRun に no_seeds などで残る）
+            logger.info("推薦を作れませんでした %s: %s", participant_id, e)
+            return []
+
+    recs = await run_in_threadpool(_call, make_proposed)
+    background_tasks.add_task(make_hidden_conditions, participant_id, batch_id, session_id, seed_isbns)
+    out = []
+    for r in recs:
         cover = None
         try:
             cover = await fetch_cover(r["isbn"])
         except Exception as e:  # noqa: BLE001 - 表紙がなくても置ける
             logger.info("表紙を取れませんでした %s: %s", r["isbn"], e)
-        reg = _register(db, r["book"], participant_id, cover)
-        row, beside = _place(db, participant_id, reg, r)
+        reg = _register(db, r["book"], participant_id, cover)   # 書誌の登録だけ（本棚にはまだ置かない）
         db.commit()
-        placed.append({k: v for k, v in r.items() if k != "book"} | {
-            "layout_id": row.id, "cover": reg.cover, "beside_anchor": beside})
-    if placed:
-        await run_in_threadpool(_reflect, db, participant_id)
-    return {"recommendations": placed[::-1]}
+        out.append({k: v for k, v in r.items() if k != "book"} | {"cover": reg.cover, "layout_id": None})
+    return {"recommendations": out, "reused": False}
+
+
+@router.post("/{recommendation_id}/present")
+def present(recommendation_id: str, db: Session = Depends(get_db),
+            participant_id: str = Depends(resolve_participant_id)):
+    """推薦を1冊、起点の本の右隣に配置して見せる（4.5）。見せた順番と時刻を残す。2回目は置き直さない。"""
+    rec = _call(_repo().get_recommendation, recommendation_id)
+    if rec is None or rec["user_id"] != participant_id:
+        raise HTTPException(status_code=404, detail="この本棚の推薦ではありません")
+    if rec.get("shown") is False:
+        raise HTTPException(status_code=400, detail="見せない推薦です")
+    row = db.query(ShelfLayout).filter(
+        ShelfLayout.participant_id == participant_id, ShelfLayout.period == PRESENT,
+        ShelfLayout.recommendation_id == recommendation_id).first()
+    if row is None:
+        reg = db.query(RegisteredBook).filter(RegisteredBook.isbn == rec["isbn"]).first()
+        if reg is None:
+            raise HTTPException(status_code=404, detail="推薦の本の書誌がありません")
+        row, _ = _place(db, participant_id, reg, {"id": recommendation_id, "anchor_isbn": rec["anchor_isbn"]})
+        db.commit()
+        _reflect(db, participant_id)
+        order = rec.get("presented_count", 0) + 1
+        _call(_repo().mark_presented, recommendation_id, order)
+    return {"id": recommendation_id, "isbn": rec["isbn"], "layout_id": row.id, "anchor_isbn": rec["anchor_isbn"]}
 
 
 # ------------------------------------------------------------ 研究者用: 推薦の記録（/research/recommendations）

@@ -118,33 +118,54 @@ class RecommendationsApiTest(KgTestCase):
         finally:
             db.close()
 
-    def test_generate_places_right_of_anchor_as_unread_owned_books(self):
-        """仮置きはしない。推薦した本は起点の右隣に、未読・推薦から入れた本として置き、知識グラフにすぐ写す。"""
+    def present_all(self, recs):
+        return [self.post(f"/recommendations/{r['id']}/present") for r in recs]
+
+    def runs(self):
+        return self.q("MATCH (x:RecommendationRun) RETURN x.condition AS c, x.shown AS shown, x.batch_id AS b, "
+                      "COUNT { (:Recommendation)-[:IN_RUN]->(x) } AS n ORDER BY c")
+
+    def test_generate_makes_four_conditions_and_places_only_presented_proposed(self):
+        """推薦で4条件の RecommendationRun ができ、proposed だけが shown=true。作った時点では置かず、
+        見せるときに1冊ずつ起点の右隣に、未読・推薦から入れた本として置き、知識グラフにすぐ写す。"""
         recs = self.post("/recommendations/generate")["recommendations"]
         self.assertEqual([r["isbn"] for r in recs], [nb(i).isbn for i in (1, 2, 5)])
+        self.assertTrue(all(r["layout_id"] is None for r in recs))
+        self.assertEqual(len(self.rows()), 4)                       # まだ置いていない
+        runs = self.runs()
+        self.assertEqual([(r["c"], r["shown"]) for r in runs],
+                         [("baseline", False), ("no_content_check", False), ("no_meaning_paths", False),
+                          ("proposed", True)])
+        self.assertEqual(len({r["b"] for r in runs}), 1)          # 同じ batch
+        hidden = self.q("MATCH (r:Recommendation) WHERE r.shown = false RETURN count(r) AS n")[0]["n"]
+        self.assertGreater(hidden, 0)
+        # 1冊ずつ見せる
+        placed = self.present_all(recs)
         rows = self.rows()
-        # 本1（起点）の右隣から並び、本2 は押し出される。候補5 は本2 の右隣。2行目は動かない
-        self.assertEqual([rows[(0, c)][:2] for c in range(5)],
-                         [(isbn(1), False), (nb(1).isbn, False), (nb(2).isbn, False), (isbn(2), False),
-                          (nb(5).isbn, False)])
+        # 見せた順に起点のすぐ右へ差し込むので、あとに見せた本が起点に近い。候補5 は本2 の右隣。2行目は動かない
+        self.assertEqual([rows[(0, c)][0] for c in range(5)],
+                         [isbn(1), nb(2).isbn, nb(1).isbn, isbn(2), nb(5).isbn])
         self.assertEqual([rows[(1, c)][0] for c in range(2)], [isbn(3), isbn(4)])
+        self.assertEqual(len(rows), 7)                              # 見せない推薦は置かない
         for i in (1, 2, 5):
             row = self.layout(nb(i).isbn)
             self.assertEqual((row.read_status, row.acquired_via, row.provisional), ("unread", "recommendation", False))
-            self.assertIsNotNone(row.recommendation_id)
+        orders = self.q("MATCH (r:Recommendation) WHERE r.shown RETURN r.rank AS rank, r.display_order AS o, "
+                        "r.presented_at IS NOT NULL AS p ORDER BY rank")
+        self.assertEqual([(o["rank"], o["o"], o["p"]) for o in orders], [(1, 1, True), (2, 2, True), (3, 3, True)])
         self.assertEqual(self.mocks[2].call_count, 3)            # 今のアプリのグラフに写す
         self.mocks[4].assert_called()                            # 並びをすぐ写す（_sync_chain_from_db）
-        self.assertEqual(recs[0]["basis_isbns"], [isbn(1)])      # ツタを伸ばす元の本
-        self.assertEqual(self.c.get("/recommendations/progress/none").json(), {})
+        self.assertEqual(placed[0]["layout_id"], self.layout(nb(1).isbn).id)
+        self.assertEqual(self.post(f"/recommendations/{recs[0]['id']}/present")["layout_id"], placed[0]["layout_id"])
+        # 見せない推薦は置けない
+        hid = self.q("MATCH (r:Recommendation) WHERE r.shown = false RETURN r.id AS id LIMIT 1")[0]["id"]
+        self.post(f"/recommendations/{hid}/present", status=400)
         # 理由のカード用: 本棚にある推薦の本の理由
         shelf = self.c.get("/recommendations/pending").json()["recommendations"]
         self.assertEqual({p["id"] for p in shelf}, {r["id"] for r in recs})
-        self.assertTrue(all(p["reason_text"] and p["link_type"] == "bibliographic" and p["layout_id"] for p in shelf))
-        self.assertEqual({p["anchor_isbn"] for p in shelf}, {isbn(1), isbn(2)})
-        # 反応の API はない
+        self.assertEqual(self.c.get("/recommendations/progress/none").json(), {})
+        # 反応の API・推薦の並びについての次の問いはない
         self.post(f"/recommendations/{recs[0]['id']}/accept", status=404)
-        self.post(f"/recommendations/{recs[0]['id']}/reject", status=404)
-        # 次の対話の問いの候補は作らない
         self.assertEqual(self.q("MATCH (q:QuestionCue) RETURN count(q) AS n")[0]["n"], 0)
 
     def test_full_row_gets_one_more_slot(self):
@@ -154,23 +175,39 @@ class RecommendationsApiTest(KgTestCase):
         ShelfService().set_grid_cols(db, USER, "present", 2)   # 1行2冊: 1行目 本1・本2 で満杯
         db.commit()
         db.close()
-        self.post("/recommendations/generate")
+        self.present_all(self.post("/recommendations/generate")["recommendations"])
         rows = self.rows()
         self.assertEqual([rows[(0, c)][0] for c in range(5)],
-                         [isbn(1), nb(1).isbn, nb(2).isbn, isbn(2), nb(5).isbn])
-        self.assertEqual([rows[(1, c)][0] for c in range(2)], [isbn(3), isbn(4)])
+                         [isbn(1), nb(2).isbn, nb(1).isbn, isbn(2), nb(5).isbn])
         self.assertEqual(sorted(k for k in rows if k[0] == 1), [(1, 0), (1, 1)])
         db = self.Session()
         self.assertEqual(ShelfService().grid_cols(db, USER, "present"), 5)
         db.close()
 
-    def test_next_recommendation_skips_placed_books(self):
-        self.post("/recommendations/generate")
+    def test_next_recommendation_skips_shown_books_only(self):
+        self.present_all(self.post("/recommendations/generate")["recommendations"])
         self.llm.outputs = [{"recommendations": [self.good(i) for i in (1, 2, 3, 4)]}]
+        n = len(self.llm.calls)
         again = self.post("/recommendations/generate")["recommendations"]
         self.assertEqual([r["isbn"] for r in again], [nb(3).isbn, nb(4).isbn])
-        offered = {c["book_id"] for c in self.llm.calls[-1]["candidates"]}
+        # 見せた本は除くが、裏の条件の推薦（見せていない本）は除外に使わない
+        offered = {c["book_id"] for c in self.llm.calls[n]["candidates"]}
         self.assertEqual(offered, {nb(3).isbn, nb(4).isbn})
+
+    def test_same_session_does_not_regenerate_and_zero_is_ok(self):
+        s = self.repo.create_session(USER, session_id="SS1", started_at=at(50))
+        first = self.post(f"/recommendations/generate?session_id={s.id}")
+        again = self.post(f"/recommendations/generate?session_id={s.id}")
+        self.assertTrue(again["reused"])
+        self.assertEqual([r["id"] for r in again["recommendations"]], [r["id"] for r in first["recommendations"]])
+        self.assertEqual(sum(1 for r in self.runs() if r["c"] == "proposed"), 1)
+        # experience の意味づけがない本棚では 0冊（エラーにしない。画面は UI の評価の案内に進む）
+        self.repo.upsert_user("U2", "proposed")
+        self.repo.add_ownership("U2", isbn(1))
+        self.c.app.dependency_overrides[resolve_participant_id] = lambda: "U2"
+        self.assertEqual(self.post("/recommendations/generate")["recommendations"], [])
+        self.assertEqual(self.q("MATCH (x:RecommendationRun {condition: 'proposed'})-[:FOR_USER]->(:User {id: 'U2'}) "
+                                "RETURN x.status AS s")[0]["s"], "no_seeds")
 
     def test_take_question_cue_only_read_completed(self):
         self.repo.create_question_cue(USER, "placement", [isbn(1), isbn(2)], source="accepted", at=at(1))
@@ -195,7 +232,7 @@ class RecommendationsApiTest(KgTestCase):
 
     def test_run_trace_records_every_stage(self):
         recs = self.post("/recommendations/generate")["recommendations"]
-        runs = self.get("/recommendations/runs")["runs"]
+        runs = [r for r in self.get("/recommendations/runs")["runs"] if r["condition"] == "proposed"]
         self.assertEqual([(r["status"], r["recommendations"]) for r in runs], [("ok", 3)])
         run = self.get(f"/recommendations/runs/{runs[0]['id']}")
         t = run["trace"]
@@ -219,7 +256,8 @@ class RecommendationsApiTest(KgTestCase):
     def test_failed_runs_are_recorded(self):
         self.llm.outputs = [{"recommendations": [dict(self.good(1), reason="『本1』を「転職したかった」と話していました。")]}]
         self.post("/recommendations/generate")
-        run = self.get(f"/recommendations/runs/{self.get('/recommendations/runs')['runs'][0]['id']}")
+        rid = next(r["id"] for r in self.get("/recommendations/runs")["runs"] if r["condition"] == "proposed")
+        run = self.get(f"/recommendations/runs/{rid}")
         self.assertEqual(run["status"], "none_valid")
         p = run["trace"]["rounds"][0]["proposals"][0]
         self.assertEqual((p["result"], p["check"]), ("discarded", "quote_not_in_utterance"))
@@ -230,5 +268,6 @@ class RecommendationsApiTest(KgTestCase):
         self.repo.upsert_user("U2", "proposed")
         self.repo.add_ownership("U2", isbn(1))
         self.c.app.dependency_overrides[resolve_participant_id] = lambda: "U2"
-        self.post("/recommendations/generate", status=404)
-        self.assertEqual(self.get("/recommendations/runs")["runs"][0]["status"], "no_seeds")
+        self.assertEqual(self.post("/recommendations/generate")["recommendations"], [])
+        self.assertEqual([r["status"] for r in self.get("/recommendations/runs")["runs"]
+                          if r["condition"] == "proposed"], ["no_seeds"])

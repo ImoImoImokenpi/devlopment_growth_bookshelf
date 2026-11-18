@@ -11,6 +11,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { MyBookshelfContext } from "../../context/MyBookshelfContext";
 import { useShelfWorkspace } from "../../context/ShelfWorkspaceContext";
 import MeaningReview, { ExtensionBox } from "./MeaningReview";
+import BookCover from "../BookCover";
 
 const API = "http://localhost:8000";
 const ACCENT = "#c9a84c";
@@ -264,9 +265,9 @@ export default function DialoguePanel({ onClose }) {
                 return (
                   <button key={b.isbn} style={{ ...s.pick, ...(on ? s.pickOn : {}) }} onClick={() => togglePick(b.isbn)}
                           disabled={busy} title={b.title}>
-                    {coverOf[b.isbn]
-                      ? <img src={coverOf[b.isbn]} alt="" style={s.pickCover} />
-                      : <div style={s.pickCoverNone}>{b.title.slice(0, 6)}</div>}
+                    {/* 表紙は本棚と同じ取り方（BookCover） */}
+                    <BookCover isbn={b.isbn} cover={coverOf[b.isbn]} title={b.title} style={s.pickCover}
+                               emptyStyle={s.pickCoverNone} chars={8} />
                     <div style={s.pickTitle}>{on ? "✓ " : ""}{b.title}</div>
                     {b.top && <div style={s.pickTag}>上の段</div>}
                   </button>

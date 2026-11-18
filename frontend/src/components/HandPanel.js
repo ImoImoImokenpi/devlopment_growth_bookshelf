@@ -4,6 +4,7 @@ import React, { useContext, useState } from "react";
 import axios from "axios";
 import { MyHandContext } from "../context/MyHandContext";
 import { MyBookshelfContext } from "../context/MyBookshelfContext";
+import BookCover from "./BookCover";
 
 const API = "http://localhost:8000";
 
@@ -119,7 +120,7 @@ function HandPanel({ isOpen, onClose }) {
                       </svg>
                     )}
                   </div>
-                  <Cover isbn={b.isbn} cover={b.cover} title={b.title} />
+                  <BookCover isbn={b.isbn} cover={b.cover} title={b.title} style={s.cover} emptyStyle={s.coverEmpty} />
                   <div style={s.text}>
                     <div style={s.bookTitle}>{b.title}</div>
                     {b.authors && (
@@ -140,23 +141,6 @@ function HandPanel({ isOpen, onClose }) {
         </div>
       </div>
     </>
-  );
-}
-
-// 表紙（取れなければ書名の札）。本棚・本を探すと同じ取り方
-function Cover({ isbn, cover, title }) {
-  const proxy = `${API}/register/cover/${isbn}`;
-  const [src, setSrc] = useState(cover || proxy);
-  const [failed, setFailed] = useState(false);
-  if (failed) return <div style={{ ...s.cover, ...s.coverEmpty }}>{(title || "").slice(0, 14)}</div>;
-  return (
-    <img
-      src={src}
-      alt=""
-      style={s.cover}
-      loading="lazy"
-      onError={() => { if (src !== proxy) setSrc(proxy); else setFailed(true); }}
-    />
   );
 }
 

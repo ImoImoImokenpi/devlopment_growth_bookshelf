@@ -59,7 +59,8 @@ function researchKey(ask) {
 
 async function call(path, init, failText, retry = true) {
   const res = await fetch(`${API}${path}`, {
-    ...init, headers: { ...(init.headers || {}), "X-Research-Key": researchKey(false) },
+    // ヘッダには ISO-8859-1 の文字しか入らないので、日本語の合言葉も通るように URL エンコードして送る
+    ...init, headers: { ...(init.headers || {}), "X-Research-Key": encodeURIComponent(researchKey(false)) },
   });
   if (res.status === 403 && retry) {
     researchKey(true);

@@ -283,3 +283,10 @@ class RecommendationsApiTest(KgTestCase):
         self.assertEqual(self.c.get("/recommendations/runs").status_code, 200)
         with mock.patch.dict("os.environ", {"RESEARCH_KEY": ""}):
             self.assertEqual(self.c.get("/recommendations/runs").status_code, 503)   # 未設定なら閉じる
+        # 日本語の合言葉も、URL エンコードして送れば通る（ヘッダには ISO-8859-1 の文字しか入らない）
+        from urllib.parse import quote
+        with mock.patch.dict("os.environ", {"RESEARCH_KEY": "本棚の合言葉"}):
+            self.assertEqual(bare.get("/recommendations/runs",
+                                      headers={"X-Research-Key": quote("本棚の合言葉")}).status_code, 200)
+            self.assertEqual(bare.get("/recommendations/runs",
+                                      headers={"X-Research-Key": quote("ちがう")}).status_code, 403)

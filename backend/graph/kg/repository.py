@@ -1196,9 +1196,9 @@ class KnowledgeGraphRepository:
     # ---------------------------------------------------------------- 推薦の起点（graph/kg/recommender.py）
     # 手持ちの本から出る書誌の関係（著者・件名・分類）。関係 ID は「種類:本:キー」
     _BIB = """
-        COLLECT { MATCH (b)-[r:WRITTEN_BY|HAS_SUBJECT|CLASSIFIED_AS]->(x)
-                  RETURN {rel: type(r), label: labels(x)[0], key: coalesce(x.ndl_auth_id, x.code),
-                          value: coalesce(x.name, x.label, x.code)} } AS bib
+        COLLECT { MATCH (b)-[r:WRITTEN_BY|HAS_SUBJECT|CLASSIFIED_AS|PART_OF_SERIES]->(x)
+                  RETURN {rel: type(r), label: labels(x)[0], key: coalesce(x.ndl_auth_id, x.code, x.id),
+                          value: coalesce(x.name, x.label, x.code, x.title)} } AS bib
     """
 
     def recommend_meaning_seeds(self, user_id: str) -> list[dict]:
@@ -1234,6 +1234,12 @@ class KnowledgeGraphRepository:
                              RETURN DISTINCT {key: sj.ndl_auth_id, label: sj.label,
                                               source: coalesce(a.source, 'embedding')} } AS aligned,
                    COLLECT { MATCH (m)-[:DERIVED_FROM]->(x:Utterance) RETURN x.text } AS utterances,
+                   COLLECT { MATCH (m)-[:DERIVED_FROM]->(x:Utterance) RETURN {id: x.id, text: x.text} } AS utterance_rows,
+                   COLLECT { MATCH (m)-[:HAS_FACET]->(f:Facet) WHERE f.invalid_at IS NULL
+                             RETURN {id: f.id, label: f.label,
+                                     subjects: COLLECT { MATCH (f)-[:ALIGNED_WITH]->(sj:Subject)
+                                                         RETURN {key: sj.ndl_auth_id, label: sj.label} },
+                                     terms: COLLECT { MATCH (f)-[:HAS_TERM]->(t:Term) RETURN t.text }} } AS facets,
                    COLLECT { MATCH (m)-[:HAS_TERM]->(t:Term) RETURN DISTINCT t.text } AS terms,
                    b.isbn AS isbn, b.title AS title,
             """ + self._BIB + """
@@ -1375,7 +1381,8 @@ class KnowledgeGraphRepository:
                  + [k IN $via_person WHERE NOT EXISTS { MATCH (:Person {ndl_auth_id: k}) }]
                  + [k IN $via_ndc WHERE NOT EXISTS { MATCH (:NDC {code: k}) }]
                  + [k IN $via_series WHERE NOT EXISTS { MATCH (:Series {id: k}) }]
-                 + [k IN $via_term WHERE NOT EXISTS { MATCH (:Term {text: k}) }] AS bad_via,
+                 + [k IN $via_term WHERE NOT EXISTS { MATCH (:Term {text: k}) }]
+                 + [k IN $via_facet WHERE NOT EXISTS { MATCH (:Facet {id: k}) }] AS bad_via,
                  $anchor IS NULL OR EXISTS { MATCH (:Book {isbn: $anchor}) } AS anchor_ok,
                  size($meaning_ids) > 0 OR coalesce($condition, u.condition) = 'baseline' AS grounded
             OPTIONAL CALL (u, b, bad_meanings, bad_via, anchor_ok, grounded) {
@@ -1384,7 +1391,9 @@ class KnowledgeGraphRepository:
                     id: $id, rank: $rank, score: $score, reason_text: $reason_text, quoted_text: $quoted_text,
                     condition: coalesce($condition, u.condition), created_at: $at,
                     grounding_relation_ids: $grounding, paths: $paths,
-                    link_type: $link_type, evidence_text: $evidence_text, shown: $shown, batch_id: $batch_id
+                    link_type: $link_type, evidence_text: $evidence_text, shown: $shown, batch_id: $batch_id,
+                    relevance: $relevance, term_values: $term_values, mmr_score: $mmr_score,
+                    quote_id: $quote_id, evidence_id: $evidence_id
                 })
                 CREATE (r)-[:FOR_USER]->(u)
                 CREATE (r)-[:RECOMMENDS]->(b)
@@ -1399,6 +1408,7 @@ class KnowledgeGraphRepository:
                 CALL (r) { UNWIND $via_ndc AS k MATCH (n:NDC {code: k}) CREATE (r)-[:VIA]->(n) }
                 CALL (r) { UNWIND $via_series AS k MATCH (n:Series {id: k}) CREATE (r)-[:VIA]->(n) }
                 CALL (r) { UNWIND $via_term AS k MATCH (n:Term {text: k}) CREATE (r)-[:VIA]->(n) }
+                CALL (r) { UNWIND $via_facet AS k MATCH (n:Facet {id: k}) CREATE (r)-[:VIA]->(n) }
                 RETURN r
             }
             RETURN bad_meanings, bad_via, anchor_ok, grounded, r{.*} AS r, u.id AS user_id
@@ -1407,10 +1417,11 @@ class KnowledgeGraphRepository:
              "reason_text": rec.reason_text, "quoted_text": rec.quoted_text, "anchor": rec.anchor_isbn,
              "meaning_ids": list(dict.fromkeys(rec.meaning_ids)), "condition": rec.condition,
              "at": _utc(rec.created_at), "via_subject": via["Subject"], "via_person": via["Person"],
-             "via_ndc": via["NDC"], "via_series": via["Series"], "via_term": via["Term"],
+             "via_ndc": via["NDC"], "via_series": via["Series"], "via_term": via["Term"], "via_facet": via["Facet"],
              "grounding": list(rec.grounding_relation_ids), "paths": rec.paths_json,
              "link_type": rec.link_type, "evidence_text": rec.evidence_text, "shown": rec.shown,
-             "batch_id": rec.batch_id},
+             "batch_id": rec.batch_id, "relevance": rec.relevance, "term_values": rec.term_values,
+             "mmr_score": rec.mmr_score, "quote_id": rec.quote_id, "evidence_id": rec.evidence_id},
         )
         if not rows:
             raise NotFoundError(f"利用者 {rec.user_id!r} または本 {rec.isbn!r} がありません")
@@ -1713,6 +1724,132 @@ class KnowledgeGraphRepository:
             """,
             {"uid": user_id}, read=True,
         )
+
+    # ================================================================ 観点（第4部 4.1）
+    def attach_facets(self, meaning_id: str, facets: list[dict], *, at: datetime | None = None) -> list[str]:
+        """意味づけの観点を作り直す（前の観点には invalid_at を付ける）。facets: [{label, utterance_ids,
+        subjects: [{id, label}], terms: [str]}]。どれもシステムが推し量ったもの（confirmed: false）。作った id を返す。"""
+        items = [{**f, "id": str(uuid.uuid4())} for f in facets]
+        self._run(
+            """
+            MATCH (m:Meaning {id: $mid})
+            CALL (m) {
+                MATCH (m)-[:HAS_FACET]->(old:Facet) WHERE old.invalid_at IS NULL
+                SET old.invalid_at = $at
+            }
+            WITH m
+            UNWIND $items AS it
+            CREATE (f:Facet {id: it.id, label: it.label, utterance_ids: it.utterance_ids, created_at: $at,
+                             invalid_at: null})
+            CREATE (m)-[:HAS_FACET {source: 'llm', confirmed: false}]->(f)
+            WITH f, it
+            CALL (f, it) {
+                UNWIND it.subjects AS sj
+                MERGE (s:Subject {ndl_auth_id: sj.id}) ON CREATE SET s.label = sj.label
+                CREATE (f)-[:ALIGNED_WITH {source: 'llm', confirmed: false}]->(s)
+            }
+            CALL (f, it) {
+                UNWIND it.terms AS w
+                MERGE (t:Term {text: w})
+                CREATE (f)-[:HAS_TERM {source: 'llm', confirmed: false}]->(t)
+            }
+            """,
+            {"mid": meaning_id, "items": items, "at": _utc(at)},
+        )
+        return [i["id"] for i in items]
+
+    def facets_of(self, meaning_id: str) -> list[dict]:
+        """有効な観点（id・label・utterance_ids・件名・検索語）。"""
+        return self._run(
+            """
+            MATCH (:Meaning {id: $mid})-[:HAS_FACET]->(f:Facet) WHERE f.invalid_at IS NULL
+            RETURN f.id AS id, f.label AS label, f.utterance_ids AS utterance_ids,
+                   COLLECT { MATCH (f)-[:ALIGNED_WITH]->(s:Subject) RETURN {id: s.ndl_auth_id, label: s.label} } AS subjects,
+                   COLLECT { MATCH (f)-[:HAS_TERM]->(t:Term) RETURN t.text } AS terms
+            ORDER BY f.created_at, f.id
+            """,
+            {"mid": meaning_id}, read=True,
+        )
+
+    def meanings_without_facets(self, user_id: str | None = None) -> list[str]:
+        """観点がまだない、確認済みで有効な肯定の意味づけ（scripts/backfill_facets.py）。"""
+        rows = self._run(
+            """
+            MATCH (m:Meaning {status: 'confirmed'})-[:HELD_BY]->(u:User)
+            WHERE ($uid IS NULL OR u.id = $uid) AND m.invalid_at IS NULL AND m.polarity = 1
+              AND m.kind IN ['evocation', 'group', 'connection'] AND coalesce(m.basis, 'experience') = 'experience'
+              AND NOT EXISTS { MATCH (m)-[:HAS_FACET]->(f:Facet) WHERE f.invalid_at IS NULL }
+            RETURN m.id AS id ORDER BY m.created_at
+            """,
+            {"uid": user_id}, read=True,
+        )
+        return [r["id"] for r in rows]
+
+    # ---------------------------------------------------------------- NDL の総件数（4.2・4.4.1 の idf）
+    def set_ndl_counts(self, items: list[dict], *, at: datetime | None = None) -> None:
+        """書誌ノードの NDL の検索の総件数を残す。items: [{label（Person / Subject / NDC / Series）, key, count}]。
+        まだ知識グラフにないノードには書かない。"""
+        if not items:
+            return
+        self._run(
+            """
+            UNWIND $items AS it
+            OPTIONAL MATCH (p:Person {ndl_auth_id: it.key}) WHERE it.label = 'Person'
+            OPTIONAL MATCH (s:Subject {ndl_auth_id: it.key}) WHERE it.label = 'Subject'
+            OPTIONAL MATCH (n:NDC {code: it.key}) WHERE it.label = 'NDC'
+            OPTIONAL MATCH (r:Series {id: it.key}) WHERE it.label = 'Series'
+            WITH it, coalesce(p, s, n, r) AS x WHERE x IS NOT NULL
+            SET x.ndl_count = it.count, x.ndl_count_at = $at
+            """,
+            {"items": items, "at": _utc(at)},
+        )
+
+    def ndl_counts(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], int]:
+        """残してある NDL の総件数 → {(label, key): count}。"""
+        rows = self._run(
+            """
+            UNWIND $items AS it
+            OPTIONAL MATCH (p:Person {ndl_auth_id: it.key}) WHERE it.label = 'Person'
+            OPTIONAL MATCH (s:Subject {ndl_auth_id: it.key}) WHERE it.label = 'Subject'
+            OPTIONAL MATCH (n:NDC {code: it.key}) WHERE it.label = 'NDC'
+            OPTIONAL MATCH (r:Series {id: it.key}) WHERE it.label = 'Series'
+            WITH it, coalesce(p, s, n, r) AS x WHERE x IS NOT NULL AND x.ndl_count IS NOT NULL
+            RETURN it.label AS label, it.key AS key, x.ndl_count AS count
+            """,
+            {"items": [{"label": a, "key": b} for a, b in keys]}, read=True,
+        )
+        return {(r["label"], r["key"]): r["count"] for r in rows}
+
+    # ---------------------------------------------------------------- 照合の第2段（4.3）
+    def save_fit_judgment(self, user_id: str, j: dict, *, at: datetime | None = None) -> None:
+        """j: {meaning_id, isbn, relation（あり / なし）, utterance_id, evidence_id, why, model}。"""
+        self._run(
+            """
+            MATCH (u:User {id: $uid})
+            CREATE (x:FitJudgment {meaning_id: $j.meaning_id, isbn: $j.isbn, relation: $j.relation,
+                                   utterance_id: $j.utterance_id, evidence_id: $j.evidence_id, why: $j.why,
+                                   model: $j.model, created_at: $at})
+            CREATE (x)-[:FOR_USER]->(u)
+            """,
+            {"uid": user_id, "j": j, "at": _utc(at)},
+        )
+
+    def fit_judgments(self, user_id: str, pairs: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
+        """（意味づけ・本）の組ごとの、いちばん新しい判定（使い回す）。"""
+        if not pairs:
+            return {}
+        rows = self._run(
+            """
+            UNWIND $pairs AS pr
+            MATCH (:User {id: $uid})<-[:FOR_USER]-(x:FitJudgment {meaning_id: pr[0], isbn: pr[1]})
+            WITH pr, x ORDER BY x.created_at DESC
+            WITH pr, head(collect(x)) AS x
+            RETURN pr[0] AS meaning_id, pr[1] AS isbn, x.relation AS relation, x.utterance_id AS utterance_id,
+                   x.evidence_id AS evidence_id, x.why AS why, x.model AS model
+            """,
+            {"uid": user_id, "pairs": [list(p) for p in pairs]}, read=True,
+        )
+        return {(r["meaning_id"], r["isbn"]): r for r in rows}
 
     # ---------------------------------------------------------------- 推薦の記録（研究者用）
     def save_recommendation_run(self, user_id: str, run_id: str, *, condition: str | None, status: str,

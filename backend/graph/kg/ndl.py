@@ -417,4 +417,13 @@ def search_books(label: str, value: str, limit: int = 10, ndc: str | None = None
         if len(out) >= limit:
             break
     _search_cache[key] = (time.time(), out)
+    _totals[(label, value)] = total
     return list(out)
+
+
+_totals: dict[tuple[str, str], int] = {}
+
+
+def search_total(label: str, value: str) -> int | None:
+    """直前に search_books で探したときの NDL の総件数（numberOfRecords）。推薦の idf に使う（第4部 4.4.1）。"""
+    return _totals.get((label, value))

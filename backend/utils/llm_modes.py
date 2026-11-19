@@ -66,6 +66,12 @@ class MockClient:
             return self._rephrase(messages)
         if "move_on" in props:
             return self._cluster_turn(messages)
+        if "facets" in props:
+            return self._facets(messages)
+        if "relation" in props and "evidence_id" in props:
+            return self._fit(messages)
+        if "quote_id" in props:
+            return self._reason(messages)
         books = re.findall(r"- (B\d+)「(.+?)」", "\n".join(system_blocks))
         note = messages[-1]["content"] if messages and messages[-1]["role"] == "system" else ""
         user_texts = [
@@ -177,6 +183,58 @@ class MockClient:
             if w not in words and w not in ("理由", "文", "テーマ", "ラベル"):
                 words.append(w)
         return json.dumps({"subjects": words[:3], "terms": words[:5]}, ensure_ascii=False)
+
+    @staticmethod
+    def _facets(messages: list[dict]) -> str:
+        """観点のモック（graph/kg/facets.py）。発話ごとに1つ、発話の漢字・カタカナの語から観点を作る。"""
+        text = messages[0]["content"] if messages else ""
+        utts = re.findall(r"^\[(U\d+)\] (.+)$", text, flags=re.M)
+        out = []
+        for uid, said in utts[:3]:
+            words = [w for w in re.findall(r"[一-鿿々]{2,}|[゠-ヿー]{2,}", said)][:3]
+            if not words:
+                continue
+            out.append({"label": "".join(words[:2])[:12], "utterance_ids": [uid], "subjects": words[:1],
+                        "terms": words[:3]})
+        return json.dumps({"facets": out}, ensure_ascii=False)
+
+    @staticmethod
+    def _fit(messages: list[dict]) -> str:
+        """照合の第2段のモック（graph/kg/recommender.py）。本人の言葉と内容紹介に同じ語（漢字・カタカナ2字以上）が
+        あれば「あり」。"""
+        text = messages[0]["content"] if messages else ""
+        words = re.findall(r"^\[(W\d+)\] (.+)$", text, flags=re.M)
+        evid = re.findall(r"^\[(E\d+)\] (.+)$", text, flags=re.M)
+        pat = r"[一-鿿々]{2,}|[゠-ヿー]{2,}"
+        for wid, w in words:
+            ws = set(re.findall(pat, w))
+            for eid, e in evid:
+                if ws & set(re.findall(pat, e)):
+                    return json.dumps({"relation": "あり", "utterance_id": wid, "evidence_id": eid,
+                                       "why": "同じ言葉が出てくる（モック）"}, ensure_ascii=False)
+        return json.dumps({"relation": "なし", "utterance_id": "", "evidence_id": "", "why": "（モック）"},
+                          ensure_ascii=False)
+
+    @staticmethod
+    def _reason(messages: list[dict]) -> str:
+        """理由のモック（graph/kg/recommender.py の 4.4.3）。最初の引用の候補と、書誌の関係か内容紹介の文で書く。"""
+        data = json.loads(messages[0]["content"]) if messages else {}
+        anchor = re.split(r"\s[:：]\s|[:：]", data.get("anchor", {}).get("title", ""))[0][:14]
+        rels = data.get("relations", [])
+        meaning = next((r["relation_id"] for r in rels if r.get("confirmed") is True), None)
+        bib = next((r["relation_id"] for r in rels
+                    if r.get("type") in ("WRITTEN_BY", "HAS_SUBJECT", "CLASSIFIED_AS", "PART_OF_SERIES")), None)
+        quotes = data.get("quotes") or []
+        evidence = data.get("evidence")
+        content = bool(evidence)
+        grounding = [x for x in (meaning, bib) if x]
+        if quotes:
+            reason = f"『{anchor}』について{{quote}}と話していました。" + \
+                ("この本には{evidence}とあります。" if content else "（モック）この本も近い流れです。")
+        else:
+            reason = f"『{anchor}』と書誌でつながる本です。（モック）"
+        return json.dumps({"link_type": "content" if content else "bibliographic", "grounding_relation_ids": grounding,
+                           "quote_id": quotes[0]["id"] if quotes else "", "reason": reason}, ensure_ascii=False)
 
     @staticmethod
     def _cluster_turn(messages: list[dict]) -> str:

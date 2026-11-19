@@ -18,7 +18,8 @@ const REL = {
   VALUES: "価値観（value）", EVOKES: "思い起こす（evocation）", GROUPED_AS: "まとまり（group）",
   CONNECTED_BECAUSE: "つながり（connection）", WRITTEN_BY: "著者", HAS_SUBJECT: "件名", CLASSIFIED_AS: "分類",
   HAS_WORD: "テーマの言葉", TITLE_HAS: "書名に含む",
-  ALIGNED_WITH: "意味づけの件名（推定）", HAS_TERM: "意味づけの検索語（推定）", MATCHES: "検索語を含む",
+  ALIGNED_WITH: "観点の件名（推定）", HAS_TERM: "観点の検索語（推定）", MATCHES: "検索語を含む",
+  HAS_FACET: "観点（推定）", PART_OF_SERIES: "シリーズ",
   DESCRIPTION: "内容紹介",
 };
 const NODE = {
@@ -26,8 +27,13 @@ const NODE = {
   Book: { label: "本", color: "#8a6238" }, Person: { label: "著者", color: "#3b78c4" },
   Subject: { label: "件名", color: "#2a9a8e" }, NDC: { label: "分類", color: "#4f9a3a" },
   Word: { label: "言葉", color: "#c0508a" }, Term: { label: "検索語", color: "#c0508a" },
+  Facet: { label: "観点", color: "#d08a2e" }, Series: { label: "シリーズ", color: "#6a7a3a" },
 };
 const RESPONSE = { accepted: "棚に加えた", rejected: "いらない", moved: "別の場所に置いた" };
+const SKIP_SELECT = {
+  author_overlap: "著者が重なる", same_anchor: "同じ起点が多い", cherished_anchor: "思い入れの起点が多い",
+  not_reached: "選ばなかった",
+};
 const RESULT = {
   accepted: { label: "採用", color: "#3d7a2a" }, discarded: { label: "捨てた", color: "#b3261e" },
   duplicate: { label: "重複", color: "#8a7a5a" }, not_evaluated: { label: "数が足りたので見ていない", color: "#8a7a5a" },
@@ -42,6 +48,7 @@ const DROPPED = {
   author_cap: "同じ著者の上限を超えた",
   over_keep_per_node: "1つのノードで残す冊数を超えた（古い本）",
   low_fit: "意味の経路だけで、内容紹介が意味づけに合わない（min_fit 未満）",
+  over_keep: "1つのノード・観点から残す冊数を超えた（古い本）",
 };
 
 // 研究者用の API は合言葉（ヘッダ X-Research-Key。backend/researcher.py）が要る。
@@ -224,25 +231,25 @@ function RunView({ run, focusRec }) {
   const meanings = t.meanings || {};
   const ranked = t.ranked || [];
   const rounds = t.rounds || [];
-  const seeds = t.seed_nodes || [];
   const settings = t.settings || {};
   const st = STATUS[run.status] || { label: run.status, color: "#555" };
-
-  // 候補ごとの段階C の結果（最後の判定を使う）
-  const outcome = {};
-  rounds.forEach((r, i) => {
-    r.offered.forEach(isbn => { if (!outcome[isbn]) outcome[isbn] = { kind: "offered", round: i + 1 }; });
-    r.proposals.forEach(p => { outcome[p.book_id] = { kind: p.result, problem: p.problem, round: i + 1 }; });
-  });
-  const proposals = rounds.flatMap(r => r.proposals);
-  const dropped = Object.values(t.dropped || {}).reduce((a, b) => a + b, 0);
-  const hits = seeds.reduce((a, n) => a + (n.hits || 0), 0);
+  const legacy = !t.candidates && (t.seed_nodes || t.rounds?.some(r => r.proposals));   // 2026-11-19 より前の記録
+  const cand = t.candidates || {};
+  const nodes = cand.nodes || [];
+  const facets = t.facets || [];
+  const match = t.match || {};
+  const judgments = t.judgments || [];
+  const dropped = Object.values(cand.dropped || {}).reduce((a, b) => a + b, 0);
+  const sens = t.sensitivity || {};
+  const titleOf = (isbn) => labels[`Book:${isbn}`] || isbn;
 
   const steps = [
-    { name: "A 起点", main: `${seeds.length} 書誌ノード`, note: `確認済みの意味づけからの経路 ${t.seed_path_count ?? 0} 本・探したのは ${seeds.filter(n => n.searched).length} 個` },
-    { name: "A 候補", main: `${(t.found ?? 0) - (t.merged_same_title ?? 0)} 冊`, note: `NDL で ${hits} 件 → 除いた ${dropped} 件・同じ書名をまとめた ${t.merged_same_title ?? 0} 件` },
-    { name: "B 得点", main: `上位 ${ranked.length} 冊`, note: `score = ${settings.w1}×強さ + ${settings.w2}×近さ − ${settings.w3}×重複` },
-    { name: "C LLM", main: `提案 ${proposals.length} 件`, note: `${rounds.length} 回たずねた・捨てた ${proposals.filter(p => p.result === "discarded").length} 件` },
+    { name: "A 起点", main: `${(t.seeds || []).length} 冊`, note: `観点 ${facets.length} 個` },
+    { name: "A 候補", main: `${(cand.found ?? 0) - (cand.merged_same_title ?? 0)} 冊`, note: `除いた ${dropped} 件・同じ書名をまとめた ${cand.merged_same_title ?? 0} 件` },
+    { name: "B 照合", main: match.skipped ? "しない" : `${match.stage2_pass ?? 0} / ${match.meaning_only ?? 0} 冊`,
+      note: match.skipped ? `条件 ${match.skipped}` : `意味の道だけの候補: 第1段 ${match.stage1_pass ?? 0} 冊 → 第2段「あり」${match.stage2_pass ?? 0} 冊` },
+    { name: "C 選択", main: `${(t.mmr_order || []).length} 冊に順番`, note: `関連度 = 正規化した項の平均・MMR λ=${settings.mmr_lambda}` },
+    { name: "C 理由", main: `${rounds.filter(r => r.result === "accepted").length} 冊`, note: `書かせた ${rounds.filter(r => r.attempt).length} 回・入れ替え ${rounds.filter(r => r.result === "replaced").length} 冊` },
     { name: "D 配置", main: `${run.recommendations.length} 冊`, note: "検証を通った推薦だけ" },
   ];
 
@@ -255,18 +262,22 @@ function RunView({ run, focusRec }) {
           <span style={s.mono}>{run.id}</span>
         </div>
         {run.error && <div style={s.error}>{run.error}</div>}
-        <div style={s.flow}>
-          {steps.map((x, i) => (
-            <Fragment key={x.name}>
-              {i > 0 && <div style={s.flowArrow}>→</div>}
-              <div style={s.flowStep}>
-                <div style={s.flowName}>{x.name}</div>
-                <div style={s.flowMain}>{x.main}</div>
-                <div style={s.flowNote}>{x.note}</div>
-              </div>
-            </Fragment>
-          ))}
-        </div>
+        {legacy
+          ? <div style={s.note}>前の版（2026-11-19 の改訂より前）の記録です。推薦した本と設定だけを出します。</div>
+          : (
+            <div style={s.flow}>
+              {steps.map((x, i) => (
+                <Fragment key={x.name}>
+                  {i > 0 && <div style={s.flowArrow}>→</div>}
+                  <div style={s.flowStep}>
+                    <div style={s.flowName}>{x.name}</div>
+                    <div style={s.flowMain}>{x.main}</div>
+                    <div style={s.flowNote}>{x.note}</div>
+                  </div>
+                </Fragment>
+              ))}
+            </div>
+          )}
       </section>
 
       <section style={s.card}>
@@ -287,81 +298,139 @@ function RunView({ run, focusRec }) {
                 </span>
               </div>
               <div style={s.reason}><Highlight text={r.reason_text} quote={r.quoted_text} /></div>
-              <div style={s.label}>起点: 『{labels[`Book:${r.anchor_isbn}`] || r.anchor_isbn}』の右隣に配置</div>
+              <div style={s.label}>起点: 『{titleOf(r.anchor_isbn)}』の右隣に配置</div>
               {path && <><div style={s.label}>経路</div><PathChain path={path} labels={labels} meanings={meanings} grounding={r.grounding} /></>}
               <div style={s.label}>根拠にした関係（LLM が示し、サーバーが検証した）</div>
               {r.grounding.map(g => <Grounding key={g} id={g} meaning={meanings[g]} quote={r.quoted_text} />)}
-              {c && <><div style={s.label}>得点</div><ScoreBar c={c} /></>}
+              {c?.normalized && <><div style={s.label}>得点</div><ScoreBar c={c} /></>}
             </div>
           );
         })}
       </section>
 
-      <section style={s.card}>
-        <h2 style={s.h2}>段階A 起点の書誌ノード</h2>
-        <div style={s.note}>確認済みの意味づけの本から出る著者・件名・分類。著者・件名を強い順に探し、分類は候補が {settings.ndc_only_when_fewer_than} 冊に満たないときだけ探す（全部で {settings.max_seed_nodes} 個まで、1つにつき {settings.search_per_node} 冊まで）。</div>
-        <table style={s.table}>
-          <thead><tr>{["書誌ノード", "強さ", "経路", "起点の本", "意味づけ", "NDL", "残した"].map(h => <th key={h} style={s.th}>{h}</th>)}</tr></thead>
-          <tbody>
-            {seeds.map(n => (
-              <tr key={n.node} style={n.searched ? undefined : s.rowOff}>
-                <td style={s.td}><NodeChip id={n.node} labels={labels} /></td>
-                <td style={s.tdNum}>{fmt(n.strength)}</td>
-                <td style={s.tdNum}>{n.paths}</td>
-                <td style={s.td}>{n.anchors.map(a => `『${labels[`Book:${a}`] || a}』`).join(" ")}</td>
-                <td style={s.td}>{n.meaning_ids.map(m => <MeaningChip key={m} m={meanings[m]} id={m} />)}</td>
-                <td style={s.tdNum}>{n.searched ? (n.error ? <span style={s.err}>失敗</span> : `${n.hits}件`)
-                  : (SKIPPED[n.skipped] || "探していない")}</td>
-                <td style={s.tdNum}>{n.searched ? n.kept : ""}</td>
-              </tr>
+      {!legacy && (
+        <>
+          <section style={s.card}>
+            <h2 style={s.h2}>段階A 書誌の道（起点の本の書誌ノード）</h2>
+            <div style={s.note}>ノードごとに NDL を探し、そのノードを本当に持つ本を出版年の新しい順に {settings.keep_per_node} 冊まで残す。分類は候補が {settings.ndc_only_when_fewer_than} 冊に満たないときだけ。NDL の総件数は書誌的な近さの idf に使う。</div>
+            <table style={s.table}>
+              <thead><tr>{["書誌ノード", "起点の本", "NDL の総件数", "取った", "残した"].map(h => <th key={h} style={s.th}>{h}</th>)}</tr></thead>
+              <tbody>
+                {nodes.map(n => (
+                  <tr key={n.node} style={n.searched ? undefined : s.rowOff}>
+                    <td style={s.td}><NodeChip id={n.node} labels={labels} /></td>
+                    <td style={s.td}>{(n.anchors || []).map(a => `『${titleOf(a)}』`).join(" ")}</td>
+                    <td style={s.tdNum}>{n.total ?? "—"}</td>
+                    <td style={s.tdNum}>{n.searched ? (n.error ? <span style={s.err}>失敗</span> : `${n.hits}件`) : (SKIPPED[n.skipped] || "探していない")}</td>
+                    <td style={s.tdNum}>{n.searched ? n.kept : ""}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {dropped > 0 && (
+              <div style={s.chips}>
+                除いた本: {Object.entries(cand.dropped).filter(([, v]) => v).map(([k, v]) => <span key={k} style={s.chip}>{DROPPED[k] || k} {v}件</span>)}
+              </div>
+            )}
+          </section>
+
+          <section style={s.card}>
+            <h2 style={s.h2}>段階A 意味の道（観点ごと）</h2>
+            <div style={s.note}>観点は本人が確認していない（候補探しにだけ使い、理由の根拠と得点には使わない）。1つの観点から {settings.per_facet_k} 冊まで残す。</div>
+            {facets.length === 0 && <div style={s.muted}>観点がありません</div>}
+            {facets.map(f => (
+              <div key={f.facet} style={s.round}>
+                <div style={s.roundHead}>{f.label || f.facet}　残した {f.kept} 冊</div>
+                {f.queries.map((q, i) => (
+                  <div key={i} style={s.muted}>
+                    <NodeChip id={q.node} labels={labels} /> {q.index === "Title" ? "書名" : "件名"}で探した: {q.error ? <span style={s.err}>失敗</span> : `${q.hits}件（総件数 ${q.total ?? "—"}）`}
+                  </div>
+                ))}
+              </div>
             ))}
-          </tbody>
-        </table>
-        {dropped > 0 && (
-          <div style={s.chips}>
-            除いた本: {Object.entries(t.dropped).filter(([, v]) => v).map(([k, v]) => <span key={k} style={s.chip}>{DROPPED[k] || k} {v}件</span>)}
-          </div>
-        )}
-      </section>
+          </section>
 
-      <section style={s.card}>
-        <h2 style={s.h2}>段階B 得点の順位（上位 {ranked.length} 冊）と段階C の結果</h2>
-        <div style={s.note}>
-          強さ = 同じテーマの確認済みの意味づけの確信度を合わせたもの × 0.5^(日数/{settings.half_life_days})。
-          近さ = 0.5×(3/経路長) + 0.5×(重なる書誌ノード/3)。重複 = 上にある同じ著者・同じ分類の数。
-          上位10冊に同じ著者は {settings.max_same_author_top10} 冊まで。行を押すと経路が出ます。
-        </div>
-        <table style={s.table}>
-          <thead><tr>{["#", "本", "強さ", "近さ", "重複", "score", "経路", "段階C"].map(h => <th key={h} style={s.th}>{h}</th>)}</tr></thead>
-          <tbody>
-            {ranked.map(c => <CandidateRow key={c.isbn} c={c} out={outcome[c.isbn]} labels={labels} meanings={meanings} />)}
-          </tbody>
-        </table>
-      </section>
+          <section style={s.card}>
+            <h2 style={s.h2}>段階B 照合（本人の言葉と内容紹介）</h2>
+            <div style={s.note}>意味の道だけで来た候補は、第1段（埋め込み。下限 {settings.stage1_floor}・意味づけごとに上位 {settings.stage1_keep} 冊）と第2段（LLM の判定）を通ったものだけ残す。判定は得点に入れない。</div>
+            {judgments.length === 0 && <div style={s.muted}>{match.skipped ? `この条件（${match.skipped}）では照合しない` : "判定した候補はありません"}</div>}
+            {judgments.length > 0 && (
+              <table style={s.table}>
+                <thead><tr>{["本", "意味づけ", "第1段", "第2段", "本人の言葉", "内容紹介", "なぜ"].map(h => <th key={h} style={s.th}>{h}</th>)}</tr></thead>
+                <tbody>
+                  {judgments.map((j, i) => (
+                    <tr key={i}>
+                      <td style={s.td}>『{titleOf(j.isbn)}』</td>
+                      <td style={s.td}><MeaningChip m={meanings[j.meaning_id]} id={j.meaning_id} /></td>
+                      <td style={s.tdNum}>{fmt(j.stage1)}</td>
+                      <td style={s.tdNum}>{j.relation ?? "未判定"}{j.reused ? "（使い回し）" : ""}</td>
+                      <td style={s.td}><code style={s.code}>{j.utterance_id || ""}</code></td>
+                      <td style={s.td}><code style={s.code}>{j.evidence_id || ""}</code></td>
+                      <td style={s.td}>{j.why}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </section>
 
-      <section style={s.card}>
-        <h2 style={s.h2}>段階C LLM の提案と検証</h2>
-        {rounds.length === 0 && <div style={s.muted}>LLM にはたずねていません</div>}
-        {rounds.map((r, i) => (
-          <div key={i} style={s.round}>
-            <div style={s.roundHead}>{i + 1}回目: 候補 {r.offered.length} 冊を渡し、{r.need} 冊を選ばせた{r.error && <span style={s.err}>　{r.error}</span>}</div>
-            {r.proposals.length === 0 && <div style={s.muted}>提案なし</div>}
-            {r.proposals.map((p, j) => {
-              const res = RESULT[p.result] || { label: p.result, color: "#555" };
+          <section style={s.card}>
+            <h2 style={s.h2}>段階C 得点と選択（上位 {ranked.length} 冊）</h2>
+            <div style={s.note}>
+              項を候補全体で min-max 正規化（差が {settings.flat_range} 未満の項は 0.5）し、ある項だけを等しい重みで平均したものが関連度。
+              書誌的な近さ = 起点の本と共有する書誌ノードの idf の合計。3冊は MMR（λ={settings.mmr_lambda}）と制約（著者の重なり・同じ起点 {settings.max_same_anchor} 冊・思い入れの起点 {settings.max_cherished_anchor} 冊）で選ぶ。行を押すと経路が出ます。
+            </div>
+            <table style={s.table}>
+              <thead><tr>{["#", "本", "強さ", "近さ", "内容", "関連度", "MMR", "選択"].map(h => <th key={h} style={s.th}>{h}</th>)}</tr></thead>
+              <tbody>
+                {ranked.map(c => <CandidateRow key={c.isbn} c={c} labels={labels} meanings={meanings} />)}
+              </tbody>
+            </table>
+          </section>
+
+          <section style={s.card}>
+            <h2 style={s.h2}>段階C 理由（LLM が書き、サーバーが組み立てて検証）</h2>
+            {rounds.length === 0 && <div style={s.muted}>理由を書かせていません</div>}
+            {rounds.map((r, i) => {
+              if (r.result === "replaced") return <div key={i} style={s.muted}>『{titleOf(r.isbn)}』は理由が通らなかったので、MMR の順で次の本に入れ替えた</div>;
+              const res = RESULT[r.result] || { label: r.result, color: "#555" };
               return (
-                <div key={j} style={s.proposal}>
+                <div key={i} style={s.proposal}>
                   <span style={{ ...s.badge, background: res.color }}>{res.label}</span>
-                  <span style={s.propTitle}>『{labels[`Book:${p.book_id}`] || p.book_id}』</span>
-                  <span style={s.muted}>起点 『{labels[`Book:${p.anchor_book_id}`] || p.anchor_book_id}』</span>
-                  <div style={s.propReason}>{p.reason}</div>
-                  <div style={s.muted}>根拠の関係: {p.grounding_relation_ids.map(g => <code key={g} style={s.code}>{shortRel(g, meanings)}</code>)}{p.quoted_text && <>　引用: 「{p.quoted_text}」</>}</div>
-                  {p.problem && <div style={s.err}>検証で落ちた理由: {p.problem}</div>}
+                  <span style={s.propTitle}>『{titleOf(r.isbn)}』</span>
+                  <span style={s.muted}>{r.attempt}回目</span>
+                  {r.assembled && <div style={s.propReason}>{r.assembled}</div>}
+                  {r.output && <div style={s.muted}>link_type {r.output.link_type}・quote_id <code style={s.code}>{r.output.quote_id || "—"}</code>・根拠の関係: {r.output.grounding_relation_ids.map(g => <code key={g} style={s.code}>{shortRel(g, meanings)}</code>)}</div>}
+                  {r.problem && <div style={s.err}>検証で落ちた理由（{r.check}）: {r.problem}</div>}
                 </div>
               );
             })}
-          </div>
-        ))}
-      </section>
+          </section>
+
+          {sens.equal && (
+            <section style={s.card}>
+              <h2 style={s.h2}>重みの感度分析</h2>
+              <div style={s.note}>同じ候補で、②以前の手で決めた重み・③RRF にしたときの上位 {settings.trace_top_n} 冊と選ばれる3冊を、①等しい重み（本番）と比べた。</div>
+              <table style={s.table}>
+                <thead><tr>{["方式", "上位の Jaccard", "上位の Kendall τ", "3冊の Jaccard", "選ばれる3冊"].map(h => <th key={h} style={s.th}>{h}</th>)}</tr></thead>
+                <tbody>
+                  <tr><td style={s.td}>① 等しい重み</td><td style={s.tdNum}>—</td><td style={s.tdNum}>—</td><td style={s.tdNum}>—</td>
+                    <td style={s.td}>{sens.equal.picked.map(i => `『${titleOf(i)}』`).join(" ")}</td></tr>
+                  {["legacy", "rrf"].filter(k => sens[k]).map(k => (
+                    <tr key={k}>
+                      <td style={s.td}>{k === "legacy" ? "② 以前の重み" : "③ RRF"}</td>
+                      <td style={s.tdNum}>{fmt(sens[k].jaccard_top)}</td>
+                      <td style={s.tdNum}>{fmt(sens[k].kendall_tau_top)}</td>
+                      <td style={s.tdNum}>{fmt(sens[k].jaccard_picked)}</td>
+                      <td style={s.td}>{sens[k].picked.map(i => `『${titleOf(i)}』`).join(" ")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          )}
+        </>
+      )}
 
       <details style={s.card}>
         <summary style={s.summary}>設定（config/recommend.json）</summary>
@@ -372,32 +441,29 @@ function RunView({ run, focusRec }) {
 }
 
 // ------------------------------------------------------------ 部品
-function CandidateRow({ c, out, labels, meanings }) {
+function CandidateRow({ c, labels, meanings }) {
   const [open, setOpen] = useState(false);
-  const res = !out ? { label: "LLM に渡していない", color: "#b5a98a" }
-    : out.kind === "offered" ? { label: "LLM が選ばなかった", color: "#b5a98a" }
-      : RESULT[out.kind] || { label: out.kind, color: "#555" };
+  const t = c.terms || {};
+  const sel = c.picked ? { label: "選んだ", color: "#3d7a2a" }
+    : c.skipped ? { label: SKIP_SELECT[c.skipped] || c.skipped, color: "#b5a98a" } : { label: "選ばなかった", color: "#b5a98a" };
   return (
     <>
       <tr style={s.clickRow} onClick={() => setOpen(o => !o)}>
         <td style={s.tdNum}>{c.rank}</td>
         <td style={s.td}>『{c.title}』<div style={s.muted}>{c.authors.join("、")}{c.ndc ? `・${c.ndc}` : ""}</div></td>
-        <td style={s.tdNum}>{fmt(c.strength)}</td>
-        <td style={s.tdNum}>{fmt(c.closeness)}</td>
-        <td style={s.tdNum}>{c.penalty}</td>
-        <td style={{ ...s.tdNum, fontWeight: 700 }}>{fmt(c.score)}</td>
-        <td style={s.tdNum}>{c.paths.length}</td>
-        <td style={s.td}>
-          <span style={{ ...s.badge, background: res.color }}>{res.label}</span>
-          {out?.problem && <div style={s.err}>{out.problem}</div>}
-        </td>
+        <td style={s.tdNum}>{fmt(t.strength)}</td>
+        <td style={s.tdNum}>{fmt(t.closeness, 2)}</td>
+        <td style={s.tdNum}>{t.fit == null ? "欠損" : fmt(t.fit)}</td>
+        <td style={{ ...s.tdNum, fontWeight: 700 }}>{fmt(c.relevance)}</td>
+        <td style={s.tdNum}>{fmt(c.mmr)}</td>
+        <td style={s.td}><span style={{ ...s.badge, background: sel.color }}>{sel.label}</span></td>
       </tr>
       {open && (
         <tr><td colSpan={8} style={s.expand}>
           <ScoreBar c={c} />
           {c.paths.map((p, i) => (
             <div key={i} style={s.pathRow}>
-              <span style={s.muted}>経路{i + 1}（長さ {p.length}・近さ {fmt(p.closeness)}・強さ {fmt(p.strength)}・重なり {p.overlap}）</span>
+              <span style={s.muted}>経路{i + 1}（{p.kind === "meaning" ? "意味の道" : "書誌の道"}・関連度 {fmt(p.relevance)}）</span>
               <PathChain path={p} labels={labels} meanings={meanings} />
             </div>
           ))}
@@ -469,22 +535,21 @@ function Highlight({ text, quote }) {
   return <>{text.slice(0, i)}<mark style={s.mark}>{quote}</mark>{text.slice(i + quote.length)}</>;
 }
 
-// 得点の内訳（w1×強さ + w2×近さ + w4×内容の合い方 − w3×重複）
+// 得点の内訳（正規化した項の等しい重みの平均 = 関連度。欠損の項は入れない）
 function ScoreBar({ c }) {
-  const { w1_strength: a, w2_closeness: b, w3_penalty: p } = c.terms;
-  const f = c.terms.w4_fit || 0;
-  const total = Math.max(a + b + f, 0.0001);
+  const n = c.normalized || {};
+  const items = [["strength", "強さ", "#8a5cc8"], ["closeness", "近さ", "#3b78c4"], ["fit", "内容", "#2a9a8e"]]
+    .filter(([k]) => n[k] != null);
   return (
     <div style={s.score}>
       <div style={s.scoreBar}>
-        <div style={{ ...s.seg, width: `${(a / total) * 100}%`, background: "#8a5cc8" }} title="意味づけの強さ" />
-        <div style={{ ...s.seg, width: `${(b / total) * 100}%`, background: "#3b78c4" }} title="書誌的な近さ" />
-        <div style={{ ...s.seg, width: `${(f / total) * 100}%`, background: "#2a9a8e" }} title="内容の合い方" />
+        {items.map(([k, label, color]) => (
+          <div key={k} style={{ ...s.seg, width: `${(100 / Math.max(1, items.length)) * n[k]}%`, background: color }} title={label} />
+        ))}
       </div>
       <span style={s.scoreText}>
-        <b style={{ color: "#8a5cc8" }}>強さ {fmt(a)}</b> + <b style={{ color: "#3b78c4" }}>近さ {fmt(b)}</b>
-        {" "}+ <b style={{ color: "#2a9a8e" }}>内容 {fmt(f)}</b>
-        {" "}− <b style={{ color: "#b3261e" }}>重複 {fmt(p)}</b> = <b>{fmt(c.score)}</b>
+        平均（{items.map(([k, label, color]) => <b key={k} style={{ color }}>{label} {fmt(n[k])} </b>)}）= <b>{fmt(c.relevance)}</b>
+        {(c.missing || []).length > 0 && <span style={s.muted}>　欠損: {c.missing.join("・")}</span>}
       </span>
     </div>
   );

@@ -26,12 +26,14 @@ UNIQUE = [
     ("BookDescription", "isbn"),
     ("RecommendationRejection", "id"),
     ("TargetCluster", "id"),
+    ("Facet", "id"),
 ]
 
 NODE_INDEXES = [
     ("Meaning", "status"),
     ("Meaning", "kind"),
     ("Publisher", "ndl_auth_id"),   # 一意ではないが MERGE のキーにする
+    ("FitJudgment", "meaning_id"),  # 照合の第2段の判定を（意味づけ・本）で引く
 ]
 
 REL_INDEXES = [

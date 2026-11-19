@@ -8,7 +8,8 @@ import unittest
 
 from graph.kg.meaning_service import EXTRACTION_SCHEMA, REPHRASE_SCHEMA
 from graph.kg.meaning_terms import TERMS_SCHEMA
-from graph.kg.recommender import RECS_SCHEMA
+from graph.kg.facets import FACET_SCHEMA
+from graph.kg.recommender import FIT_SCHEMA, REASON_SCHEMA
 from graph.kg.dialogue_flow import TURN_SCHEMA as DIALOGUE_SCHEMA
 
 
@@ -31,7 +32,7 @@ def problems(schema, path="$"):
 
 class LlmSchemaTest(unittest.TestCase):
     def test_schemas_follow_structured_output_rules(self):
-        for name, schema in [("推薦（段階C）", RECS_SCHEMA), ("意味づけの取り出し", EXTRACTION_SCHEMA),
+        for name, schema in [("推薦の理由", REASON_SCHEMA), ("照合の判定", FIT_SCHEMA), ("観点", FACET_SCHEMA), ("意味づけの取り出し", EXTRACTION_SCHEMA),
                              ("言い直し", REPHRASE_SCHEMA), ("対話", DIALOGUE_SCHEMA), ("件名・検索語", TERMS_SCHEMA)]:
             with self.subTest(name):
                 self.assertEqual(problems(schema), [])

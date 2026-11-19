@@ -13,6 +13,8 @@
 条件をまたいで:
   書誌的な距離     推薦本が起点の本と同じ著者・同じ NDC である割合
   条件間の重なり   同じ batch（同じ時点の4条件）で proposed と同じ本を出した割合
+  照合の通過率     意味の道だけで来た候補のうち、第1段・第2段を通った割合（条件ごと）
+  重みの感度分析   ②以前の手で決めた重み・③RRF の上位と選ばれた3冊の、①等しい重みとの Jaccard・Kendall τ の平均
   本1冊あたりの往復数 最大・最小・平均・ばらつき（第5部 5.6）
 読むだけで、何も書き換えない。第三者判定用の CSV は scripts/export_judgement_csv.py。
 """
@@ -128,7 +130,7 @@ def condition_overlap(recs: list[dict]) -> dict:
         for c, isbns in conds.items():
             if c != "proposed":
                 ratios[c].append(len(prop & isbns) / len(prop))
-        for c in ("baseline", "no_meaning_paths", "no_content_check"):
+        for c in ("baseline", "no_facets", "no_content_check"):
             if c not in conds:
                 ratios[c].append(0.0)
     return {c: {"batches": len(v), "mean_overlap": round(sum(v) / len(v), 3)} for c, v in ratios.items() if v}
@@ -149,6 +151,44 @@ def turn_spread(clusters: list[dict]) -> dict:
             "stdev": round(statistics.pstdev(v), 3)}
 
 
+def match_pass_rates(runs: list[dict]) -> dict:
+    """照合の通過率（4.8）: 条件ごとに、意味の道だけで来た候補のうち第1段・第2段を通った割合。
+    runs: [{condition, trace（JSON の文字列か dict）}]。trace の match（graph/kg/recommender.py の match）を足し合わせる。"""
+    acc: dict[str, Counter] = defaultdict(Counter)
+    for r in runs:
+        t = r.get("trace")
+        t = json.loads(t) if isinstance(t, str) else (t or {})
+        m = t.get("match") or {}
+        if "meaning_only" not in m:
+            continue
+        c = acc[r["condition"] or "unknown"]
+        for k in ("meaning_only", "stage1_pass", "stage2_judged", "stage2_pass"):
+            c[k] += m.get(k, 0)
+    out = {}
+    for cond, c in acc.items():
+        n = c["meaning_only"]
+        out[cond] = {**dict(c), "stage1_rate": round(c["stage1_pass"] / n, 3) if n else None,
+                     "stage2_rate": round(c["stage2_pass"] / c["stage1_pass"], 3) if c["stage1_pass"] else None}
+    return out
+
+
+def sensitivity_summary(runs: list[dict]) -> dict:
+    """重みの感度分析（4.8）: 推薦の回ごとの trace.sensitivity から、①等しい重みとの Jaccard・Kendall τ の平均。"""
+    acc: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    for r in runs:
+        t = r.get("trace")
+        t = json.loads(t) if isinstance(t, str) else (t or {})
+        for name in ("legacy", "rrf"):
+            v = (t.get("sensitivity") or {}).get(name)
+            if not v:
+                continue
+            for k in ("jaccard_top", "kendall_tau_top", "jaccard_picked"):
+                if v.get(k) is not None:
+                    acc[name][k].append(v[k])
+    return {name: {k: round(sum(v) / len(v), 3) for k, v in d.items() if v} | {"runs": max(len(v) for v in d.values())}
+            for name, d in acc.items() if d}
+
+
 def collect(include_practice: bool = False) -> tuple:
     from database import SessionLocal
     from graph.kg.sync import get_repository
@@ -162,7 +202,7 @@ def collect(include_practice: bool = False) -> tuple:
         """
         MATCH (u:User)<-[:FOR_USER]-(x:RecommendationRun)
         RETURN u.id AS user_id, x.condition AS condition, x.created_at AS created_at,
-               coalesce(x.shown, true) AS shown,
+               coalesce(x.shown, true) AS shown, x.trace AS trace,
                COUNT { (:Recommendation)-[:IN_RUN]->(x) } AS recommendations
         """, read=True)
     recs = repo._run(
@@ -219,7 +259,9 @@ def main() -> None:
     period_recs = [r for r in recs if in_period(r)]
     extra = {"bibliographic_distance": bibliographic_distance(period_recs),
              "condition_overlap": condition_overlap(period_recs),
-             "turns_per_book": turn_spread(collect_clusters(starts))}
+             "turns_per_book": turn_spread(collect_clusters(starts)),
+             "match_pass_rates": match_pass_rates([r for r in runs if in_period(r)]),
+             "sensitivity": sensitivity_summary([r for r in runs if in_period(r)])}
     for cond, c in sorted(result.items()):
         print(f"== {cond}")
         print(f"  推薦の件数: {c['runs']}回 / {c['recommendations']}冊（1回あたり {c['recommendations_per_run']}、"
@@ -231,6 +273,8 @@ def main() -> None:
     print(f"== 書誌的な距離（同じ著者・同じ NDC の割合）: {extra['bibliographic_distance']}")
     print(f"== 条件間の重なり（proposed と同じ本の割合）: {extra['condition_overlap']}")
     print(f"== 本1冊あたりの往復数: {extra['turns_per_book']}")
+    print(f"== 照合の通過率: {extra['match_pass_rates']}")
+    print(f"== 重みの感度分析（①等しい重みとの一致）: {extra['sensitivity']}")
     if args.json:
         Path(args.json).write_text(json.dumps({"by_condition": result, **extra}, ensure_ascii=False, indent=2),
                                    encoding="utf-8")

@@ -30,8 +30,9 @@ class Condition(str, Enum):
     BASELINE = "baseline"
     PROPOSED = "proposed"
     # 推薦手法の評価のために裏で作る条件（第4部 4.7。利用者の条件にはしない）
-    NO_MEANING_PATHS = "no_meaning_paths"
+    NO_FACETS = "no_facets"
     NO_CONTENT_CHECK = "no_content_check"
+    NO_MEANING_PATHS = "no_meaning_paths"   # 前の版（2026-11-17）の記録を読むためだけに残す
 
 
 class Speaker(str, Enum):
@@ -100,7 +101,7 @@ MEANING_SHAPE: dict[str, tuple[int, int | None, int]] = {
 
 # VIA で経由できる書誌ノードと、その一意キー
 VIA_KEYS: dict[str, str] = {"Subject": "ndl_auth_id", "Person": "ndl_auth_id", "NDC": "code", "Series": "id",
-                             "Term": "text"}
+                             "Term": "text", "Facet": "id"}
 
 
 def fallback_key(prefix: str, text: str) -> str:
@@ -347,7 +348,7 @@ class QuestionTarget(_Model):
 
 
 class ViaNode(_Model):
-    label: Literal["Subject", "Person", "NDC", "Series", "Term"]
+    label: Literal["Subject", "Person", "NDC", "Series", "Term", "Facet"]
     key: str
 
 
@@ -376,6 +377,11 @@ class RecommendationIn(_Model):
     evidence_text: str | None = None    # link_type = content のとき、内容紹介から抜き出した部分
     shown: bool = True                  # 参加者に見せる推薦か（裏で作った比較用の条件は false。4.7）
     batch_id: str | None = None         # 同じ時点で作った4条件の推薦を束ねる id
+    relevance: float | None = None      # 関連度（正規化した項の平均。4.4.1）
+    term_values: str | None = None      # 各項の生の値と正規化した値（JSON）
+    mmr_score: float | None = None      # 選んだときの MMR の値（4.4.2）
+    quote_id: str | None = None         # 引用した本人の言葉の文の ID（4.4.3）
+    evidence_id: str | None = None      # 内容紹介の文の ID（link_type = content のとき）
     condition: Condition | None = None  # なければ利用者の condition を写す
     created_at: UtcDatetime | None = None
 

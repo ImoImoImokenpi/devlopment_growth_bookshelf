@@ -121,7 +121,7 @@ def progress_of(progress_id: str):
     return progress.get(progress_id) or {}
 
 
-HIDDEN_CONDITIONS = ("baseline", "no_meaning_paths", "no_content_check")
+HIDDEN_CONDITIONS = ("baseline", "no_facets", "no_content_check")
 
 
 def _asked_isbns(session_id: str | None) -> set[str] | None:

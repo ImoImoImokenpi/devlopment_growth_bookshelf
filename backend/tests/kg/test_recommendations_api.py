@@ -22,7 +22,7 @@ from .base import USER, KgTestCase, at, book, isbn
 from graph.kg.recommender import bib_rel_id
 
 from .base import person
-from .test_recommender import SETTINGS, WORK, A, B, FakeLLM, FakeSearch, nb
+from .test_recommender import NOT_FIT, SETTINGS, WORK, A, B, FakeSearch, SchemaLLM, good_reason, nb
 
 
 class RecommendationsApiTest(KgTestCase):
@@ -49,7 +49,9 @@ class RecommendationsApiTest(KgTestCase):
         db.close()
 
         # 候補1〜4: 件名「職業」で本1 から（著者はそれぞれ別）。候補5: 作家B で本2 から
-        self.llm = FakeLLM({"recommendations": [self.good(i) for i in (1, 2, 5)]})
+        # LLM は理由だけを書く（本は MMR で機械的に選ぶ）。照合の判定は使わない（内容紹介なし）
+        self.reason = good_reason
+        self.llm = SchemaLLM(lambda c: NOT_FIT, lambda p, n: self.reason(p, n))
         self.search = FakeSearch({
             ("Subject", "職業"): [nb(i, authors=[person(f"作家{i}", f"a{i}")], subjects=[WORK]) for i in (1, 2, 3, 4)],
             ("Person", "作家B"): [nb(5, authors=[B])]})
@@ -87,14 +89,6 @@ class RecommendationsApiTest(KgTestCase):
             p.stop()
         api._recommender = self._orig
         super().tearDown()
-
-    def good(self, i):
-        n = 2 if i == 5 else 1
-        bib = bib_rel_id("WRITTEN_BY", isbn(2), "pb") if i == 5 else bib_rel_id("HAS_SUBJECT", isbn(1), "s-work")
-        return {"book_id": nb(i).isbn, "anchor_book_id": isbn(n),
-                "reason": f"『本{n}』を「転職を考えていたときの支え」と話していました。この本も近い本です。",
-                "grounding_relation_ids": [(self.m2 if i == 5 else self.m).id, bib],
-                "quoted_text": "転職を考えていたときの支え", "link_type": "bibliographic", "evidence_text": ""}
 
     def post(self, path, status=200):
         r = self.c.post(path)
@@ -135,7 +129,7 @@ class RecommendationsApiTest(KgTestCase):
         self.assertEqual(len(self.rows()), 4)                       # まだ置いていない
         runs = self.runs()
         self.assertEqual([(r["c"], r["shown"]) for r in runs],
-                         [("baseline", False), ("no_content_check", False), ("no_meaning_paths", False),
+                         [("baseline", False), ("no_content_check", False), ("no_facets", False),
                           ("proposed", True)])
         self.assertEqual(len({r["b"] for r in runs}), 1)          # 同じ batch
         hidden = self.q("MATCH (r:Recommendation) WHERE r.shown = false RETURN count(r) AS n")[0]["n"]
@@ -187,13 +181,9 @@ class RecommendationsApiTest(KgTestCase):
 
     def test_next_recommendation_skips_shown_books_only(self):
         self.present_all(self.post("/recommendations/generate")["recommendations"])
-        self.llm.outputs = [{"recommendations": [self.good(i) for i in (1, 2, 3, 4)]}]
-        n = len(self.llm.calls)
         again = self.post("/recommendations/generate")["recommendations"]
-        self.assertEqual([r["isbn"] for r in again], [nb(3).isbn, nb(4).isbn])
         # 見せた本は除くが、裏の条件の推薦（見せていない本）は除外に使わない
-        offered = {c["book_id"] for c in self.llm.calls[n]["candidates"]}
-        self.assertEqual(offered, {nb(3).isbn, nb(4).isbn})
+        self.assertEqual([r["isbn"] for r in again], [nb(3).isbn, nb(4).isbn])
 
     def test_same_session_does_not_regenerate_and_zero_is_ok(self):
         s = self.repo.create_session(USER, session_id="SS1", started_at=at(50))
@@ -221,7 +211,7 @@ class RecommendationsApiTest(KgTestCase):
 
     def test_errors(self):
         # 根拠のある推薦がひとつもなければ、何も置かない
-        self.llm.outputs = [{"recommendations": [dict(self.good(1), grounding_relation_ids=["x"])]}]
+        self.reason = lambda p, n: {**good_reason(p), "grounding_relation_ids": ["x"]}
         self.assertEqual(self.post("/recommendations/generate")["recommendations"], [])
         self.assertEqual(len(self.rows()), 4)
 
@@ -238,33 +228,33 @@ class RecommendationsApiTest(KgTestCase):
         run = self.get(f"/recommendations/runs/{runs[0]['id']}")
         t = run["trace"]
         # 段階A: 起点の書誌ノード（件名「職業」）を探し、4冊を残した
-        node = next(n for n in t["seed_nodes"] if n["node"] == "Subject:s-work")
-        self.assertEqual((node["searched"], node["hits"], node["kept"], node["meaning_ids"], node["kind"]),
-                         (True, 4, 4, [self.m.id], "bib"))
+        node = next(n for n in t["candidates"]["nodes"] if n["node"] == "Subject:s-work")
+        self.assertEqual((node["searched"], node["hits"], node["kept"]), (True, 4, 4))
         self.assertEqual(t["labels"]["Theme:TH1"], "転職の時期")
-        # 段階B: 得点の内訳と経路
+        # 段階C: 得点（正規化した項の等しい重みの平均）と、選んだ順
         top = t["ranked"][0]
-        self.assertAlmostEqual(top["score"], top["terms"]["w1_strength"] + top["terms"]["w2_closeness"]
-                               + top["terms"]["w4_fit"] - top["terms"]["w3_penalty"], places=3)
+        vals = list(top["normalized"].values())
+        self.assertAlmostEqual(top["relevance"], sum(vals) / len(vals), places=3)
         self.assertEqual(top["paths"][0]["relations"][0], self.m.id)
-        # 段階C: LLM の提案と検証の結果、根拠の発話
-        self.assertEqual([p["result"] for p in t["rounds"][0]["proposals"]], ["accepted"] * 3)
+        self.assertEqual([r["isbn"] for r in recs], t["mmr_order"][:1] + [i for i in t["mmr_order"][1:]
+                                                                         if i in {x["isbn"] for x in recs}])
+        self.assertEqual({k for k in t["sensitivity"]}, {"equal", "legacy", "rrf"})
+        # 理由: 書かせた回ごとの結果と、根拠の発話
+        self.assertEqual([r["result"] for r in t["rounds"]], ["accepted"] * 3)
         self.assertEqual(t["meanings"][self.m.id]["utterances"][0]["text"], "転職を考えていたときの支えだった")
         self.assertEqual([r["id"] for r in run["recommendations"]], [r["id"] for r in recs])
         self.assertEqual(self.get(f"/recommendations/{recs[0]['id']}/run")["run_id"], runs[0]["id"])
         self.assertEqual([u["user_id"] for u in self.get("/recommendations/runs/users")["users"]], [USER])
 
     def test_failed_runs_are_recorded(self):
-        self.llm.outputs = [{"recommendations": [dict(self.good(1), reason="『本1』を「転職したかった」と話していました。")]}]
+        self.reason = lambda p, n: {**good_reason(p), "quote_id": "ないID"}
         self.post("/recommendations/generate")
         rid = next(r["id"] for r in self.get("/recommendations/runs")["runs"] if r["condition"] == "proposed")
         run = self.get(f"/recommendations/runs/{rid}")
         self.assertEqual(run["status"], "none_valid")
-        p = run["trace"]["rounds"][0]["proposals"][0]
-        self.assertEqual((p["result"], p["check"]), ("discarded", "quote_not_in_utterance"))
-        self.assertIn("引用が根拠の発話にありません", p["problem"])
-        # 出し直し（偽物の LLM は同じ出力をくり返す）で、もう候補にない本を選んだ分も記録される
-        self.assertIn("quote_not_in_utterance", [x["check"] for x in self.repo.recommendation_rejections(USER)])
+        p = run["trace"]["rounds"][0]
+        self.assertEqual((p["result"], p["check"]), ("discarded", "quote_id_invalid"))
+        self.assertIn("quote_id_invalid", [x["check"] for x in self.repo.recommendation_rejections(USER)])
 
         self.repo.upsert_user("U2", "proposed")
         self.repo.add_ownership("U2", isbn(1))

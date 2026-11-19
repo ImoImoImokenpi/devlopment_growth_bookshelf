@@ -1,4 +1,6 @@
-"""意味づけの中身から、件名と検索語を作る（docs/system_definition.md 第4部 改訂版 4.1）。
+"""【前の版】意味づけの中身から、件名と検索語を作る（docs/system_definition.md 第4部 改訂版 4.1）。
+2026-11-19 の改訂で観点（graph/kg/facets.py）に置き換えた。アプリからは呼ばない（clean_terms・lookup_subject は観点が使う）。
+
 
 意味づけが確かめられた直後に、裏で1回だけ実行する（推薦のときには作らない）:
   1. LLM（設計書 5.6）に、理由の文・テーマのラベル・根拠の発話を渡し、NDLSH の件名の候補（最大3）と検索語（最大5）を作らせる
@@ -132,11 +134,13 @@ class MeaningTermEnricher:
             "# 根拠になった持ち主の発話\n" + ("\n".join(f"- {t}" for t in said) or "（なし）"),
         ])
         s = self.settings
-        out = call_json(self.llm, [TERMS_RULES.format(subjects=s.subjects_per_meaning, terms=s.terms_per_meaning)],
+        # 前の版の設定（2026-11-19 の改訂で観点に置き換え、config から外した）。このモジュールはもうアプリから呼ばない
+        n_subjects, n_terms = getattr(s, "subjects_per_meaning", 3), getattr(s, "terms_per_meaning", 5)
+        out = call_json(self.llm, [TERMS_RULES.format(subjects=n_subjects, terms=n_terms)],
                         [{"role": "user", "content": content}], TermsOut, json_schema=TERMS_SCHEMA,
                         max_tokens=400, retries=1)
         subjects = []
-        for cand in clean_terms(out.subjects, s.subjects_per_meaning):
+        for cand in clean_terms(out.subjects, n_subjects):
             try:
                 hit = self.lookup(cand)
             except Exception as e:  # noqa: BLE001 - 件名が引けなくても検索語は残す
@@ -144,7 +148,7 @@ class MeaningTermEnricher:
                 hit = None
             if hit and hit["id"] not in {x["id"] for x in subjects}:
                 subjects.append(hit)
-        terms = clean_terms(out.terms, s.terms_per_meaning)
+        terms = clean_terms(out.terms, n_terms)
         self.repo.attach_inferred_links(meaning_id, subjects, terms)
         return {"subjects": subjects, "terms": terms}
 

@@ -77,32 +77,48 @@ DEFAULT_RECOMMEND_PATH = Path(__file__).resolve().parents[2] / "config" / "recom
 @dataclass(frozen=True)
 class RecommendSettings:
     """推薦の設定（backend/config/recommend.json。環境変数 KG_RECOMMEND_SETTINGS で変更可）。
-    score = w1×意味づけの強さ + w2×書誌的な近さ + w4×内容の合い方 − w3×重複ペナルティ（第4部 改訂版 4.3）"""
+    docs/育つ本棚_実装定義_2026-11-19.md 第4部 4.12。関連度 = 正規化した項（意味づけの強さ・書誌的な近さ・内容の合い方）の
+    等しい重みの平均。3冊は MMR と制約で機械的に選ぶ。"""
+    # 観点（4.1）
+    facets_per_meaning: int = 5        # 意味づけ1つから作る観点の数の上限
+    subjects_per_facet: int = 2        # 観点1つの NDLSH 件名の候補の数
+    terms_per_facet: int = 3           # 観点1つの検索語の数
+    # 候補生成（4.2）
+    search_per_query: int = 30         # 1つの問い合わせで NDL から取ってくる本の数
+    per_facet_k: int = 8               # 観点1つから残す本の数
+    keep_per_node: int = 10            # 書誌の道でノード1つから残す本の数（出版年の新しい順）
+    ndc_only_when_fewer_than: int = 20 # 候補がこの冊数より少ないときだけ分類（NDC）でも探す
+    max_per_author: int = 3            # 1人の著者から残す候補の数の上限
+    candidate_cache_hours: float = 24  # 段階A の検索結果を使い回す時間
+    # 照合（4.3）
+    stage1_floor: float = 0.2          # 第1段（埋め込み）の値の下限（意味の道だけで来た候補）
+    stage1_keep: int = 30              # 意味づけごとに第2段へ進める上位の数
+    stage2_max_per_run: int = 60       # 1回の推薦で第2段（LLM の判定）を新しく呼ぶ回数の上限（判定は使い回す）
+    # 得点（4.4.1）
+    value_bonus: float = 0.2           # 価値観（value）と同じテーマなら強さに足す
+    cherished_bonus: float = 0.2       # 思い入れの本（CHERISHES）を含むテーマなら強さに足す
+    idf_corpus_size: float = 4_000_000 # idf の分子（NDL の ISBN つき書誌の概数。仮）
+    flat_range: float = 0.05           # 最大と最小の差がこれ未満の項は全候補で 0.5 にする
+    # 選択（4.4.2）
+    mmr_lambda: float = 0.7
+    pick: int = 3
+    max_same_anchor: int = 2
+    max_cherished_anchor: int = 1
+    # 理由（4.4.3〜4.4.5）
+    llm_retries: int = 2               # 理由1つを書き直させる回数
+    max_replacements: int = 5          # 理由が落ちた本を MMR の順で入れ替える冊数の上限
+    reason_max_chars: int = 80         # 引用・内容紹介の文を入れて組み立てたあとの字数
+    min_quote_chars: int = 6
+    quote_max_chars: int = 40          # 引用の候補にする本人の言葉の単位の最大字数（長い文は読点で区切る）
+    # そのほか
+    description_retry_days: float = 7
+    trace_top_n: int = 20
+    rejected_path_penalty: float = 0.5 # 前の版の「いらない」の経路の関連度に掛ける値（前の版の記録にだけ効く）
+    # 感度分析（4.8）の②にだけ使う、以前の手で決めた重み
     w1: float = 1.0
     w2: float = 0.6
     w3: float = 0.3
-    w4: float = 0.8                    # 内容の合い方（意味づけの文と内容紹介の埋め込みの類似度）
-    half_life_days: float = 30.0       # 使わない（改訂版 4.3: 1回の実験の中では差が出ないため、減衰なし）
-    value_bonus: float = 0.2           # 価値観（value）と同じテーマなら強さに足す
-    cherished_bonus: float = 0.2       # 思い入れの本（CHERISHES）を含むテーマなら強さに足す（第4部 4.3）
-    max_cherished_anchor: int = 1      # 思い入れの本を起点にする推薦の上限（3冊のうち）
-    max_seed_nodes: int = 10           # NDL で探すノード（書誌ノード・件名・検索語）の数の上限（1つ3秒以上かかる）
-    search_per_node: int = 30          # 1つのノードで NDL から取ってくる本の数
-    keep_per_node: int = 10            # そのうち、出版年の新しい順に並べて残す本の数（NDL が五十音順で返す偏りを減らす）
-    ndc_only_when_fewer_than: int = 20 # 著者・件名・検索語で見つかった候補がこの冊数より少ないときだけ分類（NDC）でも探す
-    max_per_author: int = 3            # 1人の著者から残す候補の数の上限（著者に偏らないように）
-    candidate_cache_hours: float = 24  # 段階A の検索結果を使い回す時間（意味づけを確かめた時点で裏で先に探しておく）
-    subjects_per_meaning: int = 3      # 意味づけの中身から作る件名の候補の数（graph/kg/meaning_terms.py）
-    terms_per_meaning: int = 5         # 意味づけの中身から作る検索語の数
-    top_n: int = 20                    # 段階C（LLM）に渡す候補の数
-    max_same_author_top10: int = 2     # 上位10件に並べてよい同じ著者の本の数
-    pick: int = 3                      # 推薦する本の数
-    llm_retries: int = 2               # 検証に通る推薦がそろわないときに LLM へ出し直させる回数
-    reason_max_chars: int = 80
-    min_fit: float = 0.30              # 意味の経路だけの候補・link_type=content の推薦に要る内容の合い方
-    min_quote_chars: int = 6           # 理由の「」の中と quoted_text の最低字数
-    description_retry_days: float = 7  # 内容紹介が取れなかった本を、次に取りに行くまでの日数
-    rejected_path_penalty: float = 0.5 # 「いらない」と答えた推薦と同じ経路（起点と経由ノード）の得点に掛ける値
+    w4: float = 0.8
 
 
 def load_recommend_settings(path: str | os.PathLike | None = None) -> RecommendSettings:

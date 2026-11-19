@@ -70,15 +70,15 @@ class UserIsolationTest(RecommenderTestBase):
         own = self.evoc(1)
         self.other_has_strong_meanings()
         other_ids = {m.id for m in self.repo.list_meanings(user_id=OTHER)}
-        llm = FakeLLM({"recommendations": [
-            {"book_id": nb(1).isbn, "anchor_book_id": isbn(1), "reason": "『本1』を「ほかの人の話」と話していました。",
-             "grounding_relation_ids": sorted(other_ids)[:1], "quoted_text": "ほかの人の話"},
-        ]}, {"recommendations": []})
+        llm = FakeLLM({"link_type": "bibliographic", "grounding_relation_ids": sorted(other_ids)[:1],
+                       "quote_id": "x", "reason": "『本1』を{quote}と話していました。"})
         got = self.rec(FakeSearch({("Person", "作家A"): [nb(1, authors=[A])]}), llm).recommend(USER)
         self.assertEqual(got, [])   # ほかの人の意味づけを根拠にした推薦は捨てる
-        sent = {r["relation_id"] for g in llm.calls[0]["subgraphs"].values() for r in g["relations"]}
+        sent = {r["relation_id"] for call in llm.calls if isinstance(call, dict) for r in call.get("relations", [])}
         self.assertIn(own.id, sent)
         self.assertFalse(sent & other_ids)   # LLM にもほかの人の意味づけを渡さない
+        quotes = {q["id"] for call in llm.calls if isinstance(call, dict) for q in call.get("quotes", [])}
+        self.assertTrue(all(q.startswith("UT") for q in quotes))   # 引用の候補も本人の発話だけ
         with self.assertRaises(GroundingError):
             self.repo.save_recommendation(RecommendationIn(user_id=USER, isbn=isbn(2), rank=1, score=1,
                                                            reason_text="r", meaning_ids=sorted(other_ids)[:1]))

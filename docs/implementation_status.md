@@ -1,6 +1,6 @@
 # 育つ本棚 実装状況
 
-2026-11-06 時点。コミット `8ffc03c 育つ本棚システム仮完成` のあとに、まだコミットしていない変更が約30ファイルある（このファイルの内容はそれも含む）。
+2026-11-19 時点（コミット `135beb2` まで）。仕様は `docs/育つ本棚_実装定義_2026-11-19.md`。
 
 凡例: ✅ 動いている / 🟡 一部・制限あり / ⏸ コードはあるが画面から外している / ❌ まだない
 
@@ -13,13 +13,13 @@
 | 画面 | React（`frontend/`）。ページは「育つ本棚」(`/`)・「本を探す」(`/Search`)（ギャラリーは外した） |
 | API | FastAPI（`backend/main.py`、`backend/routers/`） |
 | 本棚の並び・書誌 | SQLite（`backend/bookshelf.db`。ShelfLayout・RegisteredBook・MyHand・ShelfDesign・Bookshelf など） |
-| 知識グラフ | Neo4j（`backend/graph/`）。システムの中心。本・著者・分類・意味づけ・対話・おすすめ・棚の位置を持つ |
-| LLM | Claude（`backend/utils/claude_client.py`、モデル `claude-opus-5-5`）。`LLM_MODE` = off / mock / live で切り替え（今は live） |
+| 知識グラフ | Neo4j（`backend/graph/`）。システムの中心。確定スキーマ（`bookshelf`。意味づけ・対話・推薦）と今のアプリのグラフ（`neo4j`）の2つ（2.7） |
+| LLM | Claude（`backend/utils/claude_client.py`、モデル `claude-opus-5-5`）。`LLM_MODE` = off / mock / live で切り替え（開発は mock） |
+| 外部 | 国立国会図書館（NDL SRU・Web NDL Authorities）、openBD・Google Books（内容紹介・書影） |
 
 データは「本棚ごと」に分かれる。持ち主（例: P00）は本棚を複数持て、2つ目以降の本棚は `P00-S2`, `P00-S3` … のIDで、
 並び・知識グラフ・対話・おすすめがすべて別になる（画面からは `X-Shelf-Id` ヘッダで送る）。
 
-いま使っている本棚: **YukitoSasaki（P00-S3）40冊**。本棚1（P00）と佐々木雪人（P00-S2）は空。
 
 ---
 
@@ -34,8 +34,7 @@
 | まとめて選んで動かす | ✅ | 選べるのは1つの段の中だけ。本のない所からなぞって囲む（Shift/Ctrl/⌘ を押しながらで足していく）か、Shift/Ctrl/⌘ を押しながらクリック。まとめて外すも可。「まとめて選ぶ」ボタンは外した |
 | 1行の冊数を変える（4〜12） | ✅ | 減らすとき、はみ出す本があれば確認して下の行へ折り返す |
 | ゴミ箱に落として外す | ✅ | 外すと Neo4j からも外れる（所有・位置・意味づけ・テーマ。隣のつながりは「今は隣ではない」にする） |
-| 新しく加わった本の「新」の印・光る演出 | ✅ | 前回の対話より後に加わった本 |
-| おすすめで加わった本の ✦ 印 | ✅ | |
+| 推薦で加わった本の「新」の印 | ✅ | 次の対話が終わるまで。選ぶと理由のカードを出す |
 | 「未読」の印 | ✅ | 本の詳細で「読んだ／まだ読んでいない」を切り替え |
 | 「つながりを棚で見る」 | ✅ | 本の詳細のボタン。同じ意味づけ・概要のキーワード・同じ著者・近い年代・同じ分類の本へ線を引く。凡例は下に浮かぶ札、本にマウスを乗せると理由が出る |
 | 並べ替えの保存 | ✅ | 10秒待ってまとめて保存。対話の開始時は即保存。本棚の上に「保存待ち…／並びを保存しました ✓」を出す |
@@ -75,88 +74,82 @@
 | 感想（追記型で履歴が残る） | ✅ |
 | つながりを棚で見る | ✅ |
 
-### 2.5 本棚との対話
+### 2.5 本棚との対話（2段階。実験では1回だけ）
+
+仕様は `docs/育つ本棚_実装定義_2026-11-19.md` 第5部。進行は `graph/kg/dialogue_flow.py`、まとまりの決め方は `graph/kg/dialogue_plan.py`、API は `routers/dialogue.py`、画面は `DialoguePanel.js`。
 
 | 機能 | 状況 | メモ |
 |---|---|---|
-| 対話の開始・やりとり・締めくくり | ✅ | `routers/dialogue.py`、`DialoguePanel.js` |
-| LLM に渡す材料 | ✅ | グリッドの並び（空きマス・列・発行年）、著者のつながり、既存の意味づけ一覧（C1…）、意味づけの空白（ずれ、最大3つ）、前回からの変化（動かした本・外したおすすめ）、読んでいない本 |
-| 締めくくりで意味づけを取り出して知識グラフに加える | ✅ | 新しい意味づけ・既存の意味づけへの本の追加（extend） |
-| 意味づけの根拠の確認 | ✅ | 候補ごとに持ち主の発言の抜き出し（quote）を出させ、実際の発言に見つからない候補は本棚に加えない（MeaningProposal.status=ungrounded、評価の `proposals_ungrounded`）。空白・記号の違いは無視して照合 |
-| 決めつけない聞き方 | ✅ | 「何か関係はありますか？」「何か理由はありますか？」のように、「ない」とも答えられる形で聞く（きまりと例を直した） |
-| 始まり方を LLM に伝える | ✅ | 最初の合図に、「対話する」から／本を選んで（書名とID）／本棚の問いから（問い）を書く。本を選んで始めたら、その本から尋ねる |
-| 対話中に「本を入れて」と頼む | ✅ | 冊数と希望を受け、計画してから1冊ずつ探す |
-| 高さ・背の色は渡さない（グリッドでは見えないため） | ✅ | 背表紙の本棚に戻すと渡す |
+| 第1段階: 違和感から聞く | ✅ | 違和感の4種類を交互に、上・左から: 同じ著者なのに別の段に分かれた本（4冊まで）・隣なのに分類（NDC の1桁目）が違う2冊・同じ意味づけなのに別の段・意味づけのない本が3冊以上続く並び（後ろの2つは意味づけが残っている本棚だけ。実験の始まりには働かない）。そのあと残りの本を段ごとに4冊ずつ、書誌で説明しにくい順に |
+| 全部の本に答えが出るまで続ける | ✅ | 本がすべて答えありになったまとまりは飛ばす。答えの出ない本は1回だけ聞き直す。時間の上限なし（`config/dialogue.json` の `phase1_time_limit_min` = null）。途中でやめるときは「中断する」 |
+| 1つのまとまりの深掘り | ✅ | 2往復まで。「特に意味はない」で次へ。LLM には今のまとまりの本・選んだわけ（違和感。持ち主には言わない）・残りの往復だけを渡す |
+| まとまりごとの意味づけの確認 | ✅ | まとまりを閉じるたびに取り出し（`/meanings/extract` の cluster_id）、カードで本ごとに確かめる（`MeaningReview.js`）。「完了」で次の問いへ |
+| 読み終えた本を先に聞く | ✅ | 次の問いの候補 read_completed があれば、その本を最初に1冊だけ聞く（読む前の期待と比べて） |
+| 第2段階: 思い入れの本 | ✅ | 決まった文でたずねる（候補は上の段の読んだ本から3冊）。何冊でも選び、本ごとに書く。書いた文がそのまま確定の意味づけになる。「特にない」も選べる |
+| 「終わる」で推薦へ | ✅ | パネルを閉じ、本棚の上で推薦を見せる（2.6） |
+| 進み具合 | ✅ | ヘッダーに「答えが出た本 n / 全部の冊数」 |
+| 発話の記録 | ✅ | 確定スキーマ（Utterance、まとまりの id つき）と今のグラフ（DialogueTurn）の両方に同じ ID で残す |
+| 前の版の自由な対話（締めくくり・もう少し話す・本や問いを選んで始める・前回からの変化・並びのずれ） | ❌ | 2段階の対話に置き換えてなくした |
+| 対話中に「本を入れて」と頼む | ❌ | なくした（頼まれても本は加えず、並びの話に戻す） |
 
-### 2.6 おすすめ
+### 2.6 推薦
+
+仕様は第4部（2026-11-19 の改訂）。コードは `graph/kg/recommender.py`（段階A〜C）・`graph/kg/facets.py`（観点）・`routers/recommendations.py`（作る・見せる・記録）、画面は `recommend/RecommendationShow.js`。
 
 | 機能 | 状況 | メモ |
 |---|---|---|
-| 意味づけから自動で1冊（対話のあと） | ✅ | `/recommend/auto`。対話のたびではなく、知識グラフの育ちに合わせて出す（下の「出すきまり」） |
-| 候補の探し方 | ✅ | LLM が内容の言葉を作り、国会図書館・Google Books で探す。作者名で探すのは候補が少ないときだけ（作者に偏らない） |
-| シリーズの途中の巻は出さない（1巻に差し替える） | ✅ | |
-| 外したおすすめを次に生かす | ✅ | 二度と出さず、LLM に「合わなかった本」として見せる |
-| 読んでいない本からはおすすめを出さない | ✅ | おすすめで加わった本は最初「まだ読んでいない」 |
-| グループを崩さずに置く | ✅ | 行の並びを組み直す → 下に新しい行 → 1行の冊数を増やす の順で試す |
-| 「本を探し中」の表示 | 🟡 | 対話パネルと本棚の下に、輪・割合・いまの段階（根拠を読む → 言葉を考える → 探す → 選ぶ → 取り寄せる → 置く）を出す。サーバーは段階を `graph/recommendation/progress.py` に残し、画面が `GET /recommend/progress/{id}` で読む。段階の中の割合は画面での見積もり。100% になってから本棚に加わる。ブラウザでの見た目は未確認 |
-| 根拠の本から育つ演出 | 🟡 | 探し中は根拠の本が緑に脈打ち、見つかると根拠の本（近い順に8冊まで）から新しい本へつるが伸びて葉が付き、その先で新しい本が下から育つ（`GridShelfView.js` の `GrowVines`）。ブラウザでの見た目は未確認 |
-
-出すきまり（`routers/recommend.py`）:
-持ち主が付けた意味づけのつながりが **6本** 増えるごと、意味づけのない本が **25%以下**、
-意味づけのないおすすめが **2冊未満**、根拠の意味づけに **読んだ本が2冊以上** のとき1冊。
+| 観点（Facet） | ✅ | 意味づけを確かめた直後に裏で作る。本人の発話に根ざさない観点・NDL の典拠に完全一致しない件名は捨てる。改訂より前の意味づけには `scripts/backfill_facets.py` で作る（本番は未実行） |
+| 候補を集める | ✅ | 書誌の道（起点の本の著者・件名・シリーズ・分類。ノードごとに新しい順に10冊）と意味の道（観点ごとに8冊）。分類は候補が20冊未満のときだけ。1人の著者は3冊まで |
+| 照合（本人の言葉 × 内容紹介） | ✅ | 意味の道だけで来た候補に、第1段（埋め込みの最大値）→ 第2段（LLM の「あり／なし」を ID つきで）。判定は FitJudgment に残して使い回す |
+| 内容紹介 | ✅ | openBD → Google Books（`graph/kg/description.py`）。BookDescription に残す |
+| 点数 | ✅ | 意味づけの強さ・書誌の近さ（共有ノードの idf の合計。NDL の総件数から）・内容の合い方を正規化して同じ重みで平均 |
+| 選び方 | ✅ | MMR と制約（著者の重なり・同じ起点2冊まで・思い入れの起点1冊まで）で機械的に3冊。LLM には選ばせない |
+| 理由 | ✅ | LLM は理由の文と引用の ID だけを書き、引用・内容紹介の文はサーバーが原文を差し込む。検証で落ちたら MMR の順で次の本に入れ替える |
+| 見せ方 | ✅ | 「終わる」のあと、種が飛んで 100% になり、1冊ずつ起点の本の右隣に置いて理由のモーダルを出す（3回）。作るとき（`/generate`）は置かず、見せるとき（`/{id}/present`）に置く |
+| 推薦の本の扱い | ✅ | 未読・acquired_via = recommendation で入り、読み終えるまで対話・意味づけ・推薦の材料にしない（眠っている本）。「新」の札が付いているあいだ、選ぶと理由のカードを出す |
+| 4条件 | ✅ | proposed（見せる）と、裏で作る baseline・no_facets・no_content_check。同じ候補の検索結果を使い回す |
+| 前の版のおすすめ（`/recommend/auto`・concept・対話中の「本を入れて」・仮置き） | ⏸ | API（`routers/recommend.py`）は残っているが、画面からは呼ばない |
 
 ### 2.7 知識グラフ（Neo4j）
 
-| 中身 | 状況 |
+| データベース | 中身 |
 |---|---|
-| 本・著者（役割つき: 著・訳・編）・出版社・分類（NDC） | ✅ |
-| 共有の層の本の特徴（判型・厚さ・翻訳かどうか・分類名・シリーズ名・巻） | ✅ |
-| 本の概要（BookSummary、全参加者で共有） | ✅ 40冊すべてにある。本棚に加わったとき自動で作る（live のときだけ） |
-| 意味づけ（Concept）と、本とのつながり（由来・強さ・確信度つき） | ✅ |
-| 棚の位置（ShelfPosition）・隣どうし（SHELF_NEXT、履歴として積み上げ） | ✅ |
-| 対話の記録（DialogueSession / Turn / MeaningProposal） | ✅ |
-| おすすめの記録（Recommendation、外したかどうか） | ✅ |
-| 対話中の移動の記録（PlacementEvent） | ✅ |
-| 読んだかどうか（OWNS.readStatus） | ✅ |
-| 関係する本をその場で求める（同じ著者・分類・年代・隣・意味づけ・キーワード） | ✅ `/knowledge_graph/book/{isbn}/related` |
-| 配置分析（高さ・色などの指標） | ⏸ グリッドでは計算しない（使っている画面がないため） |
+| `bookshelf`（確定スキーマ。`graph/kg/`） | 書誌（Book・Person・Subject・NDC・Series・Publisher）、所持と配置（OWNS・PLACED_IN・ADJACENT_TO）、対話（Session・Utterance・TargetCluster）、意味づけ（Meaning・Theme・Facet・CHERISHES）、推薦（Recommendation・RecommendationRun・FitJudgment・RecommendationRejection・BookDescription）、ログ（MeaningEvent）。スキーマは `docs/knowledge_graph_schema.md`、制約は `scripts/kg_migrate.py` |
+| `neo4j`（今のアプリのグラフ。`graph/main_kg/` など） | 本の特徴・概要（BookSummary）・前の版の意味づけ（Concept）・対話の記録（DialogueSession・Turn）・評価の前後の記録 |
+| `bookshelftest` | テスト用（毎回空にする） |
 
-### 2.8 評価のための記録（画面には出さない）
+| 機能 | 状況 |
+|---|---|
+| 書誌の取り込み（NDL SRU・Web NDL Authorities、著者の役割つき） | ✅ `graph/kg/ndl.py` |
+| 埋め込み（テーマの統合・照合の第1段） | ✅ 手元で計算（`graph/kg/embedding.py`）。MiniLM（既定）と Ruri v3 130m・310m を設定で切り替え。Theme・Subject の埋め込みはモデルごとのプロパティ（`embedding_minilm` など） |
+| 時点指定（ある時刻の並び・意味づけ） | ✅ `get_graph_as_of` |
+| 実験の開始 | ✅ `/research/experiment/start`。開始より前の意味づけ・推薦は使わない |
+
+### 2.8 評価のための記録
 
 | 機能 | 状況 | メモ |
 |---|---|---|
-| 対話の始まりと終わりの状態を残す | ✅ | `graph/evaluation/snapshot.py`。`EvaluationSnapshot`（phase=start/end）を `DialogueSession` につなぐ。本棚の並び（行・列・1行の冊数）、本（おすすめか・未読か）、意味づけとつながり（由来・確信度・強さ）をまるごと JSON で持つ |
-| 終える操作がないまま残った対話 | ✅ | 次の対話を始めるときに、その時点の状態を「終わり」として残して閉じる（closedBy=next_start） |
-| 対話の始まり方 | ✅ | `DialogueSession.startTrigger`: button（「対話する」）/ book（本の詳細を開いたまま「対話する」）。そのとき開いていた本も残す |
-| 対話の中の「本を入れて」 | ✅ | 頼まれた回数（bookRequestCount）と、置いた本（Recommendation trigger=request） |
-| 締めくくりのあとの自動のおすすめ | ✅ | その対話に結び付けて残す（Recommendation trigger=concept） |
-| 評価指標の計算 | ✅ | `graph/evaluation/metrics.py`。記録した状態だけから計算するので、定義を変えても計算し直せる |
-| 書き出し | ✅ | `scripts/export_evaluation.py` → `backend/evaluation_exports/*.csv`（1対話1行）と `*.json`（明細つき） |
-| 確かめる API | ✅ | `GET /evaluation/sessions`、`/evaluation/sessions/{id}`、`/evaluation/now` |
-| 試しの対話を外す | ✅ | 本棚に「試し用」の印（`bookshelves.is_trial`、本棚の管理で切り替え・つくるときに選ぶ）。対話には始めたときの LLM のモード（`DialogueSession.llmMode`）を残す。試し用の本棚での対話と mock / off の対話は、書き出し・`/evaluation/sessions` から外す（`--include-trial` / `include_trial=true` で入れる。`is_trial`・`trial_reason` の列）。llmMode を残す前の対話は、返事の頭の「（モック）」で見分ける |
-| 本棚の育ちの振り返り | ✅ | 見出しの「🌱 育ちを見る」。対話の前後の記録と「いま」を古い順にコマにして再生（`graph/evaluation/timeline.py`・`/evaluation/timeline`・`components/growth/GrowthReplay.js`）。本は新しい位置へすべり、加わった本は芽吹き、動いた本は青く光る。冊数・意味づけ・つながりの増減と、変わったことの一覧。記録を始める前の対話は出ない |
-| 本棚からの問いかけ（試し） | 🟡 | 本棚の上に短い問い（なぜ隣？・最近入れた本・読んでいない本・本の少ない意味づけ・意味づけのない本）。LLM を使わず決まりで作る（`graph/prompts/shelf_prompts.py`・`/prompts/shelf`）。「話してみる」でその問いを最初のひと言にして対話が始まる（startTrigger=prompt、startPrompt に問いを残す）。**やめるとき**: `frontend/src/config/features.js` の `shelfPrompts` を false（画面から消える）。サーバーも外すなら `main.py` の登録2行と `routers/prompts.py`・`graph/prompts/` を消す |
-| これまでの対話（5回） | 🟡 | 記録を入れる前の対話なので、前後の状態はない（対話の中の数だけは出る） |
-
-指標:
-- **その時点**: 冊数・使っている行数・行の中の空きマス・未読・おすすめの本・意味づけの数・持ち主のつながりの数・
-  意味づけのある本の割合・2つ以上の意味づけを持つ本の割合・1つの意味づけあたりの冊数・
-  隣り合う組のうち同じ意味づけを持つ組の割合・意味づけの本が同じ行に集まっている度合い・意味づけの本が隣り合っている度合い
-- **前後の差**: 加わった本（おすすめから）・外した本・動いた本の数と割合・平均の移動マス数・
-  並び順の一致度（ケンドールのτ）・できた／なくなった隣どうし・できた／広がった／なくなった意味づけ・
-  つながりの増減・上の指標それぞれの差
-- **対話の中**: 発言の数・持ち主の文字数・時間・新しい意味づけ／広がった意味づけ／断った候補・頼まれた本・自動のおすすめ・
-  あとで外されたおすすめ・対話中の移動
+| 推薦の回の記録（trace） | ✅ | 候補・観点・照合の判定と通過数・点数・MMR の順・理由の書き直し・重みの感度分析（`RecommendationRun.trace`） |
+| 研究者用の推薦の記録の画面 | ✅ | `/research/recommendations`（`pages/RecommendationTrace.js`）。合言葉（環境変数 `RESEARCH_KEY`、ヘッダ `X-Research-Key`）で守る。前の版の記録は推薦した本と設定だけ出す |
+| 対話のログ | ✅ | MeaningEvent の cluster_start（違和感の種類つき）・cluster_end・phase_end・cherish_choice・cherish_none と、意味づけの確認の操作 |
+| 評価の集計 | ✅ | `scripts/recommendation_metrics.py`: 書誌的な距離・条件どうしの重なり・本1冊あたりの往復数・照合の通過率・重みの感度分析 |
+| 第三者判定用の CSV | ✅ | `scripts/export_judgement_csv.py`（条件名を伏せ、ランダムな順。キーは別ファイル） |
+| 埋め込みモデルの比較 | ✅ | `scripts/make_labeling_sheet.py`（判定データの表）→ 研究者が label を埋める → `scripts/compare_embeddings.py`（AUC・分布・しきい値の候補・時間） |
+| 対話の始まりと終わりの状態・育ちの振り返り | ✅ | 前の版からのもの（`graph/evaluation/`、`/evaluation/*`、見出しの「🌱 育ちを見る」） |
+| 本棚からの問いかけ（試し） | ⏸ | 2026-11-13 にやめた（`frontend/src/config/features.js` の `shelfPrompts: false`）。サーバーの API は残っている |
 
 ### 2.9 LLM を使っているところ
 
 | 場所 | 中身 |
 |---|---|
-| 対話 | 応答・締めくくりの意味づけ |
-| おすすめ | 探す言葉を作る・候補から選ぶ・置き場所 |
-| 本の概要 | 紹介文からまとめる。足りなければウェブ検索（Claude の web search）で紹介ページを探す |
+| 対話の第1段階 | まとまりごとの問いと返事（`{message, move_on}`） |
+| 意味づけ | まとまりの発話からの取り出し・外した本の言い直しの候補 |
+| 観点 | 意味づけごとの観点・件名・検索語 |
+| 照合の第2段 | 本人の言葉と内容紹介の「あり／なし」 |
+| 推薦の理由 | 理由の文と引用の ID（本は選ばせない） |
+| 本の概要 | 前の版からのもの |
 
-`LLM_MODE=mock` のときは `utils/llm_modes.py` の固定の応答で動く（概要は作らない）。
+モデルは `claude-opus-5-5`（環境変数 `LLM_CLAUDE_MODEL` で変更可）。`LLM_MODE` = off / mock / live。開発では mock（`utils/llm_modes.py` の決まった応答）で動かす。
 
 ---
 
@@ -164,37 +157,40 @@
 
 | 項目 | 状況 |
 |---|---|
-| 意味づけを育てる（合わせる・分ける・名前を変える・経歴を見せる） | ❌ 検討したが今回は見送り（持ち主の判断）。経歴は今のデータ（MeaningProposal・おすすめの記録）からさかのぼれる |
-| 本棚から問いかける・2つの意味づけをつなぐおすすめ・本の育ち具合（たね／芽／花）の表示 | ❌ 案として出しただけ |
-| 最近の画面の変更（つながりの表示・未読の印・読んだかどうかの切り替え） | 🟡 lint とAPIは確かめたが、ブラウザでの見た目は未確認 |
-| 自動テスト | ❌ なし（スクリプトとAPIを手で叩いて確かめている） |
-| ログ | 🟡 サーバーとスクリプトを同時に動かすと、ログファイルの切り替えで警告が出る（動作には影響なし） |
-| 最初に出版された年 | 🟡 `firstPublishedYear` はまだどの本にもない。年代はその版の発行年で比べている |
-| コミット | 🟡 約30ファイルが未コミット |
+| 本番の知識グラフの移行（Facet の制約・FitJudgment のインデックス） | ❌ 未実行（`scripts/kg_migrate.py --database neo4j --production`） |
+| 改訂より前の意味づけの観点 | ❌ 未作成（`scripts/backfill_facets.py --apply`。実際の LLM を呼ぶ）。作るまで、それらの意味づけからの推薦は書誌の道だけ |
+| 照合のしきい値（stage1_floor）・テーマの統合のしきい値 | 🟡 MiniLM 用の値のまま。判定データ（`backend/evaluation_exports/fit_labels.csv`、50組）の label を埋めて、モデルと一緒に決める |
+| 照合の第2段の温度 | 🟡 LLM の呼び出しに温度を指定する口がないので、API の既定のまま |
+| 対話の長さ | 🟡 全部の本に答えが出るまで続けるので長くなりやすい。負担（NASA-TLX）を予備実験で確かめる |
+| 実際の LLM・ブラウザでの通しの確認 | 🟡 自動テストは偽物の LLM で通っている。対話の画面・推薦のモーダル・研究者用の画面の見た目はブラウザで未確認 |
+| 意味づけを育てる（合わせる・分ける・名前を変える） | ❌ 見送り |
 
 ---
 
-## 4. スクリプト（`backend/scripts/`）
+## 4. テストとスクリプト
 
-| スクリプト | 用途 |
+テスト: `backend/tests/`（unittest。196件）。`cd backend && ./venv/Scripts/python.exe -m unittest discover -s tests -t .`。
+知識グラフのテストは Neo4j の `bookshelftest` を使い、LLM と外部 API は偽物。
+
+| スクリプト（`backend/scripts/`） | 用途 |
 |---|---|
-| `export_evaluation.py` | 評価用の記録を CSV / JSON に書き出す（`--participant P00-S3` で本棚を絞る） |
-| `summarize_books.py` | 本の概要をまとめて作る（`--dry-run` / `--redo` / `--web` / `--no-web`）。作り方は `graph/main_kg/summarize.py` |
-| `backfill_book_features.py` | 共有の層の本の特徴を付け直す |
-| `kg_to_text.py` | 研究用に知識グラフを文章にする |
-| `dialogue_dryrun.py` | 対話のLLMに渡す内容を確かめる |
-| `backfill_*.py`, `migrate_*.py` | 以前のデータの埋め直し・移行 |
+| `kg_migrate.py` | 確定スキーマの制約・インデックスを入れる（本番は `--production`） |
+| `backfill_facets.py` | 観点のない意味づけに観点を作る（引数なしで数えるだけ、`--apply` で作る） |
+| `reembed.py` | 指定したモデルで Theme・Subject の埋め込みを計算し直す（ほかのモデルの分は消さない） |
+| `make_labeling_sheet.py` | 照合の判定データの表を書き出す（推薦の記録から（意味づけ・本）の組をランダムに） |
+| `compare_embeddings.py` | 埋め込みモデルを比べる |
+| `recommendation_metrics.py` | 推薦の評価の集計 |
+| `export_judgement_csv.py` | 第三者判定用の CSV |
+| `export_meaning_events.py` | 意味づけ・対話のログを CSV に |
+| `export_evaluation.py` | 前の版の評価の記録を CSV / JSON に |
+| `kg_import_app.py`・`kg_verify_import.py` | 今のアプリのデータを確定スキーマに取り込む・確かめる |
+| `kg_seed_sample.py`・`kg_seed_meaning_scenario.py` | サンプルデータ |
+| `summarize_books.py`・`backfill_*.py`・`migrate_*.py` | 前の版からの概要づくり・埋め直し・移行 |
 
 ## 5. バックアップ（`backend/`）
 
-データを消す前に残したもの。
-
-- `neo4j_backup_removed_leftovers_20261106.json` — 外した本の残り（今回の片づけ）
-- `neo4j_backup_except_P00-S3_20261106.json`, `sqlite_backup_except_P00-S3_20261106.json` — YukitoSasaki 以外のデータを消す前
-- `neo4j_backup_P00_before_reset_20261106.json` — 本棚1の知識グラフを消す前
-- `neo4j_backup_{P00,P01,P19}_before_cleanup_20261106.json`, `sqlite_backup_before_cleanup_20261106.json` — 使っていない参加者を消す前
-- `neo4j_backup_authors_before_roles_20261106.json` — 著者に役割を付ける前
-- `shelf_layout_backup_spine_20261105.json` — 背表紙の本棚からグリッドに変える前の並び
+データを消す・書き換える前に残したもの（`neo4j_backup_*.json`・`sqlite_backup_*.json`・`shelf_layout_backup_spine_20261105.json`）。
+2026-11-13・14 のもの: 著者のそろえの前（`authors_before_unify`）・意味づけと未読の前（`meanings_and_unread`）・持ち主のいない著者（`orphan_authors`）・配置の履歴（`placement_history`）。
 
 ## 6. 主なファイル
 
@@ -203,14 +199,21 @@
 | メイン画面 | `frontend/src/pages/Home.js` |
 | グリッドの本棚 | `frontend/src/components/GridShelfView.js` |
 | 本の詳細 | `frontend/src/components/companion/BookFocusPanel.js` |
-| 対話パネル | `frontend/src/components/dialogue/DialoguePanel.js` |
+| 対話パネル・意味づけの確認 | `frontend/src/components/dialogue/DialoguePanel.js`、`MeaningReview.js` |
+| 推薦のモーダル・理由のカード | `frontend/src/components/recommend/RecommendationShow.js`、`Provisional.js`、`RecProgress.js` |
+| 研究者用の推薦の記録 | `frontend/src/pages/RecommendationTrace.js` |
 | 本を探す | `frontend/src/pages/Search.js` |
 | 本棚の切り替え | `frontend/src/components/shelves/ShelfSwitcher.js`、`context/ShelvesContext.js` |
 | 本棚の共有状態（選んだ本・強調・つながり） | `frontend/src/context/ShelfWorkspaceContext.js` |
 | 本棚 API | `backend/routers/bookshelf.py`、`routers/shelves.py` |
-| 対話 | `backend/routers/dialogue.py`、`graph/dialogue/store.py` |
-| おすすめ | `backend/routers/recommend.py`、`graph/recommendation/store.py` |
-| 知識グラフの読み書き | `backend/graph/main_kg/neo4j_crud.py` |
+| 対話 | `backend/routers/dialogue.py`、`graph/kg/dialogue_flow.py`（進行）、`graph/kg/dialogue_plan.py`（まとまり・違和感） |
+| 意味づけ | `backend/routers/meanings.py`、`graph/kg/meaning_service.py`、`graph/kg/facets.py`（観点） |
+| 推薦 | `backend/routers/recommendations.py`、`graph/kg/recommender.py`、`graph/kg/description.py`、`graph/kg/ndl.py` |
+| 確定スキーマの読み書き | `backend/graph/kg/repository.py`（1関数1クエリ）、`models.py`、`migrate.py` |
+| 設定 | `backend/config/dialogue.json`・`meaning.json`・`recommend.json`・`question_weights.json` |
+| 研究者用 | `backend/routers/research.py`（実験の開始）、`backend/researcher.py`（合言葉） |
+| 前の版のおすすめ（画面からは呼ばない） | `backend/routers/recommend.py`、`graph/recommendation/store.py` |
+| 今のアプリのグラフ（`neo4j`）の読み書き | `backend/graph/main_kg/neo4j_crud.py` |
 | 本の特徴・関係する本・概要・読んだかどうか | `backend/graph/main_kg/book_features.py`、`related.py`、`summarize.py`、`summaries.py`、`reading.py` |
 | 本棚の形（グリッド／背表紙） | `backend/utils/shelf_geometry.py` |
 | 本棚ごとのデータの分け方 | `backend/participant.py` |

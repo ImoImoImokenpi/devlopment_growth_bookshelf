@@ -39,6 +39,18 @@ class FindGapsTest(KgTestCase):
         # 同じ著者（a・e）は、同じ意味づけのまとまりで聞く本だけなので作らない。M2 は同じ段なので違和感にならない
         self.assertEqual(got[0]["label"], "旅")
 
+    def test_same_author_takes_all_spread_books_up_to_cluster_size(self):
+        books = pos([["a", "b", "c"], ["d", "e"], ["f", "g", "h"]])
+        au = {"authors": [{"key": "pa", "name": "作家A"}], "ndc": None, "meanings": []}
+        none = {"authors": [], "ndc": None, "meanings": []}
+        mat = {i: (au if i in "acdf" else none) for i in "abcdefgh"}
+        got = find_gaps(books, mat, S)
+        self.assertEqual([(g["reason"], g["isbns"]) for g in got], [("same_author", ["a", "c", "d", "f"])])
+        for i in "bgh":
+            mat[i] = au                                   # 7冊 → 各段の先頭を先に、4冊まで
+        got = find_gaps(books, mat, S)
+        self.assertEqual(got[0]["isbns"], ["a", "b", "d", "f"])
+
     def test_bare_run_split_by_cluster_size(self):
         books = pos([["a", "b", "c", "d", "e", "f", "g"], ["h", "i"]])
         mat = {i: {"authors": [], "ndc": None, "meanings": []} for i in "abcdefghi"}
@@ -61,9 +73,9 @@ class TargetClusterTest(KgTestCase):
         got = find_target_clusters(self.repo, USER, S)
         # 意味づけのない本棚（実験の対話の始まり）: 同じ著者なのに別の段 → 残りを段ごとに、説明できる度合いの低い順
         self.assertEqual([(c["reason"], c["isbns"]) for c in got],
-                         [("same_author", [isbn(1), isbn(8)]),
-                          (None, [isbn(n) for n in (5, 6, 7)]),
-                          (None, [isbn(n) for n in (2, 3, 4)])])
+                         [("same_author", [isbn(1), isbn(2), isbn(3), isbn(8)]),   # 別の段に分かれた作家A（4冊まで）
+                          (None, [isbn(4)]),                     # 残りは段ごと（1冊でも）
+                          (None, [isbn(n) for n in (5, 6, 7)])])
         self.assertIn("同じ著者（作家A）", got[0]["note"])
         # すべての本がどれかのまとまりに入り、書誌で説明できるまとまりも外さない
         self.assertEqual({i for c in got for i in c["isbns"]}, {isbn(n) for n in range(1, 9)})

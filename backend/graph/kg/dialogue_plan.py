@@ -2,9 +2,9 @@
 
 違和感のあるところから聞く（前の版の「並びのずれ」と同じ考え方）。違和感は次の4種類で、種類を順に1つずつ取る
 （同じ種類の中は、棚の上・左から）:
-  same_meaning … 同じ意味づけ（確認済み・2冊以上）がついているのに、別の段にある2冊
+  same_meaning … 同じ意味づけ（確認済み）がついているのに、別の段に分かれている本（cluster_size 冊まで）
   ndc_differs  … 同じ段で隣り合っているのに、分類（NDC の1桁目）が違う2冊
-  same_author  … 同じ著者なのに、別の段にある2冊
+  same_author  … 同じ著者なのに、別の段に分かれている本（cluster_size 冊まで）
   bare_run     … 意味づけのない本が min_bare_run 冊以上続く並び（cluster_size 冊ずつに区切る）。
                  本棚に意味づけが1つもないとき（実験の対話の始まり。実験は1回の対話で、開始より前の意味づけは使わない）は
                  どの段も「続き」になって違和感の意味がなくなるので、探さない
@@ -26,12 +26,12 @@ GAP_KINDS = ("same_meaning", "ndc_differs", "same_author", "bare_run")
 
 # LLM に渡す「このまとまりを選んだわけ」（持ち主には言わない）と、最初の問いの例
 GAP_NOTES = {
-    "same_meaning": ("同じ意味づけ「{label}」がついているのに、別の段に置かれている",
-                     "「『A』と『B』は離れた所にありますが、分けたことに何か理由はありますか？」"),
+    "same_meaning": ("同じ意味づけ「{label}」がついているのに、別の段に分かれて置かれている",
+                     "「『A』と『B』は離れた所にありますが、分けたことに何か理由はありますか？」（3冊以上なら全部の書名を挙げる）"),
     "ndc_differs": ("隣り合っているが、本の分野が大きく違う",
                     "「『A』の隣に『B』を置いているのは、何か理由がありますか？」"),
-    "same_author": ("同じ著者（{label}）の本なのに、別の段に置かれている",
-                    "「『A』と『B』は離れた所にありますが、分けたことに何か理由はありますか？」"),
+    "same_author": ("同じ著者（{label}）の本なのに、別の段に分かれて置かれている",
+                    "「『A』と『B』と『C』は離れた所にありますが、分けたことに何か理由はありますか？」（冊数に合わせる）"),
     "bare_run": ("まだ意味づけのない本が続いている並び",
                  "「このあたりの『A』『B』は、どんな考えで並べましたか？」"),
     "followup": ("前に聞いたが、まだ意味づけが確かめられていない本",
@@ -64,13 +64,20 @@ def find_gaps(books: list[dict], material: dict[str, dict], settings: DialogueSe
     order = sorted(pos, key=lambda i: (pos[i], i))
     found: dict[str, list[tuple]] = {k: [] for k in GAP_KINDS}
 
-    def split_pair(isbns: list[str]):
-        """別の段にある、いちばん上・左の2冊。"""
+    def spread(isbns: list[str]):
+        """別の段に分かれている本（cluster_size 冊まで）。段ごとにいちばん上・左の本を先に取り、
+        余りがあれば上・左から足す。1つの段にしかなければ None。"""
         g = sorted(set(isbns), key=lambda i: (pos[i], i))
-        if not g:
+        if len({pos[i][0] for i in g}) < 2:
             return None
-        other = next((i for i in g if pos[i][0] != pos[g[0]][0]), None)
-        return [g[0], other] if other else None
+        firsts, seen = [], set()
+        for i in g:
+            if pos[i][0] not in seen:
+                seen.add(pos[i][0])
+                firsts.append(i)
+        picked = firsts[:settings.cluster_size]
+        picked += [i for i in g if i not in picked][:settings.cluster_size - len(picked)]
+        return sorted(picked, key=lambda i: (pos[i], i))
 
     by_meaning: dict[str, list[str]] = {}
     labels: dict[str, str] = {}
@@ -85,13 +92,13 @@ def find_gaps(books: list[dict], material: dict[str, dict], settings: DialogueSe
             by_author.setdefault(a["key"], []).append(i)
             names[a["key"]] = a.get("name") or ""
     for mid, isbns in by_meaning.items():
-        pair = split_pair(isbns)
-        if pair:
-            found["same_meaning"].append((pos[pair[0]], pair, labels[mid]))
+        group = spread(isbns)
+        if group:
+            found["same_meaning"].append((pos[group[0]], group, labels[mid]))
     for key, isbns in by_author.items():
-        pair = split_pair(isbns)
-        if pair:
-            found["same_author"].append((pos[pair[0]], pair, names[key]))
+        group = spread(isbns)
+        if group:
+            found["same_author"].append((pos[group[0]], group, names[key]))
     rows: dict[int, list[str]] = {}
     for i in order:
         rows.setdefault(pos[i][0], []).append(i)

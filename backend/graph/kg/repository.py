@@ -48,6 +48,7 @@ from .errors import (
     NotFoundError,
     OwnershipError,
 )
+from .embedding import DEFAULT_MODEL, LEGACY_PROP, embedding_prop
 from .models import (
     MEANING_SHAPE,
     VIA_KEYS,
@@ -134,7 +135,7 @@ _CREATE_MEANING = """
     CALL (m) {
         UNWIND $themes AS t
         MERGE (th:Theme {id: t.id})
-            ON CREATE SET th.label = t.label, th.kind = t.kind, th.embedding = t.embedding
+            ON CREATE SET th.label = t.label, th.kind = t.kind, th.__EMB__ = t.embedding
         CREATE (m)-[:EXPRESSES]->(th)
     }
     CALL (m) { UNWIND $utterance_ids AS i MATCH (x:Utterance {id: i}) CREATE (m)-[:DERIVED_FROM]->(x) }
@@ -191,10 +192,33 @@ def path_keys(paths_json: str | None, anchor_isbn: str | None) -> list[str]:
 
 class KnowledgeGraphRepository:
     def __init__(self, driver: Driver, database: str, *, production: bool = False,
-                 weights: QuestionWeights | None = None) -> None:
+                 weights: QuestionWeights | None = None, embedding_model: str | None = None) -> None:
         self._driver = driver
         self._db = check_database(database, production)
         self._weights = weights
+        self._embedding_model = embedding_model
+
+    # ------------------------------------------------------------ 埋め込みのプロパティ（モデルごと）
+    @property
+    def embedding_model(self) -> str:
+        """Theme・Subject の埋め込みを読み書きするモデル（既定は config/meaning.json の embedding_model）。"""
+        if self._embedding_model is None:
+            from .config import load_meaning_settings
+            self._embedding_model = load_meaning_settings().embedding_model
+        return self._embedding_model
+
+    def _emb_set(self, model: str | None = None) -> str:
+        return embedding_prop(model or self.embedding_model)
+
+    def _emb_get(self, var: str, model: str | None = None) -> str:
+        """読む式。MiniLM のときは前の版の `embedding` も代わりに読む。"""
+        prop = embedding_prop(model or self.embedding_model)
+        if prop == embedding_prop(DEFAULT_MODEL):
+            return f"coalesce({var}.{prop}, {var}.{LEGACY_PROP})"
+        return f"{var}.{prop}"
+
+    def _create_meaning(self) -> str:
+        return _CREATE_MEANING.replace("__EMB__", self._emb_set())
 
     # ------------------------------------------------------------ 実行
     def _run(self, query: str, params: dict[str, Any] | None = None, *, read: bool = False) -> list[dict]:
@@ -637,7 +661,7 @@ class KnowledgeGraphRepository:
             WITH u, {_MEANING_CHECKS}
             OPTIONAL CALL (u, bad_utterances, bad_books, bad_themes) {{
                 WITH * WHERE size(bad_utterances) = 0 AND size(bad_books) = 0 AND size(bad_themes) = 0
-                {_CREATE_MEANING}
+                {self._create_meaning()}
                 RETURN m
             }}
             WITH bad_utterances, bad_books, bad_themes, m
@@ -739,7 +763,7 @@ class KnowledgeGraphRepository:
                 WITH * WHERE open AND oab IS NOT NULL AND size(bad_utterances) = 0 AND size(bad_books) = 0 AND size(bad_themes) = 0
                 SET oab.status = 'rejected', oab.decided_at = $at
                 WITH old, u
-                {_CREATE_MEANING}
+                {self._create_meaning()}
                 WITH m, old
                 CREATE (m)-[:SUPERSEDES {{at: $at, isbn: $isbn}}]->(old)
                 RETURN m AS created
@@ -876,30 +900,40 @@ class KnowledgeGraphRepository:
         )
 
     # ================================================================ テーマの統合
-    def user_themes(self, user_id: str) -> list[dict]:
-        """同じ利用者の確認済みの Meaning が表している Theme（id・label・kind・embedding）。"""
+    def user_themes(self, user_id: str, model: str | None = None) -> list[dict]:
+        """同じ利用者の確認済みの Meaning が表している Theme（id・label・kind・embedding（そのモデルの））。"""
         return self._run(
-            """
-            MATCH (u:User {id: $uid})<-[:HELD_BY]-(m:Meaning {status: 'confirmed'})-[:EXPRESSES]->(t:Theme)
+            f"""
+            MATCH (u:User {{id: $uid}})<-[:HELD_BY]-(m:Meaning {{status: 'confirmed'}})-[:EXPRESSES]->(t:Theme)
             WHERE u.experiment_started_at IS NULL OR m.created_at >= u.experiment_started_at
-            RETURN DISTINCT t.id AS id, t.label AS label, t.kind AS kind, t.embedding AS embedding
+            RETURN DISTINCT t.id AS id, t.label AS label, t.kind AS kind, {self._emb_get("t", model)} AS embedding
             ORDER BY id
             """,
             {"uid": user_id}, read=True,
         )
 
-    def subjects(self) -> list[dict]:
-        """件名（Subject）の一覧（key・label・embedding）。"""
-        return self._run("MATCH (s:Subject) RETURN s.ndl_auth_id AS key, s.label AS label, s.embedding AS embedding "
-                         "ORDER BY key", read=True)
+    def subjects(self, model: str | None = None) -> list[dict]:
+        """件名（Subject）の一覧（key・label・embedding（そのモデルの））。"""
+        return self._run(f"MATCH (s:Subject) RETURN s.ndl_auth_id AS key, s.label AS label, "
+                         f"{self._emb_get('s', model)} AS embedding ORDER BY key", read=True)
 
-    def set_subject_embeddings(self, items: list[dict]) -> None:
-        """件名のラベルの埋め込みを保存する（[{key, embedding}]）。"""
-        self._run("UNWIND $items AS it MATCH (s:Subject {ndl_auth_id: it.key}) SET s.embedding = it.embedding",
-                  {"items": items})
+    def set_subject_embeddings(self, items: list[dict], model: str | None = None) -> None:
+        """件名のラベルの埋め込みを、そのモデルのプロパティに保存する（[{key, embedding}]。ほかのモデルの分は消さない）。"""
+        self._run(f"UNWIND $items AS it MATCH (s:Subject {{ndl_auth_id: it.key}}) "
+                  f"SET s.{self._emb_set(model)} = it.embedding", {"items": items})
+
+    def all_themes(self) -> list[dict]:
+        """すべての Theme（id・label）。scripts/reembed.py が使う。"""
+        return self._run("MATCH (t:Theme) RETURN t.id AS id, t.label AS label ORDER BY id", read=True)
+
+    def set_theme_embeddings(self, items: list[dict], model: str | None = None) -> None:
+        """テーマのラベルの埋め込みを、そのモデルのプロパティに保存する（[{id, embedding}]。ほかのモデルの分は消さない）。"""
+        self._run(f"UNWIND $items AS it MATCH (t:Theme {{id: it.id}}) "
+                  f"SET t.{self._emb_set(model)} = it.embedding", {"items": items})
 
     def attach_theme(self, meaning_id: str, mode: str, *, key: str, label: str | None = None,
-                     kind: str | None = None, embedding: list[float] | None = None) -> MeaningOut:
+                     kind: str | None = None, embedding: list[float] | None = None,
+                     model: str | None = None) -> MeaningOut:
         """テーマの統合判定の結果をつなぐ。mode:
           subject  … 既存の Subject（key = ndl_auth_id）に ALIGNED_WITH（Theme は作らない）
           existing … 同じ利用者の既存の Theme（key = id）に EXPRESSES
@@ -924,7 +958,7 @@ class KnowledgeGraphRepository:
             CALL (m, foreign) {{
                 WITH m WHERE $mode = 'new' AND NOT foreign
                 MERGE (t:Theme {{id: $key}})
-                    ON CREATE SET t.label = $label, t.kind = $kind, t.embedding = $embedding
+                    ON CREATE SET t.label = $label, t.kind = $kind, t.{self._emb_set(model)} = $embedding
                 MERGE (m)-[:EXPRESSES]->(t)
             }}
             RETURN foreign, {_MEANING_FIELDS}
@@ -976,7 +1010,7 @@ class KnowledgeGraphRepository:
         return rows[0] if rows else {"subjects": [], "terms": []}
 
     # ================================================================ 拡張の提案
-    def extension_context(self, meaning_id: str) -> dict | None:
+    def extension_context(self, meaning_id: str, model: str | None = None) -> dict | None:
         """拡張の提案に要る材料。LLM は使わず、点数は呼び出し側で計算する。
           meaning:  id・user_id・kind・status・テーマ（Theme か Subject のラベルと埋め込み、なければ reason_text）
           books:    この Meaning の本（rejected 以外）と、その段（tier）
@@ -988,8 +1022,8 @@ class KnowledgeGraphRepository:
             MATCH (m:Meaning {id: $id})-[:HELD_BY]->(u:User)
             RETURN m.id AS id, u.id AS user_id, m.kind AS kind, m.status AS status, m.invalid_at AS invalid_at,
                    coalesce(m.theme_label, m.reason_text) AS label,
-                   head(COLLECT { MATCH (m)-[:EXPRESSES]->(t:Theme) RETURN {label: t.label, embedding: t.embedding} }) AS theme,
-                   head(COLLECT { MATCH (m)-[:ALIGNED_WITH]->(sj:Subject) RETURN {label: sj.label, embedding: sj.embedding} }) AS subject,
+                   head(COLLECT { MATCH (m)-[:EXPRESSES]->(t:Theme) RETURN {label: t.label, embedding: __T__} }) AS theme,
+                   head(COLLECT { MATCH (m)-[:ALIGNED_WITH]->(sj:Subject) RETURN {label: sj.label, embedding: __SJ__} }) AS subject,
                    COLLECT { MATCH (m)-[ab:ABOUT_BOOK]->(b:Book) WHERE coalesce(ab.status, 'proposed') <> 'rejected'
                              OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
                              RETURN {isbn: b.isbn, tier: p.tier} } AS books,
@@ -1009,8 +1043,9 @@ class KnowledgeGraphRepository:
                                          OPTIONAL MATCH (m2)-[:EXPRESSES]->(t2:Theme)
                                          OPTIONAL MATCH (m2)-[:ALIGNED_WITH]->(s2:Subject)
                                          RETURN {label: coalesce(t2.label, s2.label, m2.theme_label, m2.reason_text),
-                                                 embedding: coalesce(t2.embedding, s2.embedding)} } } } AS owned
-            """,
+                                                 embedding: coalesce(__T2__, __S2__)} } } } AS owned
+            """.replace("__T2__", self._emb_get("t2", model)).replace("__S2__", self._emb_get("s2", model))
+               .replace("__T__", self._emb_get("t", model)).replace("__SJ__", self._emb_get("sj", model)),
             {"id": meaning_id}, read=True,
         )
         return rows[0] if rows else None
@@ -1094,7 +1129,7 @@ class KnowledgeGraphRepository:
                 WITH * WHERE open AND size(bad_utterances) = 0 AND size(bad_books) = 0 AND size(bad_themes) = 0
                 SET old.invalid_at = $at
                 WITH old, u
-                {_CREATE_MEANING}
+                {self._create_meaning()}
                 WITH m, old
                 CREATE (m)-[:SUPERSEDES {{at: $at}}]->(old)
                 RETURN m

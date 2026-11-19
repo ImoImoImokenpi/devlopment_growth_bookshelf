@@ -1,9 +1,10 @@
 {
   "_comment": "意味づけの反映の設定（graph/kg/meaning_service.py）。docs/meaning_method.md の8章",
   "embedding_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "_embedding_models": "テーマの統合・拡張の提案の埋め込み。sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2（既定） / cl-nagoya/ruri-v3-130m / cl-nagoya/ruri-v3-310m。変えたら scripts/reembed.py で計算し直す。しきい値はモデルごとに測り直して人が決める",
   "_thresholds": "2026-11-13 に手元のモデルで15組ほどを測って決めた値（docs/meaning_method.md の8章）。仕様の値は 0.85 / 0.85 / 0.6",
   "subject_align_threshold": 0.95,
-  "theme_merge_threshold": 0.80,
+  "theme_merge_threshold": 0.8,
   "extension_threshold": 0.6,
   "extension_bonus": 0.1,
   "extension_max_books": 5,

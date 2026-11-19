@@ -1,5 +1,7 @@
 {
   "_comment": "推薦の設定（graph/kg/recommender.py。docs/育つ本棚_実装定義_2026-11-19.md 第4部 4.12）。関連度は正規化した項の等しい重みの平均、3冊は MMR と制約で機械的に選ぶ。w1〜w4 は感度分析（4.8）の②にだけ使う。（仮）の値は予備実験で決める",
+  "embedding_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "_embedding_models": "照合の第1段の埋め込み。sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2（既定） / cl-nagoya/ruri-v3-130m / cl-nagoya/ruri-v3-310m。比べるのは scripts/compare_embeddings.py",
   "facets_per_meaning": 5,
   "subjects_per_facet": 2,
   "terms_per_facet": 3,

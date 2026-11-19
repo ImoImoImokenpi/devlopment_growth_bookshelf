@@ -25,7 +25,7 @@ from typing import Callable, Literal
 from pydantic import BaseModel, Field
 
 from .config import MeaningSettings, load_meaning_settings
-from .embedding import Embedder, cosine
+from .embedding import DEFAULT_MODEL, Embedder, cosine, encode
 from .llm_json import call_json
 from .models import MeaningIn, MeaningOut
 from .repository import KnowledgeGraphRepository
@@ -452,28 +452,38 @@ class MeaningService:
                 logger.warning("今のグラフの Concept に書けませんでした: %s", e)
         return None
 
+    @property
+    def _model(self) -> str:
+        """埋め込みのモデル名。保存してある埋め込みも、このモデルのプロパティを読み書きする。"""
+        return getattr(self.embedder, "model_name", None) or DEFAULT_MODEL
+
+    def _enc(self, texts: list[str]) -> list[list[float]]:
+        """テーマどうし・テーマと件名の比較（接頭辞なし）。"""
+        return encode(self.embedder, texts, "semantic")
+
     def integrate_theme(self, m: MeaningOut) -> dict:
         """1. 件名と一致（正規化して同じ・埋め込みの類似度が閾値以上）→ ALIGNED_WITH
            2. 同じ利用者の既存のテーマと類似度が閾値以上 → そのテーマに EXPRESSES
            3. どちらでもない → 新しいテーマ"""
         label = m.theme_label or ""
         result: dict = {"mode": "new", "similarity": None, "target": None}
-        subjects = self.repo.subjects()
+        model = self._model
+        subjects = self.repo.subjects(model)
         exact = next((s for s in subjects if _norm(s["label"]) == _norm(label)), None)
         if exact:
             result = {"mode": "subject_exact", "similarity": 1.0, "target": exact["key"]}
         else:
-            vec = self.embedder.embed([label])[0]
+            vec = self._enc([label])[0]
             missing = [s for s in subjects if not s["embedding"]]
             if missing:
-                vecs = self.embedder.embed([s["label"] for s in missing])
+                vecs = self._enc([s["label"] for s in missing])
                 for s, v in zip(missing, vecs):
                     s["embedding"] = v
-                self.repo.set_subject_embeddings([{"key": s["key"], "embedding": s["embedding"]} for s in missing])
+                self.repo.set_subject_embeddings([{"key": s["key"], "embedding": s["embedding"]} for s in missing], model)
             best_s = max(((cosine(vec, s["embedding"]), s) for s in subjects), default=(0.0, None), key=lambda x: x[0])
-            themes = self.repo.user_themes(m.user_id)
+            themes = self.repo.user_themes(m.user_id, model)
             no_vec = [t for t in themes if not t["embedding"]]
-            for t, v in zip(no_vec, self.embedder.embed([t["label"] for t in no_vec]) if no_vec else []):
+            for t, v in zip(no_vec, self._enc([t["label"] for t in no_vec]) if no_vec else []):
                 t["embedding"] = v
             best_t = max(((cosine(vec, t["embedding"]), t) for t in themes), default=(0.0, None), key=lambda x: x[0])
             if best_s[1] and best_s[0] >= self.s.subject_align_threshold:
@@ -488,7 +498,7 @@ class MeaningService:
         mode = {"subject_exact": "subject", "subject_embedding": "subject", "existing_theme": "existing"}.get(
             result["mode"], "new")
         self.repo.attach_theme(m.id, mode, key=result["target"], label=label, kind=m.theme_kind,
-                               embedding=result.get("embedding"))
+                               embedding=result.get("embedding"), model=model)
         self._log("theme_integration", user_id=m.user_id, meaning_id=m.id, kind=m.kind, result=result["mode"],
                   similarity=result["similarity"], detail=f"{label} → {result['target']}")
         logger.info("テーマの統合: %s → %s（%s, 類似度 %s）", label, result["target"], result["mode"], result["similarity"])
@@ -498,7 +508,7 @@ class MeaningService:
     def extension(self, meaning_id: str) -> dict | None:
         """拡張の提案の候補。答えていない（または「あとで」にした）提案があれば、それを出す。
         なければ、回数の制限（最大2回。2回目は1回目に accepted があったときだけ）の中で新しく選ぶ。なければ None。"""
-        ctx = self.repo.extension_context(meaning_id)
+        ctx = self.repo.extension_context(meaning_id, self._model)
         if (not ctx or ctx["kind"] not in EXTENSION_KINDS or ctx["status"] != "confirmed"
                 or ctx["invalid_at"] is not None):
             return None
@@ -524,11 +534,11 @@ class MeaningService:
         neighbors = set(ctx["neighbors"])
         base = (ctx["theme"] or {}).get("embedding") or (ctx["subject"] or {}).get("embedding")
         if not base:
-            base = self.embedder.embed([ctx["label"] or ""])[0]
+            base = self._enc([ctx["label"] or ""])[0]
         cands = [b for b in ctx["owned"] if b["isbn"] not in excluded]
         need = [t for b in cands for t in b["themes"] if not t["embedding"] and t["label"]]
         if need:
-            for t, v in zip(need, self.embedder.embed([t["label"] for t in need])):
+            for t, v in zip(need, self._enc([t["label"] for t in need])):
                 t["embedding"] = v
         scored = []
         for b in cands:
@@ -551,7 +561,7 @@ class MeaningService:
                          elapsed_ms: int | None = None) -> dict:
         """拡張の提案への答え。チェックした本は accepted（その本を confirmed で足し、選んだ操作を
         type=selection の発話として DERIVED_FROM でつなぐ）、チェックしなかった本は declined、「あとで」は deferred。"""
-        ctx = self.repo.extension_context(meaning_id)
+        ctx = self.repo.extension_context(meaning_id, self._model)
         if not ctx:
             raise ValueError(f"Meaning {meaning_id!r} がありません")
         open_items = [p for p in ctx["proposed"] if p["result"] in (None, "deferred")]

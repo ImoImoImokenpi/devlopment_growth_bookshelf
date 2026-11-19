@@ -458,7 +458,7 @@ class Recommender:
         if self._embedder is None:
             if self._real:
                 from .embedding import get_embedder
-                self._embedder = get_embedder()
+                self._embedder = get_embedder(self.settings.embedding_model)
             else:
                 from .embedding import FixedEmbedder
                 self._embedder = FixedEmbedder()
@@ -842,16 +842,14 @@ class Recommender:
     def stage1(self, cands: list[Candidate], words: dict[str, list[tuple[str, str]]], condition: str,
                anchor_desc: dict[str, str | None] | None = None) -> None:
         """第1段: 本人の言葉の文と内容紹介の文の組ごとの max(0, cos) の最大値。"""
+        from .embedding import encode
         anchor_units = {a: split_sentences(d) for a, d in (anchor_desc or {}).items() if d}
-        texts: list[str] = []
-        for c in cands:
-            texts += [t for _, t in c.desc_units]
-        for ws in words.values():
-            texts += [t for _, t in ws]
-        for us in anchor_units.values():
-            texts += us
-        texts = list(dict.fromkeys(texts))
-        vec = dict(zip(texts, self.embedder.embed(texts))) if texts else {}
+        docs = list(dict.fromkeys(t for c in cands for _, t in c.desc_units))
+        queries = [t for ws in words.values() for _, t in ws] + [u for us in anchor_units.values() for u in us]
+        queries = list(dict.fromkeys(queries))
+        # 本人の言葉（baseline では起点の本の内容紹介）は検索の質問、候補の内容紹介は検索される文書（Ruri v3 の接頭辞）
+        dvec = dict(zip(docs, encode(self.embedder, docs, "document"))) if docs else {}
+        qvec = dict(zip(queries, encode(self.embedder, queries, "query"))) if queries else {}
         for c in cands:
             if not c.desc_units:
                 continue
@@ -859,13 +857,13 @@ class Recommender:
                 for p in c.paths:
                     us = anchor_units.get(p.anchor_isbn)
                     if us:
-                        c.fit_baseline[p.anchor_isbn] = max(_cos01(vec[u], vec[d]) for u in us for _, d in c.desc_units)
+                        c.fit_baseline[p.anchor_isbn] = max(_cos01(qvec[u], dvec[d]) for u in us for _, d in c.desc_units)
                 continue
             for mid in {p.meaning_id for p in c.paths if p.meaning_id}:
                 best = (0.0, None, None)
                 for wid, w in words.get(mid, []):
                     for eid, d in c.desc_units:
-                        v = _cos01(vec[w], vec[d])
+                        v = _cos01(qvec[w], dvec[d])
                         if v > best[0]:
                             best = (v, wid, eid)
                 c.fit_by_meaning[mid] = best
@@ -933,7 +931,15 @@ class Recommender:
             trace["match"] = {"meaning_only": len(meaning_only),
                               "stage1_pass": len({i for _, _, i in keep}),
                               "stage2_judged": len(judgments),
-                              "stage2_pass": sum(1 for c in meaning_only if c in kept), "kept": len(kept)}
+                              "stage2_pass": sum(1 for c in meaning_only if c in kept), "kept": len(kept),
+                              # 意味の道だけで来た候補の（意味づけ・本）すべてと第1段の値（判定データを作るため。
+                              # scripts/make_labeling_sheet.py）。内容紹介がなければ stage1 は None
+                              "pairs": sorted(({"meaning_id": mid, "isbn": c.isbn,
+                                                "stage1": round(c.fit_by_meaning[mid][0], 4)
+                                                if mid in c.fit_by_meaning else None}
+                                               for c in meaning_only
+                                               for mid in sorted({p.meaning_id for p in c.paths if p.meaning_id})),
+                                              key=lambda x: (x["meaning_id"], x["isbn"]))}
         return kept
 
     # ---------------------------------------------------------------- 段階C: 得点

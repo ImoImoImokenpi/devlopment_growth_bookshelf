@@ -79,6 +79,7 @@ class RecommendSettings:
     """推薦の設定（backend/config/recommend.json。環境変数 KG_RECOMMEND_SETTINGS で変更可）。
     docs/育つ本棚_実装定義_2026-11-19.md 第4部 4.12。関連度 = 正規化した項（意味づけの強さ・書誌的な近さ・内容の合い方）の
     等しい重みの平均。3冊は MMR と制約で機械的に選ぶ。"""
+    embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"   # 照合の第1段（4.3）
     # 観点（4.1）
     facets_per_meaning: int = 5        # 意味づけ1つから作る観点の数の上限
     subjects_per_facet: int = 2        # 観点1つの NDLSH 件名の候補の数

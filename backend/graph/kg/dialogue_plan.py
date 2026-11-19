@@ -5,7 +5,9 @@
   same_meaning … 同じ意味づけ（確認済み・2冊以上）がついているのに、別の段にある2冊
   ndc_differs  … 同じ段で隣り合っているのに、分類（NDC の1桁目）が違う2冊
   same_author  … 同じ著者なのに、別の段にある2冊
-  bare_run     … 意味づけのない本が min_bare_run 冊以上続く並び（cluster_size 冊ずつに区切る）
+  bare_run     … 意味づけのない本が min_bare_run 冊以上続く並び（cluster_size 冊ずつに区切る）。
+                 本棚に意味づけが1つもないとき（実験の対話の始まり。実験は1回の対話で、開始より前の意味づけは使わない）は
+                 どの段も「続き」になって違和感の意味がなくなるので、探さない
 違和感の本がすべて前の違和感のまとまりに入っていれば、そのまとまりは作らない。
 
 違和感のまとまりのあとに、どの違和感にも入らなかった本を、段ごとに左から cluster_size 冊ずつのまとまりにする
@@ -93,6 +95,7 @@ def find_gaps(books: list[dict], material: dict[str, dict], settings: DialogueSe
     rows: dict[int, list[str]] = {}
     for i in order:
         rows.setdefault(pos[i][0], []).append(i)
+    any_meaning = any((material.get(i) or {}).get("meanings") for i in order)
     for tier, row in sorted(rows.items()):
         for a, b in zip(row, row[1:]):
             n1 = str((material.get(a) or {}).get("ndc") or "")[:1]
@@ -104,7 +107,7 @@ def find_gaps(books: list[dict], material: dict[str, dict], settings: DialogueSe
             if i is not None and not (material.get(i) or {}).get("meanings"):
                 run.append(i)
                 continue
-            if len(run) >= settings.min_bare_run:
+            if any_meaning and len(run) >= settings.min_bare_run:
                 for chunk in split_row(run, settings.cluster_size):
                     found["bare_run"].append((pos[chunk[0]], chunk, None))
             run = []

@@ -151,6 +151,15 @@ class LabelingSheetTest(unittest.TestCase):
                          ("理由\n発話", "あり", ""))
         self.assertEqual(got[("M2", "c")]["llm_relation"], "")
 
+    def test_legacy_trace_and_fill(self):
+        runs = [{"id": "R0", "user_id": "U1", "condition": "proposed", "trace": {"ranked": [
+            {"isbn": "a", "paths": [{"meaning_ids": ["M1"], "relations": ["M1", "HAS_TERM:x", "MATCHES:y"]}]},
+            {"isbn": "b", "paths": [{"meaning_ids": ["M1"], "relations": ["M1", "WRITTEN_BY:x"]}]}]}}]
+        pairs = pairs_from_runs(runs, ("proposed",))
+        self.assertEqual({(p["isbn"], p["path"]) for p in pairs}, {("a", "meaning"), ("b", "bib")})
+        self.assertEqual([p["isbn"] for p in sample(pairs, 5, 0)], ["a"])
+        self.assertEqual([p["isbn"] for p in sample(pairs, 5, 0, fill=True)], ["a", "b"])
+
 
 class ReembedTest(KgTestCase):
     def test_reembed_keeps_existing_embeddings(self):

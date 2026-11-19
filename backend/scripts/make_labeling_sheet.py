@@ -7,6 +7,8 @@
 
 組は trace.match.pairs（意味の道だけの候補のすべて。第1段で落ちたものも入る）から取る。
 pairs のない記録（2026-11-19 の実装の直後まで）は trace.judgments（第1段を通ったものだけ）から取る。
+前の版（観点より前）の記録は trace.ranked（上位の候補）の経路から取り、意味づけの件名・検索語を通る経路なら意味の道、
+そうでなければ書誌の道とする（path の列）。--fill を付けると、意味の道の組が足りない分を書誌の道の組で埋める。
 内容紹介がない組は判定できないので入れない。
 
   python scripts/make_labeling_sheet.py --out evaluation_exports/fit_labels.csv
@@ -28,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-COLUMNS = ["meaning_id", "isbn", "user_id", "run_id", "stage1", "本人の言葉", "書名", "内容紹介", "llm_relation", "label"]
+COLUMNS = ["meaning_id", "isbn", "user_id", "run_id", "path", "stage1", "本人の言葉", "書名", "内容紹介", "llm_relation", "label"]
 
 
 def pairs_from_runs(runs: list[dict], conditions: tuple[str, ...]) -> list[dict]:
@@ -44,18 +46,42 @@ def pairs_from_runs(runs: list[dict], conditions: tuple[str, ...]) -> list[dict]
         items = m.get("pairs")
         if items is None:
             items = t.get("judgments") or []
+        items = [{**p, "path": "meaning"} for p in items]
+        if not items and "match" not in t:
+            items = _legacy_pairs(t)
         for p in items:
             key = (p["meaning_id"], p["isbn"])
-            if key not in seen:
+            old = seen.get(key)
+            if old is None:
                 seen[key] = {"meaning_id": p["meaning_id"], "isbn": p["isbn"], "user_id": r.get("user_id"),
-                             "run_id": r.get("id"), "stage1": p.get("stage1")}
+                             "run_id": r.get("id"), "stage1": p.get("stage1"), "path": p["path"]}
+            elif p["path"] == "meaning":
+                old["path"] = "meaning"
     return list(seen.values())
 
 
-def sample(pairs: list[dict], n: int, seed: int) -> list[dict]:
+_MEANING_RELS = ("ALIGNED_WITH", "HAS_TERM", "MATCHES", "HAS_FACET")
+
+
+def _legacy_pairs(t: dict) -> list[dict]:
+    """前の版の trace.ranked の経路から（意味づけ・本）の組。"""
+    out = []
+    for c in t.get("ranked") or []:
+        for p in c.get("paths") or []:
+            meaning = p.get("kind") == "meaning" or any(str(x).startswith(_MEANING_RELS) for x in p.get("relations") or [])
+            for mid in p.get("meaning_ids") or []:
+                out.append({"meaning_id": mid, "isbn": c["isbn"], "stage1": None,
+                            "path": "meaning" if meaning else "bib"})
+    return out
+
+
+def sample(pairs: list[dict], n: int, seed: int, fill: bool = False) -> list[dict]:
+    """ランダムな順に並べる。意味の道の組を先にし、fill なら書誌の道の組を後ろに続ける。"""
     order = sorted(pairs, key=lambda p: (p["meaning_id"], p["isbn"]))
     random.Random(seed).shuffle(order)
-    return order[:n]
+    meaning = [p for p in order if p.get("path", "meaning") == "meaning"]
+    rest = [p for p in order if p.get("path", "meaning") != "meaning"] if fill else []
+    return (meaning + rest)[:n]
 
 
 def build_rows(picked: list[dict], words: dict[str, list[str]], desc: dict[str, dict],
@@ -67,7 +93,7 @@ def build_rows(picked: list[dict], words: dict[str, list[str]], desc: dict[str, 
         if not d.get("text") or not words.get(p["meaning_id"]):
             continue
         rows.append({"meaning_id": p["meaning_id"], "isbn": p["isbn"], "user_id": p.get("user_id") or "",
-                     "run_id": p.get("run_id") or "", "stage1": "" if p.get("stage1") is None else p["stage1"],
+                     "run_id": p.get("run_id") or "", "path": p.get("path") or "meaning", "stage1": "" if p.get("stage1") is None else p["stage1"],
                      "本人の言葉": "\n".join(words[p["meaning_id"]]), "書名": d.get("title") or "",
                      "内容紹介": d["text"], "llm_relation": relations.get((p["meaning_id"], p["isbn"])) or "",
                      "label": ""})
@@ -134,6 +160,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--condition", nargs="+", default=["proposed", "no_facets"])
     ap.add_argument("--practice", action="store_true")
+    ap.add_argument("--fill", action="store_true", help="意味の道の組が足りない分を書誌の道の組で埋める")
     ap.add_argument("--database")
     args = ap.parse_args()
     from graph.kg.config import load_recommend_settings
@@ -145,11 +172,13 @@ def main() -> None:
     conds = tuple(args.condition)
     pairs = pairs_from_runs(collect(repo, conds, args.practice), conds)
     # 内容紹介のない組を除いてから n 組を取りたいので、多めに取り出してから詰める
-    picked = sample(pairs, len(pairs), args.seed)
+    picked = sample(pairs, len(pairs), args.seed, fill=args.fill)
     words, desc, rel = load_material(repo, picked, load_recommend_settings().quote_max_chars)
     rows = build_rows(picked, words, desc, rel)[: args.n]
     p = write_csv(rows, args.out)
-    print(f"意味の道の組 {len(pairs)} 組から {len(rows)} 組を書き出した: {p}")
+    n_meaning = sum(1 for r in rows if r["path"] == "meaning")
+    print(f"組 {len(pairs)} 組（うち意味の道 {sum(1 for x in pairs if x.get('path') == 'meaning')}）から "
+          f"{len(rows)} 組を書き出した（意味の道 {n_meaning}・書誌の道 {len(rows) - n_meaning}）: {p}")
     if len(rows) < args.n:
         print(f"（内容紹介のある組が {len(rows)} 組しかありません）")
 

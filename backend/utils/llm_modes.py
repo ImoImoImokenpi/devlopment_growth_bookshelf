@@ -245,7 +245,7 @@ class MockClient:
         remaining = re.search(r"# 残りの往復\n(\d+)", content)
         remaining = int(remaining.group(1)) if remaining else 0
         said = re.findall(r"持ち主: (.+)", content)
-        if "最初の問い" in content:
+        if "最初の問いを書いてください" in content:   # 「選んだわけ」の「最初の問いの例」と取り違えない
             if "読み終えました" in content and titles:
                 msg = f"『{titles[0]}』を読み終えたんですね。読んでみてどうでしたか？（モック）"
             elif "思い入れ" in content and titles:

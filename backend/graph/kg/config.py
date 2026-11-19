@@ -54,10 +54,11 @@ DEFAULT_DIALOGUE_PATH = Path(__file__).resolve().parents[2] / "config" / "dialog
 @dataclass(frozen=True)
 class DialogueSettings:
     """2段階の対話の設定（backend/config/dialogue.json。環境変数 KG_DIALOGUE_SETTINGS で変更可。第5部 5.7）。"""
-    cluster_size: int = 4                # まとまりの冊数（段ごとに左から区切る）
-    explainable_threshold: float = 3.0   # 書誌で説明できる度合いがこれ以上のまとまりは問わない（仮）
+    cluster_size: int = 4                # まとまりの冊数（違和感のない本を段ごとに左から区切る・意味づけのない本の続きを区切る）
+    min_bare_run: int = 3                # 意味づけのない本がこの冊数以上続く並びを違和感にする
     max_turns_per_cluster: int = 2       # 1つのまとまりで深掘りする往復の上限
-    phase1_time_limit_min: float = 25.0  # 第1段階の上限時間（分。仮）
+    phase1_time_limit_min: float | None = None   # 第1段階の上限時間（分）。None なら上限なし（全部の本に答えが出るまで）
+    followup_rounds: int = 1             # 聞き終えても答えのない本を、もう1回聞く回数
     cherished_candidates: int = 3        # 第2段階で示す思い入れの本の候補の数
     max_turns_phase2: int = 3            # 第2段階で深掘りする往復の上限
 

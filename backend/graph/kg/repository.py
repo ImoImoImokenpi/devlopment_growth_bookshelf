@@ -899,6 +899,24 @@ class KnowledgeGraphRepository:
             {"uid": user_id}, read=True,
         )
 
+    def shelf_gap_material(self, user_id: str) -> dict[str, dict]:
+        """違和感を探す材料（graph/kg/dialogue_plan.py）: isbn → {authors: [{key, name}]（著者だけ。訳者などは除く）,
+        ndc, meanings: [{id, label}]（確認済み・有効・no_meaning 以外で、その本が confirmed。実験開始より前は除く）}。"""
+        rows = self._run(
+            """
+            MATCH (u:User {id: $uid})-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL
+            RETURN b.isbn AS isbn,
+                   COLLECT { MATCH (b)-[:WRITTEN_BY]->(p:Person) RETURN DISTINCT {key: p.ndl_auth_id, name: p.name} } AS authors,
+                   head(COLLECT { MATCH (b)-[:CLASSIFIED_AS]->(n:NDC) RETURN n.code ORDER BY n.code }) AS ndc,
+                   COLLECT { MATCH (b)<-[:ABOUT_BOOK {status: 'confirmed'}]-(m:Meaning {status: 'confirmed'})-[:HELD_BY]->(u)
+                             WHERE m.invalid_at IS NULL AND m.kind <> 'no_meaning'
+                               AND (u.experiment_started_at IS NULL OR m.created_at >= u.experiment_started_at)
+                             RETURN DISTINCT {id: m.id, label: coalesce(m.theme_label, m.reason_text)} } AS meanings
+            """,
+            {"uid": user_id}, read=True,
+        )
+        return {r["isbn"]: {"authors": r["authors"], "ndc": r["ndc"], "meanings": r["meanings"]} for r in rows}
+
     # ================================================================ テーマの統合
     def user_themes(self, user_id: str, model: str | None = None) -> list[dict]:
         """同じ利用者の確認済みの Meaning が表している Theme（id・label・kind・embedding（そのモデルの））。"""
@@ -1663,13 +1681,16 @@ class KnowledgeGraphRepository:
         )
 
     def create_target_clusters(self, session_id: str, clusters: list[dict]) -> list[TargetClusterOut]:
-        """問いかけのまとまりを残す。clusters: [{id, isbns, explainability, order, status, kind}]。"""
+        """問いかけのまとまりを残す。clusters: [{id, isbns, explainability, order, status, kind, reason?, note?,
+        followup_round?}]。"""
+        clusters = [{"reason": None, "note": None, "followup_round": None, **c} for c in clusters]
         self._run(
             """
             MATCH (s:Session {id: $sid})
             UNWIND $clusters AS c
             CREATE (t:TargetCluster {id: c.id, session_id: $sid, isbns: c.isbns, explainability: c.explainability,
-                                     order: c.order, status: c.status, turns: 0, kind: c.kind})
+                                     order: c.order, status: c.status, turns: 0, kind: c.kind,
+                                     reason: c.reason, note: c.note, followup_round: c.followup_round})
             CREATE (s)-[:TARGETS]->(t)
             WITH t, c
             CALL (t, c) { UNWIND c.isbns AS i MATCH (b:Book {isbn: i}) CREATE (t)-[:INCLUDES]->(b) }

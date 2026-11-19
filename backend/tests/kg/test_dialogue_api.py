@@ -120,7 +120,7 @@ class DialogueApiTest(KgTestCase):
     def test_whole_flow(self):
         first = self.post("/dialogue/start")
         sid = first["session_id"]
-        self.assertEqual((first["type"], first["progress"]), ("question", {"asked": 1, "total": 2}))
+        self.assertEqual((first["type"], first["progress"]), ("question", {"asked": 1, "total": 2, "answered_books": 0, "total_books": 8}))
         self.assertEqual(first["focus_isbns"], [isbn(n) for n in (1, 2, 3, 4)])
 
         # 1つ目のまとまり: 2往復で閉じる
@@ -131,11 +131,16 @@ class DialogueApiTest(KgTestCase):
         self.assertTrue(cards)                                         # まとまりの発話と本から取り出した
         self.assertTrue(all(set(b["isbn"] for b in c["books"]) <= {isbn(n) for n in (1, 2, 3, 4)} for c in cards))
         self.assertEqual((nxt["type"], nxt["focus_isbns"]), ("question", [isbn(n) for n in (5, 6, 7, 8)]))
-        self.assertEqual(nxt["progress"], {"asked": 2, "total": 2})
+        self.assertEqual((nxt["progress"]["asked"], nxt["progress"]["total"]), (2, 2))
 
-        # 2つ目のまとまり: 「特に意味はない」で次へ → 第2段階
+        # 2つ目のまとまり: 「特に意味はない」で次へ
         step = self.post(f"/dialogue/{sid}/message", {"text": "特に意味はないです"})
         cherish, _ = self.review_and_next(sid, step)
+        # 答えの出ていない本があれば、その本をもう1回聞く（1回まで）。そのあと第2段階
+        if cherish["type"] == "question":
+            self.assertLess(cherish["progress"]["answered_books"], 8)
+            step = self.post(f"/dialogue/{sid}/message", {"text": "特に意味はないです"})
+            cherish, _ = self.review_and_next(sid, step)
         self.assertEqual(cherish["type"], "cherish")
         self.assertEqual([c["isbn"] for c in cherish["candidates"]][:1], [isbn(1)])
 

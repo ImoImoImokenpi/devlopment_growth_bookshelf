@@ -1,15 +1,17 @@
-"""2段階の対話の進行（docs/育つ本棚_実装定義_改訂.md 第5部）。
+"""2段階の対話の進行（docs/育つ本棚_実装定義_2026-11-19.md 第5部）。
 
 どのまとまりを聞くか・いつ次へ移るか・いつ段階を変えるかはサーバー（このモジュール）が決め、
-LLM には「今聞くまとまり」と「残りの往復数」だけを渡す（5.5）。状態は確定スキーマの Session（phase）と
-TargetCluster（status・turns）に置く。
+LLM には「今聞くまとまり」「このまとまりを選んだわけ（違和感。持ち主には言わない）」「残りの往復数」だけを渡す（5.5）。
+状態は確定スキーマの Session（phase）と TargetCluster（status・turns）に置く。
 
-  第1段階（phase = 1）: まとまり（graph/kg/dialogue_plan.py）を、説明できる度合いの低い順に1つずつ聞く
+  第1段階（phase = 1）: まとまり（graph/kg/dialogue_plan.py）を、違和感のあるところから1つずつ聞く
     - 1つのまとまりで max_turns_per_cluster 往復まで。LLM が move_on（「特に意味はない」など）を返したら次へ
     - まとまりを閉じたら、画面がそのまとまりの意味づけを取り出して確かめ（/meanings/extract の cluster_id）、
       済んだら advance を呼ぶ
-    - 終わる条件: 対象の本すべてに答えがある（all_answered）／経過時間が phase1_time_limit_min に達した（time_limit）
-      ／聞くまとまりが残っていない（all_asked）
+    - 本がすべて答えありになったまとまりは聞かない（skipped）
+    - 聞くまとまりがなくなっても答えのない本があれば、その本をもう1回聞く（followup_rounds 回まで）
+    - 終わる条件: 対象の本すべてに答えがある（all_answered）／聞き直しまで終えた（all_asked）／
+      phase1_time_limit_min を設定していれば、その時間に達した（time_limit。既定は上限なし）
     - 読み終えた本の問い（read_completed）があれば、その本を1冊のまとまりとして最初に聞く
   第2段階（phase = 2）: 決まった文で思い入れのある本をたずねる（LLM に作らせない）。持ち主は本棚の読んだ本から
     何冊でも選び、選んだ本ごとに思い入れを書く。書いた文は、その本の意味づけ（evocation・確定・phase = deep）になる
@@ -17,7 +19,7 @@ TargetCluster（status・turns）に置く。
   終わり（phase = 0）: 画面が推薦に進む
 
 まとまりの status: pending（まだ）→ asked（聞いている）→ closed（聞き終えた。確認待ち）→ answered（確認まで済んだ）
-／skipped（書誌で説明できるので聞かない）。
+／skipped（本がすべて答えありになったので聞かない）。
 ログ（MeaningEvent）: cluster_start・cluster_end・phase_end・cherish_choice・cherish_none（5.6）。
 """
 from __future__ import annotations
@@ -30,7 +32,7 @@ from typing import Callable
 from pydantic import BaseModel
 
 from .config import DialogueSettings, load_dialogue_settings
-from .dialogue_plan import find_target_clusters
+from .dialogue_plan import find_target_clusters, followup_clusters
 from .llm_json import call_json
 
 logger = logging.getLogger(__name__)
@@ -62,6 +64,8 @@ TURN_RULES = """あなたは、本棚の持ち主に、本の並びについて�
 - 持ち主が「特に意味はない」「理由はない」のように答えたら、それ以上聞かずに短くお礼を言い、move_on を true にする
 - 残りの往復が 0 のときは、問いかけずに短くお礼を言い、move_on を true にする
 - 並びの理由が十分に語られたら、move_on を true にしてよい（そのときは問いかけずにお礼を言う）
+- 「このまとまりを選んだわけ」があれば、それを手がかりに本と場所を指して聞く。ただし、わけ（分野が違う・同じ著者・
+  同じ意味づけなど）は持ち主に言わない。分析の言葉（分類・カテゴリ・意味づけ など）も使わない
 
 # 出力（JSONのみ）
 {"message": "持ち主への発言", "move_on": false}"""
@@ -139,9 +143,14 @@ class DialogueFlow:
         return {b["isbn"]: b for b in self.repo.shelf_books(user_id)}
 
     def _progress(self, session_id: str) -> dict:
-        """画面に出す進み具合: 聞き終えた（または聞いている）まとまりの数と、聞くまとまりの数。"""
-        cs = [c for c in self._clusters(session_id) if c.kind != "deep" and c.status != "skipped"]
-        return {"asked": sum(1 for c in cs if c.status != "pending"), "total": len(cs)}
+        """画面に出す進み具合: 答えが出た本の数と、対象の本の数（第1段階。全部の本に答えが出るまで続ける）。
+        asked・total は、聞き終えた（または聞いている）まとまりの数と、まとまりの数（答えが出て聞かなかったものを除く）。"""
+        cs = [c for c in self._clusters(session_id) if c.kind != "deep"]
+        targets = {i for c in cs for i in c.isbns}
+        answered = set(self.repo.answered_isbns(session_id)) & targets
+        live = [c for c in cs if c.status != "skipped"]
+        return {"asked": sum(1 for c in live if c.status != "pending"), "total": len(live),
+                "answered_books": len(answered), "total_books": len(targets)}
 
     def _max_turns(self, cluster) -> int:
         return self.s.max_turns_per_cluster
@@ -155,7 +164,7 @@ class DialogueFlow:
             place = (f"{b['tier'] + 1}段目・{b['position'] + 1}番目" if b.get("tier") is not None else "")
             unread = "・未読" if b.get("read_status") == "unread" else ""
             lines.append(f"- B{i}『{_short(b.get('title'), 40)}』（{place}{unread}）")
-        note = ""
+        note = f"\n# このまとまりを選んだわけ（持ち主には言わない）\n{cluster.note}" if cluster.note else ""
         if cluster.kind == "read_completed":
             hopes = [m["text"] for m in self.repo.expectation_meanings(user_id, cluster.isbns[0]) if m.get("text")]
             note = ("\n# このまとまりについて\n持ち主はこの本を読み終えました。読み終えたことにふれ、読んでみてどうだったかを"
@@ -179,7 +188,7 @@ class DialogueFlow:
         self.repo.update_cluster(cluster.id, status="asked")
         self._say(session_id, "assistant", out.message.strip(), cluster.id)
         self._log("cluster_start", user_id=user_id, session_id=session_id, cluster_id=cluster.id,
-                  detail=",".join(cluster.isbns), kind=cluster.kind)
+                  detail=",".join(cluster.isbns), kind=cluster.kind, result=cluster.reason)
         return {"type": "question", "message": out.message.strip(), "cluster_id": cluster.id,
                 "focus_isbns": list(cluster.isbns), "phase": PHASE1, "progress": self._progress(session_id)}
 
@@ -195,7 +204,7 @@ class DialogueFlow:
                 c["isbns"] = [i for i in c["isbns"] if i != isbn]
             clusters = [c for c in clusters if c["isbns"]]
             clusters.insert(0, {"id": str(uuid.uuid4()), "isbns": [isbn], "explainability": 0.0, "order": -1,
-                                "status": "pending", "kind": "read_completed"})
+                                "status": "pending", "kind": "read_completed", "reason": None, "note": None})
         self.repo.create_target_clusters(session_id, clusters)
         self.repo.set_session_phase(session_id, phase=PHASE1)
         return self.advance(session_id, user_id=user_id)
@@ -232,15 +241,28 @@ class DialogueFlow:
                 self._log("cluster_end", user_id=user_id, session_id=session_id, cluster_id=c.id, kind=c.kind,
                           detail=",".join(c.isbns), turns=c.turns, answered_books=sum(1 for i in c.isbns if i in answered))
         if sess.phase == PHASE1:
-            targets = {i for c in clusters if c.kind != "deep" and c.status != "skipped" for i in c.isbns}
-            pending = [c for c in clusters if c.status == "pending" and c.kind != "deep"]
+            targets = {i for c in clusters if c.kind != "deep" for i in c.isbns}
+            # 本がすべて答えありになったまとまりは聞かない（違和感のまとまりで、ほかの本と一緒に答えが出た本など）
+            pending = []
+            for c in clusters:
+                if c.status == "pending" and c.kind != "deep":
+                    if set(c.isbns) <= answered:
+                        self.repo.update_cluster(c.id, status="skipped")
+                    else:
+                        pending.append(c)
             elapsed = (self.now() - sess.started_at).total_seconds() / 60
+            limit = self.s.phase1_time_limit_min
+            if not pending and not targets <= answered:
+                pending = self._followup(user_id, session_id, clusters, targets - answered)
             reason = ("all_answered" if targets <= answered else
-                      "time_limit" if elapsed >= self.s.phase1_time_limit_min else
+                      "time_limit" if limit is not None and elapsed >= limit else
                       "all_asked" if not pending else None)
             if reason is None:
                 return self._ask(user_id, session_id, pending[0])
-            unasked = sum(len(c.isbns) for c in pending)
+            # 問われなかった本: どのまとまりでも聞いていない本（ほかの本と一緒に答えが出た本も含む）
+            asked_books = {i for c in self._clusters(session_id) if c.kind != "deep"
+                           and c.status in ("asked", "closed", "answered") for i in c.isbns}
+            unasked = len(targets - asked_books)
             self.repo.set_session_phase(session_id, phase=PHASE2, phase1_ended_at=self.now(),
                                         phase2_started_at=self.now(), end_reason=reason)
             self._log("phase_end", user_id=user_id, session_id=session_id, phase=1, end_reason=reason,
@@ -249,6 +271,21 @@ class DialogueFlow:
         if sess.phase == PHASE2:
             return self._finish(user_id, session_id, sess)
         return {"type": "done", "phase": DONE}
+
+    def _followup(self, user_id: str, session_id: str, clusters, unanswered: set[str]) -> list:
+        """聞き終えても答えのない本を、もう1回聞くまとまりを足す（followup_rounds 回まで）。足したまとまりを返す。"""
+        done = max((c.followup_round or 0 for c in clusters), default=0)
+        if done >= self.s.followup_rounds:
+            return []
+        new = followup_clusters(self.repo, user_id, sorted(unanswered), done + 1, self.s)
+        start = max((c.order for c in clusters if c.order is not None), default=0) + 1
+        for n, c in enumerate(new):
+            c["order"] = start + n
+        if not new:
+            return []
+        self.repo.create_target_clusters(session_id, new)
+        ids = {c["id"] for c in new}
+        return [c for c in self._clusters(session_id) if c.id in ids]
 
     def _cherish_candidates(self, user_id: str) -> tuple[list[dict], list[dict]]:
         """第2段階の候補（上の段の読んだ本から cherished_candidates 冊。確認済みの意味づけがある本を優先し、同じなら左から）

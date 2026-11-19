@@ -315,10 +315,13 @@ class TargetClusterOut(_Model):
     session_id: str
     isbns: list[str]
     explainability: float
-    order: int | None = None                       # 問う順（skipped は null）
-    status: str = "pending"                        # pending / asked / answered / skipped
+    order: int | None = None                       # 問う順
+    status: str = "pending"                        # pending / asked / closed / answered / skipped（本がすべて答えありになった）
     turns: int = 0                                 # 使った往復数
     kind: str = "even"                             # even（第1段階）/ read_completed（読み終えた本）/ deep（第2段階）
+    reason: str | None = None                      # 違和感の種類（same_meaning・ndc_differs・same_author・bare_run）・followup
+    note: str | None = None                        # LLM に渡す「このまとまりを選んだわけ」（持ち主には言わない）
+    followup_round: int | None = None              # 答えのない本を聞き直すまとまりの回
 
 
 class UtteranceOut(_Model):

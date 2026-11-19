@@ -1,9 +1,11 @@
 {
-  "_comment": "2段階の対話の設定（graph/kg/dialogue_flow.py。docs/育つ本棚_実装定義_改訂.md 第5部 5.7）。explainable_threshold と phase1_time_limit_min は仮の値で、予備実験で決める",
+  "_comment": "2段階の対話の設定（graph/kg/dialogue_flow.py・dialogue_plan.py。docs/育つ本棚_実装定義_2026-11-19.md 第5部 5.7）。第1段階は違和感のあるところから聞き、その対話の中で全部の本に答えが出るまで続ける",
   "cluster_size": 4,
-  "explainable_threshold": 3,
+  "min_bare_run": 3,
   "max_turns_per_cluster": 2,
-  "phase1_time_limit_min": 25,
+  "phase1_time_limit_min": null,
+  "_phase1_time_limit_min": "null なら上限なし。分で入れると、その時間で第2段階に進む",
+  "followup_rounds": 1,
   "cherished_candidates": 3,
   "max_turns_phase2": 3
 }

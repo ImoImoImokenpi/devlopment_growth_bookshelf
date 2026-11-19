@@ -44,7 +44,7 @@ export default function DialoguePanel({ onClose }) {
   const [acceptedCount, setAcceptedCount] = useState(0);
   // stage: talk（答えを入力）/ review（意味づけを確かめている）/ cherish（思い入れの本を選んで書く）
   const [stage, setStage] = useState("talk");
-  const [progress, setProgress] = useState(null);     // { asked, total }（まとまり）
+  const [progress, setProgress] = useState(null);     // { asked, total（まとまり）, answered_books, total_books（本） }
   const [reviews, setReviews] = useState([]);
   const [settled, setSettled] = useState({});
   const advancedRef = useRef({});   // round → 次へ進んだか
@@ -218,7 +218,8 @@ export default function DialoguePanel({ onClose }) {
           </div>
           <div style={s.sub}>
             {stage === "cherish" ? "思い入れのある本"
-              : progress ? `本棚の並びについて ${Math.min(progress.asked, progress.total)} / ${progress.total}` : "本棚の並びについて"}
+              : progress?.total_books ? `本棚の並びについて（答えが出た本 ${progress.answered_books} / ${progress.total_books} 冊）`
+                : "本棚の並びについて"}
             {acceptedCount > 0 && `　・意味づけ +${acceptedCount}`}
           </div>
         </div>

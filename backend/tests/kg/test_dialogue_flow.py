@@ -1,4 +1,5 @@
 """2段階の対話の進行（graph/kg/dialogue_flow.py。仕様 第5部）。LLM は決まった出力を返す偽物。"""
+from dataclasses import replace
 from datetime import timedelta
 
 from graph.kg.config import DialogueSettings
@@ -8,7 +9,7 @@ from graph.kg.models import MeaningIn, ThemeIn
 from .base import USER, KgTestCase, at, book, isbn, person
 from .test_recommender import FakeLLM
 
-S = DialogueSettings(cluster_size=4, explainable_threshold=3, max_turns_per_cluster=2, phase1_time_limit_min=25,
+S = DialogueSettings(cluster_size=4, max_turns_per_cluster=2, phase1_time_limit_min=None, followup_rounds=1,
                      cherished_candidates=3, max_turns_phase2=3)
 ASK = {"message": "並べているのはなぜですか？", "move_on": False}
 MORE = {"message": "もう少し教えてください", "move_on": False}
@@ -18,7 +19,7 @@ NEXT = {"message": "ありがとうございます", "move_on": True}
 class DialogueFlowTest(KgTestCase):
     def setUp(self):
         super().setUp()
-        # 1段目: 本1〜4、2段目: 本5〜8（著者はすべて別 → どちらのまとまりも聞く。1段目が先）
+        # 1段目: 本1〜4、2段目: 本5〜8（著者はすべて別・意味づけなし → 段ごとに「意味づけのない本の続き」。1段目が先）
         self.setup_user_with_books([book(n, authors=[person(f"作家{n}", f"p{n}")]) for n in range(1, 9)])
         self.shelf([[1, 2, 3, 4], [5, 6, 7, 8]], 1)
         self.repo.create_session(USER, session_id="S1", started_at=at(10))
@@ -90,7 +91,8 @@ class DialogueFlowTest(KgTestCase):
         self.assertEqual((s.phase, s.end_reason), (2, "all_answered"))
         self.assertEqual(self.events("phase_end")[0]["unasked_books"], 4)
 
-    def test_phase1_ends_at_time_limit_and_counts_unasked_books(self):
+    def test_phase1_ends_at_time_limit_when_set(self):
+        self.flow.s = replace(S, phase1_time_limit_min=25)
         self.flow.start(USER, "S1")
         self.say(NEXT)
         self.flow.reply("S1", "特にないです")
@@ -101,7 +103,42 @@ class DialogueFlowTest(KgTestCase):
         ev = self.events("phase_end")[0]
         self.assertEqual((ev["phase"], ev["end_reason"], ev["unasked_books"]), (1, "time_limit", 4))
 
+    def test_no_time_limit_and_unanswered_books_are_asked_again_once(self):
+        self.flow.start(USER, "S1")
+        self.tick(60)                                   # 上限なし: 時間がたっても第1段階のまま
+        self.say(NEXT)
+        self.flow.reply("S1", "うーん")
+        self.say(ASK)
+        self.assertEqual(self.flow.advance("S1")["focus_isbns"], [isbn(n) for n in (5, 6, 7, 8)])
+        self.say(NEXT)
+        self.flow.reply("S1", "うーん")
+        self.confirm_all([isbn(5), isbn(6), isbn(7), isbn(8)])
+        self.say(ASK)
+        again = self.flow.advance("S1")                 # 答えのない本1〜4を聞き直す
+        self.assertEqual((again["type"], again["focus_isbns"]), ("question", [isbn(n) for n in (1, 2, 3, 4)]))
+        self.assertIn("まだ意味づけが確かめられていない", self.llm.calls[-1])
+        self.assertEqual(again["progress"]["answered_books"], 4)
+        self.say(NEXT)
+        self.flow.reply("S1", "うーん")
+        out = self.flow.advance("S1")                   # 聞き直しは1回まで
+        self.assertEqual(out["type"], "cherish")
+        self.assertEqual(self.repo.get_session("S1").end_reason, "all_asked")
+
+    def test_cluster_whose_books_are_all_answered_is_skipped(self):
+        self.flow.start(USER, "S1")
+        self.say(NEXT)
+        self.flow.reply("S1", "全部まとめて旅の本です")
+        self.confirm_all([isbn(n) for n in (1, 2, 3, 4, 5, 6)])
+        self.say(ASK)
+        nxt = self.flow.advance("S1")
+        self.assertEqual(nxt["focus_isbns"], [isbn(n) for n in (5, 6, 7, 8)])   # 7・8 に答えがないので聞く
+        self.confirm_all([isbn(7), isbn(8)])
+        self.say(NEXT)
+        self.flow.reply("S1", "はい")
+        self.assertEqual(self.flow.advance("S1")["type"], "cherish")
+
     def to_phase2(self):
+        self.flow.s = replace(S, phase1_time_limit_min=25)
         self.flow.start(USER, "S1")
         self.say(NEXT)
         self.flow.reply("S1", "特にないです")
@@ -154,7 +191,7 @@ class DialogueFlowTest(KgTestCase):
 
     def test_progress_counts_asked_clusters(self):
         first = self.flow.start(USER, "S1")
-        self.assertEqual(first["progress"], {"asked": 1, "total": 2})
+        self.assertEqual(first["progress"], {"asked": 1, "total": 2, "answered_books": 0, "total_books": 8})
 
     def test_read_completed_book_is_asked_first(self):
         self.repo.create_question_cue(USER, "read_completed", [isbn(6)], at=at(5))

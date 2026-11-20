@@ -5,8 +5,8 @@ from dataclasses import replace
 
 from graph.kg.config import RecommendSettings
 from graph.kg.models import AuthorIn, BookIn, MeaningIn, PersonIn, SeriesIn, SubjectIn, ThemeIn
-from graph.kg.recommender import (Candidate, CandidatePath, Recommender, RecommendError, bib_rel_id, later_volume,
-                                   split_units)
+from graph.kg.recommender import (Candidate, CandidatePath, Recommender, RecommendError, ThemeCoverage, allocate,
+                                   bib_rel_id, later_volume, split_units)
 from utils.llm_modes import MockClient
 
 from .base import USER, KgTestCase, at, book, isbn, person
@@ -276,6 +276,128 @@ class LaterVolumeTest(RecommenderTestBase):
         self.assertEqual([c.isbn for c in found], [upper.isbn])
 
 
+class ThemeCoverageTest(RecommenderTestBase):
+    """テーマの網羅（4.4.2）: 上位のテーマに1冊ずつ。テーマが少なければサント・ラグ式で配る。"""
+
+    def cand(self, n, theme, weight, rel, author=None, anchor=None, cherished=False):
+        author = author or person(f"作家{n}", f"t{n}")
+        c = Candidate(book=nb(n, authors=[author]), paths=[CandidatePath(
+            nodes=[f"Book:{anchor or n}", f"Book:{nb(n).isbn}"], relations=["x"], anchor_isbn=anchor or f"A{n}",
+            anchor_title="", meaning_ids=["m"], strength=1.0, via=("Person", "k"), theme_key=theme,
+            theme_label=theme, theme_weight=weight, theme_cherished=cherished)])
+        c.best = c.paths[0]
+        c.best.terms = {"closeness": 0.0}
+        c.relevance = rel
+        return c
+
+    def cov(self, cands, record=True):
+        r = self.rec(FakeSearch({}))
+        return ThemeCoverage(cands, 3, r._blocked, r._sim, lam=SETTINGS.mmr_lambda, record=record)
+
+    @staticmethod
+    def run_loop(cov, fails=()):
+        """recommend と同じ回し方（理由が落ちた本は飛ばす）。"""
+        chosen, dropped = [], set()
+        while len(chosen) < 3:
+            c = cov.next(chosen, dropped)
+            if c is None:
+                break
+            if c.isbn in fails:
+                dropped.add(c.isbn)
+                continue
+            chosen.append(c)
+        return [c.isbn for c in chosen]
+
+    def test_top_three_themes_one_each(self):
+        cands = [self.cand(1, "A", 5, 0.9), self.cand(2, "A", 5, 0.85), self.cand(3, "A", 5, 0.8),
+                 self.cand(4, "B", 3, 0.5), self.cand(5, "C", 2, 0.3), self.cand(6, "D", 1, 0.45)]
+        self.assertEqual([c.isbn for c in self.cov(cands).plan()], [nb(1).isbn, nb(4).isbn, nb(5).isbn])
+        # 網羅を使わなければ、最も強いテーマから続けて出る
+        order, _ = self.rec(FakeSearch({})).select(cands)
+        self.assertEqual([c.isbn for c in order[:2]], [nb(1).isbn, nb(2).isbn])
+
+    def test_two_themes_sainte_lague(self):
+        self.assertEqual(allocate(["A", "B"], {"A": 5, "B": 1}, 3, {}, {"A", "B"}), {"A": 2, "B": 1})
+        self.assertEqual(allocate(["A", "B"], {"A": 1, "B": 1}, 3, {}, {"A", "B"}), {"A": 2, "B": 1})   # 同点は並べる順
+        cands = [self.cand(1, "A", 5, 0.9), self.cand(2, "A", 5, 0.8), self.cand(3, "A", 5, 0.7),
+                 self.cand(4, "B", 1, 0.2), self.cand(5, "B", 1, 0.1)]
+        cov = self.cov(cands)
+        picked = cov.plan()
+        self.assertEqual(sorted(c.isbn for c in picked), [nb(1).isbn, nb(2).isbn, nb(4).isbn])
+        self.assertEqual({t["theme_key"]: t["seats_initial"] for t in cov.summary(picked)["themes"]}, {"A": 2, "B": 1})
+
+    def test_one_theme_gives_all_three(self):
+        cands = [self.cand(n, "A", 4, 1 - n / 10) for n in range(1, 5)]
+        self.assertEqual([c.isbn for c in self.cov(cands).plan()], [nb(1).isbn, nb(2).isbn, nb(3).isbn])
+
+    def test_theme_blocked_by_author_gives_seat_back(self):
+        shared = person("同じ作家", "same")
+        cands = [self.cand(1, "A", 5, 0.9, author=shared), self.cand(2, "B", 4, 0.5),
+                 self.cand(3, "C", 3, 0.4, author=shared), self.cand(4, "D", 1, 0.1)]
+        cov = self.cov(cands)
+        picked = self.run_loop(cov)
+        self.assertEqual(picked, [nb(1).isbn, nb(2).isbn, nb(4).isbn])         # C の枠は D へ
+        self.assertIn({"theme_key": "C", "seats": 1, "after_chosen": 1, "reason": "constraints"}, cov.returned)
+
+    def test_failed_reason_is_replaced_within_the_theme(self):
+        cands = [self.cand(1, "A", 5, 0.9), self.cand(2, "A", 5, 0.6), self.cand(3, "B", 4, 0.5),
+                 self.cand(4, "C", 3, 0.4), self.cand(5, "D", 1, 0.8)]
+        self.assertEqual(sorted(self.run_loop(self.cov(cands), fails={nb(1).isbn})),
+                         [nb(2).isbn, nb(3).isbn, nb(4).isbn])                # A の次の候補。D（関連度は高い）ではない
+        # A に候補が残っていなければ、枠を返して配り直す
+        cov = self.cov(cands[:1] + cands[2:])
+        self.assertEqual(sorted(self.run_loop(cov, fails={nb(1).isbn})), [nb(3).isbn, nb(4).isbn, nb(5).isbn])
+        self.assertEqual([x["reason"] for x in cov.returned if x["theme_key"] == "A"], ["no_candidates"])
+
+    def test_same_input_same_three(self):
+        cands = [self.cand(n, "AB"[n % 2], 3 + n % 2, 0.5 + n / 100) for n in range(1, 8)]
+        first = [c.isbn for c in self.cov(cands).plan()]
+        self.assertEqual(first, [c.isbn for c in self.cov(list(reversed(cands))).plan()])
+
+    def test_cherished_theme_first_on_tie(self):
+        cands = [self.cand(1, "A", 2, 0.5), self.cand(2, "B", 2, 0.5, cherished=True),
+                 self.cand(3, "C", 2, 0.5), self.cand(4, "D", 2, 0.5)]
+        self.assertEqual(self.cov(cands).order, ["B", "A", "C", "D"])
+
+    def test_theme_key_from_graph(self):
+        """テーマは選んだ経路の意味づけから: Theme の id・件名に統合したテーマ・テーマのない connection。"""
+        self.evoc(1)                                        # テーマ TH1（本1）
+        conn = self.confirmed(MeaningIn(kind="connection", utterance_ids=["UT3"], book_isbns=[isbn(2), isbn(4)],
+                                        reason_text="どちらも静かな話")).id
+        search = FakeSearch({("Person", "作家A"): [nb(1, authors=[A])], ("Person", "作家B"): [nb(5, authors=[B])]})
+        cands = {c.isbn: c for c in self.rec(search).generate_candidates(USER)}
+        p1, p5 = cands[nb(1).isbn].paths[0], cands[nb(5).isbn].paths[0]
+        self.assertEqual((p1.theme_key, p1.theme_weight), ("TH1", 1.0))
+        self.assertEqual((p5.theme_key, p5.theme_weight), (f"connection:{conn}", 2.0))
+        # テーマの統合で件名（職業）につないだ意味づけ
+        m = self.confirmed(MeaningIn(kind="evocation", utterance_ids=["UT2"], book_isbns=[isbn(3)],
+                                     theme_label="仕事", reason_text="仕事のこと"))
+        self.repo.attach_theme(m.id, "subject", key=WORK.ndl_auth_id)
+        search = FakeSearch({("Person", "作家B"): [nb(6, authors=[B])]})
+        cands = self.rec(search).generate_candidates(USER)
+        keys = {p.theme_key for c in cands for p in c.paths if p.anchor_isbn == isbn(3)}
+        self.assertEqual(keys, {f"subject:{WORK.ndl_auth_id}"})
+
+    def test_off_matches_mmr_and_records(self):
+        self.evoc(1)
+        search = FakeSearch({("Subject", "職業"): [nb(i, authors=[person(f"作家{i}", f"a{i}")], subjects=[WORK])
+                                                 for i in range(1, 5)]})
+        got = self.rec(search, settings=replace(SETTINGS, theme_coverage=False)).recommend(USER, batch_id="B1")
+        run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
+        self.assertEqual(run["theme_coverage"], "off")
+        self.assertEqual([g["isbn"] for g in got], run["mmr_order"][:len(got)])
+        self.q("MATCH (x:RecommendationRun) DETACH DELETE x")
+        on = self.rec(search).recommend(USER, batch_id="B1")
+        run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
+        self.assertEqual(run["theme_coverage"], "on")
+        self.assertEqual(run["theme_keys"], ["TH1"])
+        self.assertEqual(run["allocation"]["themes"][0]["theme_key"], "TH1")
+        self.assertIn("no_theme_coverage", run["sensitivity"])
+        self.assertEqual({g["theme_key"] for g in on}, {"TH1"})
+        self.assertEqual({r["k"] for r in self.q("MATCH (r:Recommendation) WHERE r.theme_key IS NOT NULL "
+                                                 "RETURN DISTINCT r.theme_key AS k")}, {"TH1"})
+
+
 class SelectionTest(RecommenderTestBase):
     def cand(self, n, author, anchor, rel, ndc=None, cherished=False):
         c = Candidate(book=nb(n, authors=[author], ndc=ndc), paths=[CandidatePath(
@@ -361,7 +483,7 @@ class ReasonTest(RecommenderTestBase):
     def test_failed_book_is_replaced_in_mmr_order(self):
         def reason(p, n):
             return {**good_reason(p), "quote_id": "x"} if p["book"]["title"] == "候補1号" else good_reason(p)
-        got, _ = self.run_rec(reason)
+        got, _ = self.run_rec(reason, settings=replace(SETTINGS, theme_coverage=False))   # MMR だけのとき
         run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
         order = run["mmr_order"]
         self.assertEqual(order[0], nb(1).isbn)
@@ -393,7 +515,8 @@ class ReasonTest(RecommenderTestBase):
 
     def test_book_without_cover_is_replaced(self):
         """表紙を取れない本は推薦せず、MMR の順で次の本にする。"""
-        r = self.rec(self.search, SchemaLLM(lambda c: NOT_FIT, good_reason))
+        r = self.rec(self.search, SchemaLLM(lambda c: NOT_FIT, good_reason),
+                     settings=replace(SETTINGS, theme_coverage=False))
         r.cover = lambda i: None if i == nb(1).isbn else f"https://example/{i}.jpg"
         got = r.recommend(USER)
         self.assertEqual([g["isbn"] for g in got], [nb(2).isbn])   # 起点が1冊なので MMR の順は2冊まで
@@ -444,3 +567,6 @@ class BaselineTest(RecommenderTestBase):
         self.assertEqual(len(got), 1)                      # 2冊は同じ著者なので1冊
         row = self.q("MATCH (r:Recommendation) RETURN r.condition AS c, COUNT { (r)-[:GROUNDED_IN]->() } AS g")[0]
         self.assertEqual((row["c"], row["g"]), ("baseline", 0))
+        trace = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
+        self.assertEqual(trace["theme_coverage"], "not_applicable")   # 意味づけがないので網羅は使わない
+        self.assertNotIn("allocation", trace)

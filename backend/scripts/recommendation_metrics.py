@@ -15,6 +15,8 @@
   条件間の重なり   同じ batch（同じ時点の4条件）で proposed と同じ本を出した割合
   照合の通過率     意味の道だけで来た候補のうち、第1段・第2段を通った割合（条件ごと）
   重みの感度分析   ②以前の手で決めた重み・③RRF の上位と選ばれた3冊の、①等しい重みとの Jaccard・Kendall τ の平均
+                   （テーマの網羅を外したときの3冊との Jaccard も）
+  テーマの網羅     1回の推薦で使われたテーマの数と、確かめた意味づけのテーマのうち推薦に出た割合（条件ごと）
   本1冊あたりの往復数 最大・最小・平均・ばらつき（第5部 5.6）
 読むだけで、何も書き換えない。第三者判定用の CSV は scripts/export_judgement_csv.py。
 """
@@ -178,7 +180,7 @@ def sensitivity_summary(runs: list[dict]) -> dict:
     for r in runs:
         t = r.get("trace")
         t = json.loads(t) if isinstance(t, str) else (t or {})
-        for name in ("legacy", "rrf"):
+        for name in ("legacy", "rrf", "no_theme_coverage"):
             v = (t.get("sensitivity") or {}).get(name)
             if not v:
                 continue
@@ -187,6 +189,29 @@ def sensitivity_summary(runs: list[dict]) -> dict:
                     acc[name][k].append(v[k])
     return {name: {k: round(sum(v) / len(v), 3) for k, v in d.items() if v} | {"runs": max(len(v) for v in d.values())}
             for name, d in acc.items() if d}
+
+
+def theme_coverage(runs: list[dict]) -> dict:
+    """テーマの網羅（4.4.2）: 条件ごとに、1回の推薦で使われたテーマの数（平均・最小・最大）と、
+    確かめた意味づけのテーマ（trace.theme_keys）のうち推薦に出た割合の平均。推薦が0冊の回は数えない。
+    runs: [{condition, trace}]。使われたテーマは trace.chosen の theme_key。"""
+    acc: dict[str, dict[str, list]] = defaultdict(lambda: {"used": [], "ratio": []})
+    for r in runs:
+        t = r.get("trace")
+        t = json.loads(t) if isinstance(t, str) else (t or {})
+        chosen = t.get("chosen") or []
+        if not chosen:
+            continue
+        used = {c.get("theme_key") for c in chosen if c.get("theme_key")}
+        a = acc[r["condition"] or "unknown"]
+        a["used"].append(len(used))
+        total = set(t.get("theme_keys") or [])
+        if total:
+            a["ratio"].append(len(used & total) / len(total))
+    return {c: {"runs": len(a["used"]), "themes_used_mean": round(sum(a["used"]) / len(a["used"]), 3),
+                "themes_used_min": min(a["used"]), "themes_used_max": max(a["used"]),
+                "covered_ratio_mean": round(sum(a["ratio"]) / len(a["ratio"]), 3) if a["ratio"] else None}
+            for c, a in acc.items() if a["used"]}
 
 
 def collect(include_practice: bool = False) -> tuple:
@@ -261,7 +286,8 @@ def main() -> None:
              "condition_overlap": condition_overlap(period_recs),
              "turns_per_book": turn_spread(collect_clusters(starts)),
              "match_pass_rates": match_pass_rates([r for r in runs if in_period(r)]),
-             "sensitivity": sensitivity_summary([r for r in runs if in_period(r)])}
+             "sensitivity": sensitivity_summary([r for r in runs if in_period(r)]),
+             "theme_coverage": theme_coverage([r for r in runs if in_period(r)])}
     for cond, c in sorted(result.items()):
         print(f"== {cond}")
         print(f"  推薦の件数: {c['runs']}回 / {c['recommendations']}冊（1回あたり {c['recommendations_per_run']}、"
@@ -275,6 +301,7 @@ def main() -> None:
     print(f"== 本1冊あたりの往復数: {extra['turns_per_book']}")
     print(f"== 照合の通過率: {extra['match_pass_rates']}")
     print(f"== 重みの感度分析（①等しい重みとの一致）: {extra['sensitivity']}")
+    print(f"== テーマの網羅（使われたテーマの数・推薦に出たテーマの割合）: {extra['theme_coverage']}")
     if args.json:
         Path(args.json).write_text(json.dumps({"by_condition": result, **extra}, ensure_ascii=False, indent=2),
                                    encoding="utf-8")

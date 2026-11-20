@@ -240,7 +240,9 @@ class RecommendationsApiTest(KgTestCase):
         self.assertEqual(top["paths"][0]["relations"][0], self.m.id)
         self.assertEqual([r["isbn"] for r in recs], t["mmr_order"][:1] + [i for i in t["mmr_order"][1:]
                                                                          if i in {x["isbn"] for x in recs}])
-        self.assertEqual({k for k in t["sensitivity"]}, {"equal", "legacy", "rrf"})
+        self.assertEqual({k for k in t["sensitivity"]}, {"equal", "legacy", "rrf", "no_theme_coverage"})
+        self.assertEqual(t["theme_coverage"], "on")
+        self.assertEqual(sum(len(x["chosen"]) for x in t["allocation"]["themes"]), len(recs))
         # 理由: 書かせた回ごとの結果と、根拠の発話
         self.assertEqual([r["result"] for r in t["rounds"]], ["accepted"] * 3)
         self.assertEqual(t["meanings"][self.m.id]["utterances"][0]["text"], "転職を考えていたときの支えだった")

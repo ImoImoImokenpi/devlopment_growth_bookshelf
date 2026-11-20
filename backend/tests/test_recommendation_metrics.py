@@ -94,3 +94,19 @@ class MatchAndSensitivityTest(unittest.TestCase):
         sen = sensitivity_summary(runs)
         self.assertEqual((sen["legacy"]["jaccard_top"], sen["legacy"]["kendall_tau_top"]), (0.75, 0.4))
         self.assertEqual(sen["rrf"]["jaccard_top"], 0.8)
+
+    def test_theme_coverage(self):
+        from scripts.recommendation_metrics import sensitivity_summary, theme_coverage
+        runs = [{"condition": "proposed", "trace": {"theme_keys": ["T1", "T2", "T3", "T4"],
+                                                    "chosen": [{"theme_key": "T1"}, {"theme_key": "T2"},
+                                                               {"theme_key": "T2"}],
+                                                    "sensitivity": {"no_theme_coverage": {"jaccard_picked": 0.5}}}},
+                {"condition": "proposed", "trace": {"theme_keys": ["T1", "T2"],
+                                                    "chosen": [{"theme_key": "T1"}, {"theme_key": "T2"}]}},
+                {"condition": "proposed", "trace": {"theme_keys": ["T1"], "chosen": []}},     # 0冊の回は数えない
+                {"condition": "baseline", "trace": {"chosen": [{"theme_key": None}]}}]
+        got = theme_coverage(runs)
+        self.assertEqual(got["proposed"], {"runs": 2, "themes_used_mean": 2.0, "themes_used_min": 2,
+                                           "themes_used_max": 2, "covered_ratio_mean": 0.75})
+        self.assertEqual(got["baseline"]["themes_used_mean"], 0.0)
+        self.assertEqual(sensitivity_summary(runs)["no_theme_coverage"]["jaccard_picked"], 0.5)

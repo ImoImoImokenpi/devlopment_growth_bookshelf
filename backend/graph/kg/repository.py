@@ -1460,7 +1460,7 @@ class KnowledgeGraphRepository:
                     grounding_relation_ids: $grounding, paths: $paths,
                     link_type: $link_type, evidence_text: $evidence_text, shown: $shown, batch_id: $batch_id,
                     relevance: $relevance, term_values: $term_values, mmr_score: $mmr_score,
-                    quote_id: $quote_id, evidence_id: $evidence_id
+                    quote_id: $quote_id, evidence_id: $evidence_id, theme_key: $theme_key
                 })
                 CREATE (r)-[:FOR_USER]->(u)
                 CREATE (r)-[:RECOMMENDS]->(b)
@@ -1488,7 +1488,8 @@ class KnowledgeGraphRepository:
              "grounding": list(rec.grounding_relation_ids), "paths": rec.paths_json,
              "link_type": rec.link_type, "evidence_text": rec.evidence_text, "shown": rec.shown,
              "batch_id": rec.batch_id, "relevance": rec.relevance, "term_values": rec.term_values,
-             "mmr_score": rec.mmr_score, "quote_id": rec.quote_id, "evidence_id": rec.evidence_id},
+             "mmr_score": rec.mmr_score, "quote_id": rec.quote_id, "evidence_id": rec.evidence_id,
+             "theme_key": rec.theme_key},
         )
         if not rows:
             raise NotFoundError(f"利用者 {rec.user_id!r} または本 {rec.isbn!r} がありません")

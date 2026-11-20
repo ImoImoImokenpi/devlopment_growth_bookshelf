@@ -118,6 +118,7 @@ class RecommendSettings:
     # 選択（4.4.2）
     mmr_lambda: float = 0.7
     pick: int = 3
+    theme_coverage: bool = True        # テーマの網羅（上位のテーマに1冊ずつ。false で MMR だけに戻す。比べるため）
     max_same_anchor: int = 2
     max_cherished_anchor: int = 1
     # 理由（4.4.3〜4.4.5）

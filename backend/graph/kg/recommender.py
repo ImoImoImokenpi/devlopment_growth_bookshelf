@@ -229,6 +229,10 @@ class SeedPath:
     kind: str = "bib"             # bib（書誌の道）/ meaning（意味の道）
     facet_id: str | None = None
     anchor_cherished: bool = False
+    theme_key: str | None = None   # テーマの網羅（4.4.2）で数えるテーマ。Theme の id / subject:件名 / connection:id / meaning:id
+    theme_label: str | None = None
+    theme_weight: float = 0.0      # そのテーマを確認済みの意味づけで支える本の冊数
+    theme_cherished: bool = False  # そのテーマに思い入れの本（CHERISHES）が入っているか
 
 
 @dataclass
@@ -244,6 +248,10 @@ class CandidatePath:
     kind: str = "bib"
     facet_id: str | None = None
     anchor_cherished: bool = False
+    theme_key: str | None = None   # テーマの網羅（4.4.2）で数えるテーマ。Theme の id / subject:件名 / connection:id / meaning:id
+    theme_label: str | None = None
+    theme_weight: float = 0.0      # そのテーマを確認済みの意味づけで支える本の冊数
+    theme_cherished: bool = False  # そのテーマに思い入れの本（CHERISHES）が入っているか
     factor: float = 1.0
     terms: dict = field(default_factory=dict)       # 各項の生の値
     normalized: dict = field(default_factory=dict)  # 各項の正規化した値
@@ -261,7 +269,7 @@ class CandidatePath:
     def as_dict(self) -> dict:
         return {"nodes": self.nodes, "relations": self.relations, "anchor_isbn": self.anchor_isbn,
                 "meaning_ids": self.meaning_ids, "kind": self.kind, "facet_id": self.facet_id,
-                "anchor_cherished": self.anchor_cherished, "factor": self.factor,
+                "anchor_cherished": self.anchor_cherished, "theme_key": self.theme_key, "factor": self.factor,
                 "terms": self.terms, "normalized": self.normalized, "relevance": round(self.relevance, 4)}
 
 
@@ -436,6 +444,119 @@ def later_volume(bk: BookIn, owned_series: list[dict], owned_titles: list[str]) 
     return True
 
 
+def allocate(themes: list[str], weights: dict[str, float], pick: int, held: dict[str, int],
+             can_more: set[str]) -> dict[str, int]:
+    """テーマの網羅の枠（4.4.2）。themes は並べる順（重みの大きい順 → 思い入れ → theme_key）。
+    held はもう選んだ冊数（その分の枠は持ったまま）。まだ枠のないテーマに上から1枠ずつ配り、
+    残りはサント・ラグ式（重み ÷ (2 × 持っている枠 + 1) が最大のテーマ。同点は並べる順）で1枠ずつ配る。
+    枠を増やせるのは、制約を満たす候補が残っているテーマ（can_more）だけ。"""
+    seats = {t: held.get(t, 0) for t in themes}
+    left = pick - sum(seats.values())
+    for t in themes:
+        if left <= 0:
+            break
+        if seats[t] == 0 and t in can_more:
+            seats[t], left = 1, left - 1
+    rank = {t: i for i, t in enumerate(themes)}
+    while left > 0:
+        open_ = [t for t in themes if t in can_more]
+        if not open_:
+            break
+        best = max(open_, key=lambda t: (weights.get(t, 0.0) / (2 * seats[t] + 1), -rank[t]))
+        seats[best] += 1
+        left -= 1
+    return seats
+
+
+class ThemeCoverage:
+    """テーマの網羅（4.4.2）: 3冊の枠を上位のテーマに配り、枠のあるテーマの候補だけから MMR で1冊ずつ選ぶ。
+    候補のテーマは、選んだ経路（c.best）のテーマ。テーマの判定に LLM は使わない。"""
+
+    def __init__(self, cands: list["Candidate"], pick: int, blocked, sim, value=None, penalty: float | None = None,
+                 lam: float = 0.7, record: bool = True):
+        self.cands = sorted(cands, key=lambda c: c.isbn)
+        self.pick, self.blocked, self.sim, self.lam = pick, blocked, sim, lam
+        self.value = value or (lambda c: c.relevance)
+        self.penalty = penalty
+        self.record = record
+        info: dict[str, dict] = {}
+        for c in self.cands:
+            p = c.best
+            if p is None or not p.theme_key:
+                continue
+            x = info.setdefault(p.theme_key, {"theme_key": p.theme_key, "label": p.theme_label,
+                                              "weight": p.theme_weight, "cherished": p.theme_cherished})
+            x["weight"] = max(x["weight"], p.theme_weight)
+            x["cherished"] = x["cherished"] or p.theme_cherished
+        self.info = info
+        self.order = sorted(info, key=lambda t: (-info[t]["weight"], not info[t]["cherished"], t))
+        self.weights = {t: info[t]["weight"] for t in info}
+        self.initial: dict[str, int] | None = None
+        self.seats: dict[str, int] = {}
+        self.returned: list[dict] = []
+
+    @property
+    def active(self) -> bool:
+        return bool(self.info)
+
+    @staticmethod
+    def theme(c) -> str | None:
+        return c.best.theme_key if c.best else None
+
+    def next(self, chosen: list["Candidate"], excluded: set[str]) -> "Candidate | None":
+        """次に理由を書かせる候補（枠が残っていなければ None）。excluded は理由・表紙で落ちた本。"""
+        held: dict[str, int] = {}
+        for c in chosen:
+            held[self.theme(c)] = held.get(self.theme(c), 0) + 1
+        chosen_isbns = {c.isbn for c in chosen}
+        eligible = [c for c in self.cands if self.theme(c) and c.isbn not in excluded and c.isbn not in chosen_isbns
+                    and not self.blocked(c, chosen)]
+        can_more = {self.theme(c) for c in eligible}
+        themes = [t for t in self.order if t in can_more or held.get(t)]
+        seats = allocate(themes, self.weights, self.pick, held, can_more)
+        if self.initial is None:
+            self.initial = dict(seats)
+        if self.record:
+            for t, n in self.seats.items():
+                lost = n - seats.get(t, 0)
+                if lost > 0:
+                    left = [c for c in self.cands if self.theme(c) == t and c.isbn not in excluded
+                            and c.isbn not in chosen_isbns]
+                    self.returned.append({"theme_key": t, "seats": lost, "after_chosen": len(chosen),
+                                          "reason": "constraints" if left else "no_candidates"})
+        self.seats = seats
+        open_ = {t for t in themes if seats.get(t, 0) > held.get(t, 0)}
+        best, best_key = None, None
+        for c in eligible:
+            if self.theme(c) not in open_:
+                continue
+            sim = max((self.sim(c, x) for x in chosen), default=0.0)
+            v = self.value(c)
+            mmr = (v - self.penalty * sim) if self.penalty is not None else self.lam * v - (1 - self.lam) * sim
+            key = (round(mmr, 9), c.best.terms.get("closeness", 0.0))
+            if best_key is None or key > best_key:   # ISBN の小さい方が先に見られるので、同点なら小さい方が残る
+                best, best_key = c, key
+        if best is not None and self.record:
+            best.mmr = round(best_key[0], 4)
+        return best
+
+    def plan(self) -> list["Candidate"]:
+        """理由がすべて通ったときに選ばれる本（先に理由を書かせる・感度分析に使う）。"""
+        chosen: list = []
+        while len(chosen) < self.pick:
+            c = self.next(chosen, set())
+            if c is None:
+                break
+            chosen.append(c)
+        return chosen
+
+    def summary(self, chosen: list["Candidate"]) -> dict:
+        return {"themes": [{**self.info[t], "seats_initial": (self.initial or {}).get(t, 0),
+                            "seats_final": self.seats.get(t, 0),
+                            "chosen": [c.isbn for c in chosen if self.theme(c) == t]} for t in self.order],
+                "returned": self.returned}
+
+
 class RecommendError(RuntimeError):
     """推薦を作れなかった（起点がない・候補がない）。message は画面に出せる文。"""
 
@@ -547,6 +668,32 @@ class Recommender:
             for m in r["theme_meanings"]:
                 by_theme.setdefault(m["theme_id"], {})[m["id"]] = m
         theme_info = {tid: self._theme_strength(list(ms.values()), cherished) for tid, ms in by_theme.items()}
+        # テーマの網羅（4.4.2）の重み: そのテーマを支える本の冊数（÷3・上限なし）。テーマの統合で件名につないだ
+        # 意味づけ（ALIGNED_WITH・source = embedding）は「subject:件名」を1つのテーマとして数える
+        theme_books = {tid: {i for m in ms.values() for i in (m.get("books") or [])} for tid, ms in by_theme.items()}
+        subject_books: dict[str, set[str]] = {}
+        subject_label: dict[str, str] = {}
+        for r in rows:
+            for a in r.get("aligned") or []:
+                if a.get("source") == "embedding" and a.get("key"):
+                    subject_books.setdefault(a["key"], set()).add(r["isbn"])
+                    subject_label[a["key"]] = a.get("label") or a["key"]
+
+        def theme_of(r: dict, theme: dict | None) -> dict:
+            if theme is not None:
+                books = theme_books.get(theme["id"], set())
+                return dict(theme_key=theme["id"], theme_label=theme.get("label"), theme_weight=float(len(books)),
+                            theme_cherished=bool(books & cherished))
+            subs = sorted((a["key"] for a in r.get("aligned") or [] if a.get("source") == "embedding" and a.get("key")),
+                          key=lambda k: (-len(subject_books[k]), k))
+            if subs:
+                books = subject_books[subs[0]]
+                return dict(theme_key=f"subject:{subs[0]}", theme_label=subject_label[subs[0]],
+                            theme_weight=float(len(books)), theme_cherished=bool(books & cherished))
+            books = meaning_books[r["meaning_id"]]
+            kind = "connection" if r["kind"] == "connection" else "meaning"
+            return dict(theme_key=f"{kind}:{r['meaning_id']}", theme_label=r.get("theme_label") or r.get("reason_text"),
+                        theme_weight=float(len(books)), theme_cherished=bool(books & cherished))
 
         out: list[SeedPath] = []
         conn: dict[str, list[dict]] = {}
@@ -570,7 +717,8 @@ class Recommender:
                 strength = min(1.0, len(books) / 3 + (self.settings.cherished_bonus if books & cherished else 0.0))
                 prefix_nodes, prefix_rels, meaning_ids = [f"Book:{r['isbn']}"], [r["meaning_id"]], [r["meaning_id"]]
             common = dict(anchor_isbn=r["isbn"], anchor_title=r["title"] or "", meaning_ids=meaning_ids,
-                          strength=strength, seed_bib=bib, anchor_cherished=r["isbn"] in cherished)
+                          strength=strength, seed_bib=bib, anchor_cherished=r["isbn"] in cherished,
+                          **theme_of(r, best[1] if best and best[0][0] > 0 else None))
             for b in r["bib"]:
                 out.append(SeedPath(nodes=prefix_nodes + [f"{b['label']}:{b['key']}"],
                                     relations=prefix_rels + [bib_rel_id(b["rel"], r["isbn"], b["key"])],
@@ -585,7 +733,8 @@ class Recommender:
             for holder, other in ((b, a), (a, b)):
                 bib = {(y["rel"], y["label"], y["key"]) for y in holder["bib"]}
                 common = dict(anchor_isbn=holder["isbn"], anchor_title=holder["title"] or "", meaning_ids=[mid],
-                              strength=1.0, seed_bib=bib, anchor_cherished=holder["isbn"] in cherished)
+                              strength=1.0, seed_bib=bib, anchor_cherished=holder["isbn"] in cherished,
+                              **theme_of(holder, None))
                 prefix_nodes = [f"Book:{other['isbn']}", f"Book:{holder['isbn']}"]
                 for x in holder["bib"]:
                     out.append(SeedPath(nodes=prefix_nodes + [f"{x['label']}:{x['key']}"],
@@ -717,6 +866,8 @@ class Recommender:
         per_author: dict[str, int] = {}
         self.df = {}
         anchors = sorted({sp.anchor_isbn for sp in seeds})
+        if trace is not None:   # 確かめた意味づけのテーマ（推薦に出たテーマの割合の分母。scripts/recommendation_metrics.py）
+            trace["theme_keys"] = sorted({sp.theme_key for sp in seeds if sp.theme_key})
         self._progress(progress, 8, 12, "確かめた意味づけの本から、たどる道を集めています", basis_isbns=anchors)
 
         def excluded(bk) -> str | None:
@@ -740,7 +891,9 @@ class Recommender:
                 p = CandidatePath(nodes=sp.nodes + [f"Book:{bk.isbn}"], relations=sp.relations + [last_rel],
                                   anchor_isbn=sp.anchor_isbn, anchor_title=sp.anchor_title, meaning_ids=sp.meaning_ids,
                                   strength=sp.strength, via=(label, key), seed_bib=sp.seed_bib, kind=sp.kind,
-                                  facet_id=sp.facet_id, anchor_cherished=sp.anchor_cherished)
+                                  facet_id=sp.facet_id, anchor_cherished=sp.anchor_cherished,
+                                  theme_key=sp.theme_key, theme_label=sp.theme_label, theme_weight=sp.theme_weight,
+                                  theme_cherished=sp.theme_cherished)
                 if p.key in rejected_paths:
                     p.factor = s.rejected_path_penalty
                 cand.paths.append(p)
@@ -1062,6 +1215,15 @@ class Recommender:
             return 1.0
         return 0.5 if a.ndc and a.ndc == b.ndc else 0.0
 
+    def _coverage(self, cands: list[Candidate], condition: str, value=None, penalty: float | None = None,
+                  record: bool = True) -> ThemeCoverage | None:
+        """テーマの網羅（4.4.2）。baseline・theme_coverage = false・テーマを持つ候補がないときは None（MMR だけ）。"""
+        if condition == "baseline" or not self.settings.theme_coverage:
+            return None
+        cov = ThemeCoverage(cands, self.settings.pick, self._blocked, self._sim, value=value, penalty=penalty,
+                            lam=self.settings.mmr_lambda, record=record)
+        return cov if cov.active else None
+
     def _blocked(self, c: Candidate, chosen: list[Candidate]) -> str | None:
         """選択の制約（4.4.2）に合わなければ、その理由。"""
         s = self.settings
@@ -1306,8 +1468,9 @@ class Recommender:
                 "has_description": bool(c.description),
                 "paths": [{**p.as_dict(), "via": f"{p.via[0]}:{p.via[1]}"} for p in c.paths]}
 
-    def sensitivity(self, cands: list[Candidate], order: list[Candidate]) -> dict:
-        """重みの感度分析（4.8）: ①等しい重み ②以前の手で決めた重み ③RRF の上位と選ばれる3冊、①との Jaccard と Kendall τ。"""
+    def sensitivity(self, cands: list[Candidate], order: list[Candidate], condition: str = "proposed") -> dict:
+        """重みの感度分析（4.8）: ①等しい重み ②以前の手で決めた重み ③RRF の上位と選ばれる3冊、①との Jaccard と Kendall τ。
+        テーマの網羅を使うときは、選ばれる3冊も網羅で選び、網羅を外したとき（MMR だけ）の3冊も残す。"""
         s = self.settings
         n = s.trace_top_n
 
@@ -1325,11 +1488,24 @@ class Recommender:
             return sum(1 / (60 + r[c.isbn]) for r in ranks.values() if c.isbn in r)
 
         equal_top = [c.isbn for c in sorted(cands, key=lambda c: (-c.relevance, c.isbn))][:n]
-        equal_pick = [c.isbn for c in order[:s.pick]]
+        covered = self._coverage(cands, condition, record=False) is not None
+
+        def pick_with(value=None, penalty=None):
+            if covered:
+                return [c.isbn for c in self._coverage(cands, condition, value=value, penalty=penalty,
+                                                        record=False).plan()]
+            if value is None:
+                return [c.isbn for c in order[:s.pick]]
+            return [c.isbn for c in self.select(cands, value=value, penalty=penalty, record=False)[0][:s.pick]]
+
+        equal_pick = pick_with()
         out = {"equal": {"top": equal_top, "picked": equal_pick}}
+        if covered:
+            plain = [c.isbn for c in order[:s.pick]]
+            out["no_theme_coverage"] = {"picked": plain, "jaccard_picked": jaccard(plain, equal_pick)}
         for name, fn, pen in (("legacy", legacy, s.w3), ("rrf", rrf, 0.0)):
             top = [c.isbn for c in sorted(cands, key=lambda c: (-fn(c), c.isbn))][:n]
-            picked = [c.isbn for c in self.select(cands, value=fn, penalty=pen, record=False)[0][:s.pick]]
+            picked = pick_with(fn, pen)
             out[name] = {"top": top, "picked": picked, "jaccard_top": jaccard(top, equal_top),
                          "kendall_tau_top": kendall_tau(equal_top, top), "jaccard_picked": jaccard(picked, equal_pick)}
         return out
@@ -1409,7 +1585,7 @@ class Recommender:
             trace["ranked"] = [self._cand_trace(c, i, picked, skipped)
                                for i, c in enumerate(cands[:s.trace_top_n], start=1)]
             trace["mmr_order"] = [c.isbn for c in order]
-            trace["sensitivity"] = self.sensitivity(cands, order)
+            trace["sensitivity"] = self.sensitivity(cands, order, condition)
             for c in cands:
                 for a in c.book.authors:
                     trace["labels"].setdefault(f"Person:{a.person.ndl_auth_id or fallback_key('name', a.person.name)}",
@@ -1444,32 +1620,54 @@ class Recommender:
             # 表紙は MMR の順の上のほうから同時に確かめておく（表紙を取れない本は推薦しない）
             if self.cover is not None:
                 _pmap(has_cover, order[:s.pick + s.max_replacements], max(s.parallel_llm, 1))
+            cov = self._coverage(cands, condition)
+            trace["theme_coverage"] = ("not_applicable" if condition == "baseline" else "off" if not s.theme_coverage
+                                       else "on" if cov else "no_themes")
             # 全部通ったときに選ばれる本（理由は本ごとに独立）を先に同時に書かせる。落ちた本の入れ替えは下で順に
             first: list[Candidate] = []
-            for c in order:
-                if len(first) >= s.pick:
-                    break
-                if not self._blocked(c, first) and has_cover(c):
-                    first.append(c)
+            if cov:
+                first = [c for c in self._coverage(cands, condition, record=False).plan() if has_cover(c)]
+            else:
+                for c in order:
+                    if len(first) >= s.pick:
+                        break
+                    if not self._blocked(c, first) and has_cover(c):
+                        first.append(c)
             ready = dict(zip((c.isbn for c in first), _pmap(reason, first, s.parallel_llm)))                 if s.parallel_llm > 1 else {}
-            for c in order:
+            def candidates():
+                """理由を書かせる順。網羅なしは MMR の順、網羅ありは枠のあるテーマから1冊ずつ（落ちた本は飛ばす）。"""
+                if not cov:
+                    yield from order
+                    return
+                while len(chosen) < s.pick:
+                    c = cov.next([x for x, _ in chosen], dropped)
+                    if c is None:
+                        return
+                    yield c
+
+            dropped: set[str] = set()
+            for c in candidates():
                 if len(chosen) >= s.pick:
                     break
                 if self._blocked(c, [x for x, _ in chosen]):
                     continue
                 if not has_cover(c):
                     rounds.append({"isbn": c.isbn, "result": "no_cover"})
+                    dropped.add(c.isbn)
                     continue
                 result, problems, rr = ready.get(c.isbn) or reason(c)
                 rounds += rr
                 rejections += problems
                 if result is None:
                     rounds.append({"isbn": c.isbn, "result": "replaced"})
+                    dropped.add(c.isbn)
                     replacements += 1
                     if replacements > s.max_replacements:
                         break
                     continue
                 chosen.append((c, result))
+            if cov:
+                trace["allocation"] = cov.summary([x for x, _ in chosen])
             lap("reason")
             self._progress(progress, 92, 96, "本棚に置く準備をしています")
             saved = self._save(user_id, condition, chosen, shown=shown, batch_id=batch_id)
@@ -1530,12 +1728,14 @@ class Recommender:
                 paths_json=json.dumps([p.as_dict() for p in c.paths], ensure_ascii=False),
                 link_type=out.link_type, evidence_text=r["evidence_text"], condition=condition, shown=shown,
                 batch_id=batch_id, relevance=round(c.relevance, 4), term_values=term_values,
-                mmr_score=c.mmr, quote_id=out.quote_id or None, evidence_id=r["evidence_id"]))
+                mmr_score=c.mmr, quote_id=out.quote_id or None, evidence_id=r["evidence_id"],
+                theme_key=c.best.theme_key))
             basis = [n.split(":", 1)[1] for n in c.best.nodes[:-1] if n.startswith("Book:")]
             saved.append({"id": rec.id, "isbn": c.isbn, "title": c.book.title, "reason_text": rec.reason_text,
                           "quoted_text": rec.quoted_text, "anchor_isbn": c.best.anchor_isbn, "rank": rank,
                           "score": rec.score, "grounding": out.grounding_relation_ids, "book": c.book,
                           "link_type": out.link_type, "evidence_text": r["evidence_text"],
                           "description": c.description, "quote_id": out.quote_id or None,
+                          "theme_key": c.best.theme_key,
                           "basis_isbns": list(dict.fromkeys([c.best.anchor_isbn] + basis))})
         return saved

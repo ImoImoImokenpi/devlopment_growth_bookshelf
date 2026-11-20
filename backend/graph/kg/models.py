@@ -398,6 +398,7 @@ class RecommendationIn(_Model):
     mmr_score: float | None = None      # 選んだときの MMR の値（4.4.2）
     quote_id: str | None = None         # 引用した本人の言葉の文の ID（4.4.3）
     evidence_id: str | None = None      # 内容紹介の文の ID（link_type = content のとき）
+    theme_key: str | None = None        # テーマの網羅（4.4.2）で数えたテーマ
     condition: Condition | None = None  # なければ利用者の condition を写す
     created_at: UtcDatetime | None = None
 

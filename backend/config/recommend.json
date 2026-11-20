@@ -22,6 +22,7 @@
   "flat_range": 0.05,
   "mmr_lambda": 0.7,
   "pick": 3,
+  "theme_coverage": true,
   "max_same_anchor": 2,
   "max_cherished_anchor": 1,
   "llm_retries": 2,

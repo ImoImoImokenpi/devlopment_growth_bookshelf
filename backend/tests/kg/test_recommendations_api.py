@@ -126,6 +126,7 @@ class RecommendationsApiTest(KgTestCase):
         recs = self.post("/recommendations/generate")["recommendations"]
         self.assertEqual([r["isbn"] for r in recs], [nb(i).isbn for i in (1, 2, 5)])
         self.assertTrue(all(r["layout_id"] is None for r in recs))
+        self.assertTrue(all("authors" in r and "publisher" in r and "subjects" in r for r in recs))   # 理由の前に見せる詳細
         self.assertEqual(len(self.rows()), 4)                       # まだ置いていない
         runs = self.runs()
         self.assertEqual([(r["c"], r["shown"]) for r in runs],
@@ -191,6 +192,7 @@ class RecommendationsApiTest(KgTestCase):
         again = self.post(f"/recommendations/generate?session_id={s.id}")
         self.assertTrue(again["reused"])
         self.assertEqual([r["id"] for r in again["recommendations"]], [r["id"] for r in first["recommendations"]])
+        self.assertTrue(all("authors" in r for r in again["recommendations"]))
         self.assertEqual(sum(1 for r in self.runs() if r["c"] == "proposed"), 1)
         # experience の意味づけがない本棚では 0冊（エラーにしない。画面は UI の評価の案内に進む）
         self.repo.upsert_user("U2", "proposed")

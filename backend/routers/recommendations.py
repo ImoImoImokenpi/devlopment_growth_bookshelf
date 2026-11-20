@@ -143,6 +143,22 @@ def _asked_isbns(session_id: str | None) -> set[str] | None:
     return {i for c in _repo().cues(session_id) if c.status in ("asked", "closed", "answered") for i in c.isbns}
 
 
+def _detail(isbn: str) -> dict:
+    """推薦の本の詳細（理由の前に見せる。著者・出版者・出版年・ページ数・件名・シリーズ）。読めなければ空。"""
+    try:
+        d = _repo().get_book_detail(isbn)
+    except Exception as e:  # noqa: BLE001
+        logger.info("推薦の本の詳細を読めませんでした %s: %s", isbn, e)
+        d = None
+    if d is None:
+        return {}
+    return {"authors": [c.name for c in d.creators if c.role == "author"],
+            "contributors": [{"name": c.name, "role": c.role} for c in d.creators if c.role != "author"],
+            "publisher": d.publisher, "pub_date": str(d.pub_date) if d.pub_date else None, "pages": d.pages,
+            "subjects": [x.label for x in d.subjects],
+            "series": ({"title": d.series_title, "ordinal": d.series_ordinal} if d.series_title else None)}
+
+
 def _shown_list(db: Session, participant_id: str, session_id: str) -> list[dict]:
     """その対話のあとに作った、見せる推薦（順位の順）。配置したものは本棚の行 id つき。"""
     rows = {r.recommendation_id: r.id for r in db.query(ShelfLayout).filter(
@@ -150,7 +166,8 @@ def _shown_list(db: Session, participant_id: str, session_id: str) -> list[dict]
         ShelfLayout.recommendation_id.isnot(None))}
     out = []
     for r in _repo().session_recommendations(session_id):
-        out.append({**r, "presented_at": r["presented_at"].isoformat() if r.get("presented_at") else None,
+        out.append({**r, **_detail(r["isbn"]),
+                    "presented_at": r["presented_at"].isoformat() if r.get("presented_at") else None,
                     "layout_id": rows.get(r["id"])})
     return out
 
@@ -217,7 +234,8 @@ async def generate(background_tasks: BackgroundTasks, progress_id: str | None = 
     for r, cover in zip(recs, covers):
         reg = _register(db, r["book"], participant_id, cover)   # 書誌の登録だけ（本棚にはまだ置かない）
         db.commit()
-        out.append({k: v for k, v in r.items() if k != "book"} | {"cover": reg.cover, "layout_id": None})
+        out.append({k: v for k, v in r.items() if k != "book"} | _detail(r["isbn"])
+                   | {"cover": reg.cover, "layout_id": None})
     return {"recommendations": out, "reused": False}
 
 

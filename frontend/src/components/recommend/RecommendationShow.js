@@ -2,8 +2,10 @@
 //   1. 対話パネルのあった右側から、本棚へ種が飛んでいく
 //   2. 本棚の下の札で、本を探す進み具合を 100% まで見せる（/recommendations/generate。recFx の seeking）
 //   3. 1冊ずつ: 起点の本の右隣に配置して育てる（/recommendations/{id}/present）→ 本棚の上のモーダルに、まず
-//      書名・著者・表紙だけを出す（研究者が「読みたいか」を聞く）→「理由を見る」で理由を出す（reason_shown_at を残す）
-//      → 「次の推薦へ」。これを推薦の数（最大3回）くり返す。理由の前と後の反応を分けて聞き取る（第6部 6.3）
+//      書名・著者・表紙だけを出す →「詳細を見る」で出版者・出版年・ページ数・シリーズ・件名・内容紹介を出し、
+//      アンケート（理由を見る前）への回答を促す →「理由を見る」で理由を出し（reason_shown_at を残す）、
+//      アンケート（理由を見たあと）への回答を促す →「次の推薦へ」。これを推薦の数（最大3回）くり返す。
+//      理由の前と後の反応を分けて聞き取る（第6部 6.3）
 //   4. 見せ終えたら（0冊でも）アンケートの案内を出し、「閉じる」で終わる
 import { useContext, useEffect, useRef, useState } from "react";
 import { MyBookshelfContext } from "../../context/MyBookshelfContext";
@@ -18,7 +20,8 @@ const SEED_MS = 1300;
 export default function RecommendationShow({ sessionId, onDone }) {
   const { myBookshelf, fetchBookshelf } = useContext(MyBookshelfContext);
   const { flushLayoutSync, setRecFx, setHighlightIsbns } = useShelfWorkspace();
-  // step: seeking（探し中）/ growing（1冊を育てている）/ card（本を見せている。reasonShown で理由も）/ end / error
+  // step: seeking（探し中）/ growing（1冊を育てている）/ card（本を見せている）/ end / error
+  // card の view: book（書名・著者・表紙）→ detail（詳細とアンケートの案内）→ reason（理由とアンケートの案内）
   const [state, setState] = useState({ step: "seeking", recs: [], index: 0 });
   const [seeds, setSeeds] = useState(true);
   const startedRef = useRef(false);
@@ -37,7 +40,7 @@ export default function RecommendationShow({ sessionId, onDone }) {
     try {
       await showRecommendation(recs[index], { fetchBookshelf, setRecFx, setHighlightIsbns });
       await new Promise(r => setTimeout(r, GROW_MS));
-      setState({ step: "card", recs, index, reasonShown: false });
+      setState({ step: "card", recs, index, view: "book" });
     } catch (err) {
       setState({ step: "error", recs, index, error: err.message });
     }
@@ -63,9 +66,11 @@ export default function RecommendationShow({ sessionId, onDone }) {
     onDone();
   };
 
-  const { step, recs, index, reasonShown } = state;
+  const { step, recs, index, view } = state;
+  const reasonShown = view === "reason";
+  const showDetail = () => setState(st => ({ ...st, view: "detail" }));
   const showReason = async () => {
-    setState(st => ({ ...st, reasonShown: true }));
+    setState(st => ({ ...st, view: "reason" }));
     try { await markReasonShown(recs[index].id); } catch (err) { console.error(err); }
   };
   const rec = recs[index];
@@ -82,10 +87,22 @@ export default function RecommendationShow({ sessionId, onDone }) {
               {rec.authors?.length > 0 && <div style={s.meta}>{rec.authors.filter(Boolean).join("、")}</div>}
             </div>
           </div>
-          {!reasonShown && (
+          {view === "book" && (
             <div style={s.actions}>
-              <button style={s.primary} onClick={showReason}>理由を見る</button>
+              <button style={s.primary} onClick={showDetail}>詳細を見る</button>
             </div>
+          )}
+          {view !== "book" && <BookDetail rec={rec} />}
+          {view === "detail" && (
+            <>
+              <div style={s.survey}>
+                アンケート（<b>理由を見る前</b>）に、この本について回答してください。<br />
+                回答が終わったら「理由を見る」を押してください。
+              </div>
+              <div style={s.actions}>
+                <button style={s.primary} onClick={showReason}>回答したので、理由を見る</button>
+              </div>
+            </>
           )}
           {reasonShown && (
             <>
@@ -106,6 +123,12 @@ export default function RecommendationShow({ sessionId, onDone }) {
             <a style={s.research} href={`/research/recommendations?rec=${rec.id}`} target="_blank" rel="noopener noreferrer">
               この推薦のロジックを見る（研究者用）↗
             </a>
+          )}
+          {reasonShown && (
+            <div style={s.survey}>
+              理由を読んだうえで、アンケート（<b>理由を見たあと</b>）に回答してください。<br />
+              回答が終わったら「{index + 1 < recs.length ? "次の推薦へ" : "おすすめを終える"}」を押してください。
+            </div>
           )}
           {reasonShown && (
             <div style={s.actions}>
@@ -129,6 +152,36 @@ export default function RecommendationShow({ sessionId, onDone }) {
     </>
   );
 }
+
+// 理由の前に見せる本の詳細（書誌と内容紹介。どれもなければ出さない）
+function BookDetail({ rec }) {
+  const year = (rec.pub_date || "").slice(0, 4);
+  const others = (rec.contributors || []).map(c => `${c.name}（${ROLE[c.role] || c.role}）`);
+  const rows = [
+    ["出版者", rec.publisher],
+    ["出版年", year && `${year}年`],
+    ["ページ数", rec.pages && `${rec.pages}ページ`],
+    ["シリーズ", rec.series && `${rec.series.title}${rec.series.ordinal ? `（${rec.series.ordinal}）` : ""}`],
+    ["訳者など", others.length > 0 && others.join("、")],
+    ["件名", rec.subjects?.length > 0 && rec.subjects.join("、")],
+  ].filter(([, v]) => v);
+  return (
+    <>
+      <div style={s.head}>詳細</div>
+      {rows.length > 0 && (
+        <dl style={s.dl}>
+          {rows.map(([k, v]) => (
+            <div key={k} style={s.dlRow}><dt style={s.dt}>{k}</dt><dd style={s.dd}>{v}</dd></div>
+          ))}
+        </dl>
+      )}
+      <div style={s.head}>内容紹介</div>
+      <div style={s.description}>{rec.description || "内容紹介はありません。"}</div>
+    </>
+  );
+}
+
+const ROLE = { translator: "訳", editor: "編", illustrator: "絵", supervisor: "監修" };
 
 function Modal({ children }) {
   return (
@@ -171,6 +224,7 @@ const s = {
   },
   card: {
     position: "relative", width: "min(440px, 100%)", boxSizing: "border-box", padding: "22px 22px 18px",
+    maxHeight: "calc(100vh - 32px)", overflowY: "auto",
     borderRadius: 16, background: "#fffdf7", boxShadow: "0 18px 40px rgba(60,40,10,0.25)", color: "#2a1f0e",
   },
   label: { fontSize: 11.5, fontWeight: 700, color: "#7a9a5a", marginBottom: 6 },
@@ -186,6 +240,18 @@ const s = {
     color: "#5a4a32", background: "#faf6ea",
   },
   meta: { fontSize: 12, color: "#8a7a5a", marginTop: 10, lineHeight: 1.6 },
+  dl: { margin: "4px 0 0", fontSize: 12.5, lineHeight: 1.6 },
+  dlRow: { display: "flex", gap: 10 },
+  dt: { flex: "0 0 64px", color: "#8a7a5a" },
+  dd: { margin: 0, flex: 1 },
+  description: {
+    fontSize: 13, lineHeight: 1.7, marginTop: 4, padding: "8px 12px", borderRadius: 10, background: "#faf6ea",
+    maxHeight: 180, overflowY: "auto", whiteSpace: "pre-wrap",
+  },
+  survey: {
+    fontSize: 13, lineHeight: 1.7, marginTop: 14, padding: "10px 12px", borderRadius: 10,
+    background: "#eef4e6", border: "1px solid #b9cf9c", color: "#3d5a24",
+  },
   error: { fontSize: 12, color: "#b3261e", marginTop: 8 },
   research: { display: "inline-block", marginTop: 10, fontSize: 11.5, color: "#8a7a5a" },
   actions: { display: "flex", justifyContent: "flex-end", marginTop: 16 },

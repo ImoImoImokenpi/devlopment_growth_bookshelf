@@ -412,6 +412,30 @@ def _pmap(fn, items: list, workers: int) -> list:
         return list(ex.map(fn, items))
 
 
+def _series_norm(name: str | None) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", name or "")).lower()
+
+
+def later_volume(bk: BookIn, owned_series: list[dict], owned_titles: list[str]) -> bool:
+    """2巻目以降（下巻・中巻・2巻…）で、同じシリーズのそれより前の巻を持っていない本か。
+    続きの巻を先に勧めないため。巻は NDL の巻、なければ書名から（上・中・下は 1・2・3）。"""
+    from graph.main_kg.book_features import series_name, volume_number
+    n = (bk.series.ordinal if bk.series else None) or volume_number(bk.title)
+    if not n or n <= 1:
+        return False
+    names = {x for x in (bk.series.key if bk.series else None,
+                         _series_norm(bk.series.title) if bk.series else None,
+                         _series_norm(series_name(bk.title))) if x}
+    for s in owned_series or []:
+        if (s.get("id") in names or _series_norm(s.get("title")) in names) and 0 < (s.get("ordinal") or 0) < n:
+            return False
+    for t in owned_titles or []:
+        k = _series_norm(series_name(t))
+        if k and k in names and 0 < (volume_number(t) or 0) < n:
+            return False
+    return True
+
+
 class RecommendError(RuntimeError):
     """推薦を作れなかった（起点がない・候補がない）。message は画面に出せる文。"""
 
@@ -441,7 +465,7 @@ class _RealSearch:
 class Recommender:
     def __init__(self, repo, llm, searcher=None, settings: RecommendSettings | None = None,
                  now: Callable[[], datetime] | None = None, cache: CandidateCache | None = None,
-                 describer=None, embedder=None):
+                 describer=None, embedder=None, cover=None):
         """searcher(label, value, limit) は BookIn の一覧を返す（total(label, value) があれば NDL の総件数も読む）。
         searcher を省くと本物の NDL・内容紹介・埋め込みを使う。渡したとき（テスト）は、describer を渡さなければ内容紹介なし。"""
         real = searcher is None
@@ -460,6 +484,8 @@ class Recommender:
         self.describer = describer
         self._embedder = embedder
         self._real = real
+        # cover(isbn) → 表紙の URL か None。渡したときは、表紙を取れない本を推薦しない（次の本に入れ替える）
+        self.cover = cover
         self.df: dict[tuple[str, str], int] = {}
 
     @property
@@ -684,8 +710,9 @@ class Recommender:
         owned, rejected, pending = set(ex["owned"]), set(ex["rejected"]), set(ex["pending"])
         owned_titles = {_title_key(t) for t in ex["owned_titles"] if t}
         rejected_paths = set(ex.get("rejected_paths") or [])
-        dropped = {"owned": 0, "rejected": 0, "pending": 0, "same_title_as_owned": 0, "lacks_node": 0,
-                   "author_cap": 0, "over_keep": 0}
+        dropped = {"owned": 0, "rejected": 0, "pending": 0, "same_title_as_owned": 0, "later_volume": 0,
+                   "lacks_node": 0, "author_cap": 0, "over_keep": 0}
+        owned_series, owned_title_list = ex.get("owned_series") or [], [t for t in ex["owned_titles"] if t]
         found: dict[str, Candidate] = {}
         per_author: dict[str, int] = {}
         self.df = {}
@@ -695,7 +722,8 @@ class Recommender:
         def excluded(bk) -> str | None:
             return ("owned" if bk.isbn in owned else "rejected" if bk.isbn in rejected
                     else "pending" if bk.isbn in pending
-                    else "same_title_as_owned" if _title_key(bk.title) in owned_titles else None)
+                    else "same_title_as_owned" if _title_key(bk.title) in owned_titles
+                    else "later_volume" if later_volume(bk, owned_series, owned_title_list) else None)
 
         def add(bk: BookIn, sps: list[SeedPath], label: str, key: str, last_rel: str) -> bool:
             is_new = bk.isbn not in found
@@ -1201,8 +1229,8 @@ class Recommender:
                 return Problem("bibliographic_without_bib_relation", "書誌のつながりの根拠（書誌の関係）がありません")
         if "{quote}" in assembled or "{evidence}" in assembled:
             return Problem("quote_id_invalid", "原文に置き換えられない位置の印があります")
-        if not assembled or len(assembled) > s.reason_max_chars:
-            return Problem("reason_too_long", f"理由が空か、{s.reason_max_chars}字を超えています（{len(assembled)}字）")
+        if not assembled:
+            return Problem("reason_empty", "理由が空です")
         if any(w in assembled for w in PUSHY):
             return Problem("pushy", "売り込みの言葉を使っています")
         core = _title_core(anchor_title)
@@ -1400,18 +1428,37 @@ class Recommender:
                 result, problems = self.write_reason(user_id, c, cands, info, words, condition, anchors, rr)
                 return result, problems, rr
 
+            covers: dict[str, str | None] = {}
+
+            def has_cover(c) -> bool:
+                if self.cover is None:
+                    return True
+                if c.isbn not in covers:
+                    try:
+                        covers[c.isbn] = self.cover(c.isbn)
+                    except Exception as e:  # noqa: BLE001
+                        logger.info("表紙を取れませんでした %s: %s", c.isbn, e)
+                        covers[c.isbn] = None
+                return bool(covers[c.isbn])
+
+            # 表紙は MMR の順の上のほうから同時に確かめておく（表紙を取れない本は推薦しない）
+            if self.cover is not None:
+                _pmap(has_cover, order[:s.pick + s.max_replacements], max(s.parallel_llm, 1))
             # 全部通ったときに選ばれる本（理由は本ごとに独立）を先に同時に書かせる。落ちた本の入れ替えは下で順に
             first: list[Candidate] = []
             for c in order:
                 if len(first) >= s.pick:
                     break
-                if not self._blocked(c, first):
+                if not self._blocked(c, first) and has_cover(c):
                     first.append(c)
             ready = dict(zip((c.isbn for c in first), _pmap(reason, first, s.parallel_llm)))                 if s.parallel_llm > 1 else {}
             for c in order:
                 if len(chosen) >= s.pick:
                     break
                 if self._blocked(c, [x for x, _ in chosen]):
+                    continue
+                if not has_cover(c):
+                    rounds.append({"isbn": c.isbn, "result": "no_cover"})
                     continue
                 result, problems, rr = ready.get(c.isbn) or reason(c)
                 rounds += rr
@@ -1426,6 +1473,8 @@ class Recommender:
             lap("reason")
             self._progress(progress, 92, 96, "本棚に置く準備をしています")
             saved = self._save(user_id, condition, chosen, shown=shown, batch_id=batch_id)
+            for r in saved:
+                r["cover"] = covers.get(r["isbn"])
             trace["chosen"] = [{k: v for k, v in r.items() if k != "book"} for r in saved]
             if not saved:
                 status = "none_valid"

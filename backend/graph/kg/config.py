@@ -123,7 +123,7 @@ class RecommendSettings:
     # 理由（4.4.3〜4.4.5）
     llm_retries: int = 2               # 理由1つを書き直させる回数
     max_replacements: int = 5          # 理由が落ちた本を MMR の順で入れ替える冊数の上限
-    reason_max_chars: int = 80         # 引用・内容紹介の文を入れて組み立てたあとの字数
+    reason_max_chars: int = 80         # 組み立てたあとの字数の目安（プロンプトで頼むだけ。超えても捨てない）
     min_quote_chars: int = 6
     quote_max_chars: int = 40          # 引用の候補にする本人の言葉の単位の最大字数（長い文は読点で区切る）
     # そのほか

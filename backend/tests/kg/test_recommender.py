@@ -4,8 +4,9 @@ import json
 from dataclasses import replace
 
 from graph.kg.config import RecommendSettings
-from graph.kg.models import AuthorIn, BookIn, MeaningIn, PersonIn, SubjectIn, ThemeIn
-from graph.kg.recommender import Candidate, CandidatePath, Recommender, RecommendError, bib_rel_id, split_units
+from graph.kg.models import AuthorIn, BookIn, MeaningIn, PersonIn, SeriesIn, SubjectIn, ThemeIn
+from graph.kg.recommender import (Candidate, CandidatePath, Recommender, RecommendError, bib_rel_id, later_volume,
+                                   split_units)
 from utils.llm_modes import MockClient
 
 from .base import USER, KgTestCase, at, book, isbn, person
@@ -19,7 +20,7 @@ NOW = at(60)
 
 def nb(n: int, title: str | None = None, authors=(), subjects=(), ndc=None, pub=None) -> BookIn:
     """NDL から見つかる本（まだ知識グラフにない）。"""
-    return BookIn(isbn=f"9784000000{n:03d}", title=title or f"候補{n}",
+    return BookIn(isbn=f"9784000000{n:03d}", title=title or f"候補{n}号",
                   authors=[AuthorIn(person=p, order=i) for i, p in enumerate(authors)],
                   subjects=list(subjects), ndc={"code": ndc} if ndc else None, pub_date=pub)
 
@@ -155,7 +156,7 @@ class CandidateGenerationTest(RecommenderTestBase):
         """観点 → 検索語 → 候補（書名・件名に語がそのまま含まれる本だけ）。1つの観点からは per_facet_k 冊まで。"""
         m = self.evoc(4)
         f = self.facet(m, terms=("転職",))
-        books = [nb(10 + i, title=f"転職の話{i}", authors=[person(f"作家{i}", f"x{i}")], pub=str(2000 + i))
+        books = [nb(10 + i, title=f"転職の話その{i}号", authors=[person(f"作家{i}", f"x{i}")], pub=str(2000 + i))
                  for i in range(12)] + [nb(40, title="ある朝", authors=[person("作家Z", "z")])]
         search = FakeSearch({("Title", "転職"): books})
         trace: dict = {}
@@ -191,7 +192,7 @@ class CandidateGenerationTest(RecommenderTestBase):
         search = FakeSearch({("Person", "作家A"): [
             BookIn(isbn=isbn(4), title="本4", authors=[AuthorIn(person=A, order=0)]),
             nb(6, title="本1 : 新装版", authors=[A]), nb(9, authors=[C]),
-            nb(10, authors=[A]), nb(11, title="候補10", authors=[A]), nb(12, authors=[A]), nb(13, authors=[A])]})
+            nb(10, authors=[A]), nb(11, title="候補10号", authors=[A]), nb(12, authors=[A]), nb(13, authors=[A])]})
         trace: dict = {}
         cands = self.rec(search, settings=replace(SETTINGS, max_per_author=3)).generate_candidates(USER, trace=trace)
         self.assertEqual([c.isbn for c in cands], [nb(10).isbn, nb(12).isbn])   # 同じ書名の候補11は1冊にまとまる
@@ -254,6 +255,25 @@ class ScoringTest(RecommenderTestBase):
         self.assertNotIn("fit", got[nb(2).isbn].normalized)               # 欠損
         self.assertIsNone(got[nb(2).isbn].terms["fit"])
         self.assertAlmostEqual(got[nb(2).isbn].relevance, 0.5)             # 2項の平均
+
+
+class LaterVolumeTest(RecommenderTestBase):
+    def test_later_volume_needs_an_earlier_one(self):
+        lower = BookIn(isbn="9784000000901", title="風の谷 下")
+        self.assertTrue(later_volume(lower, [], []))                         # 上巻を持っていない
+        self.assertFalse(later_volume(lower, [], ["風の谷 上"]))              # 上巻を持っている
+        self.assertFalse(later_volume(BookIn(isbn="9784000000902", title="風の谷 上"), [], []))
+        v3 = BookIn(isbn="9784000000903", title="旅の記録", series=SeriesIn(title="旅の記録", ordinal=3))
+        self.assertTrue(later_volume(v3, [{"id": "title:別", "title": "別", "ordinal": 1}], []))
+        self.assertFalse(later_volume(v3, [{"id": v3.series.key, "title": "旅の記録", "ordinal": 1}], []))
+        self.assertFalse(later_volume(BookIn(isbn="9784000000904", title="単発の本"), [], []))
+
+    def test_later_volume_is_not_recommended(self):
+        self.evoc(1)
+        lower = nb(1, title="職業の話 下", authors=[person("作家X", "ax")], subjects=[WORK])
+        upper = nb(2, title="職業の話 上", authors=[person("作家Y", "ay")], subjects=[WORK])
+        found = self.rec(FakeSearch({("Subject", "職業"): [lower, upper]})).generate_candidates(USER)
+        self.assertEqual([c.isbn for c in found], [upper.isbn])
 
 
 class SelectionTest(RecommenderTestBase):
@@ -329,8 +349,6 @@ class ReasonTest(RecommenderTestBase):
             (lambda p, n: {**good_reason(p), "grounding_relation_ids": ["ないID"]}, "relation_not_in_subgraph"),
             (lambda p, n: {**good_reason(p), "link_type": "content",
                            "reason": "『本1』について{quote}と。{evidence}"}, "content_not_judged"),
-            (lambda p, n: {**good_reason(p), "reason": "『本1』について{quote}と話していました。" + "あ" * 60},
-             "reason_too_long"),
         ]
         for reason, check in cases:
             with self.subTest(check=check):
@@ -342,7 +360,7 @@ class ReasonTest(RecommenderTestBase):
 
     def test_failed_book_is_replaced_in_mmr_order(self):
         def reason(p, n):
-            return {**good_reason(p), "quote_id": "x"} if p["book"]["title"] == "候補1" else good_reason(p)
+            return {**good_reason(p), "quote_id": "x"} if p["book"]["title"] == "候補1号" else good_reason(p)
         got, _ = self.run_rec(reason)
         run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
         order = run["mmr_order"]
@@ -353,7 +371,7 @@ class ReasonTest(RecommenderTestBase):
     def test_parallel_gives_same_result(self):
         """NDL の検索・理由を同時に動かしても、順番に動かしたときと同じ本・同じ理由・同じ記録の順になる。"""
         def reason(p, n):
-            return {**good_reason(p), "quote_id": "x"} if p["book"]["title"] == "候補1" else good_reason(p)
+            return {**good_reason(p), "quote_id": "x"} if p["book"]["title"] == "候補1号" else good_reason(p)
 
         def rounds():
             runs = self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t ORDER BY x.at DESC, x.id")
@@ -366,6 +384,22 @@ class ReasonTest(RecommenderTestBase):
         self.assertEqual([(g["isbn"], g["reason_text"]) for g in seq], [(g["isbn"], g["reason_text"]) for g in par])
         self.assertEqual(seq_rounds, rounds())
         self.assertIn("timings", json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"]))
+
+    def test_long_reason_is_kept(self):
+        """組み立てた理由が80字を超えても捨てない（字数はプロンプトで頼むだけ）。"""
+        got, _ = self.run_rec(lambda p, n: {**good_reason(p), "reason": "『本1』について{quote}と話していました。" + "あ" * 60})
+        self.assertEqual(len(got), 2)
+        self.assertGreater(len(got[0]["reason_text"]), 80)
+
+    def test_book_without_cover_is_replaced(self):
+        """表紙を取れない本は推薦せず、MMR の順で次の本にする。"""
+        r = self.rec(self.search, SchemaLLM(lambda c: NOT_FIT, good_reason))
+        r.cover = lambda i: None if i == nb(1).isbn else f"https://example/{i}.jpg"
+        got = r.recommend(USER)
+        self.assertEqual([g["isbn"] for g in got], [nb(2).isbn])   # 起点が1冊なので MMR の順は2冊まで
+        self.assertEqual(got[0]["cover"], f"https://example/{nb(2).isbn}.jpg")
+        run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
+        self.assertIn({"isbn": nb(1).isbn, "result": "no_cover"}, run["rounds"])
 
     def test_bibliographic_candidate_with_negative_judgment_cannot_use_content(self):
         """書誌の道の候補は照合で落ちないが、判定が「なし」なら content の理由は検証で落ちる。"""

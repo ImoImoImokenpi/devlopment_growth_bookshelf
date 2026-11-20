@@ -46,8 +46,19 @@ def get_recommender():
         from graph.kg.recommender import Recommender
         from graph.kg.sync import get_repository
         from utils.llm_provider import get_llm_client
-        _recommender = Recommender(get_repository(), get_llm_client())
+        _recommender = Recommender(get_repository(), get_llm_client(), cover=_cover_from_thread)
     return _recommender
+
+
+def _cover_from_thread(isbn: str) -> str | None:
+    """推薦（run_in_threadpool・BackgroundTasks のスレッドで動く）から表紙を確かめる。アプリのイベントループで
+    fetch_cover を動かす。ループの外（スクリプトなど）では確かめず、表紙ありとして扱う（"unchecked"）。"""
+    from anyio import from_thread
+    from routers.search import fetch_cover
+    try:
+        return from_thread.run(fetch_cover, isbn)
+    except RuntimeError:
+        return "unchecked"
 
 
 def _repo():
@@ -189,6 +200,9 @@ async def generate(background_tasks: BackgroundTasks, progress_id: str | None = 
 
     recs = await run_in_threadpool(_call, make_proposed)
     background_tasks.add_task(make_hidden_conditions, participant_id, batch_id, session_id, seed_isbns)
+    async def _done(v):
+        return v
+
     async def cover_of(isbn):
         try:
             return await fetch_cover(isbn)
@@ -196,7 +210,9 @@ async def generate(background_tasks: BackgroundTasks, progress_id: str | None = 
             logger.info("表紙を取れませんでした %s: %s", isbn, e)
             return None
 
-    covers = await asyncio.gather(*(cover_of(r["isbn"]) for r in recs))   # 表紙は同時に取る
+    # 表紙は推薦のときに確かめてある（取れない本は推薦しない）。確かめていないものだけ同時に取る
+    covers = await asyncio.gather(*(cover_of(r["isbn"]) if r.get("cover") in (None, "unchecked")
+                                    else _done(r["cover"]) for r in recs))
     out = []
     for r, cover in zip(recs, covers):
         reg = _register(db, r["book"], participant_id, cover)   # 書誌の登録だけ（本棚にはまだ置かない）

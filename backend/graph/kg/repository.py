@@ -1326,7 +1326,7 @@ class KnowledgeGraphRepository:
         )
 
     def recommend_exclusions(self, user_id: str, ignore_batch: str | None = None) -> dict:
-        """推薦から除く本: 所持したことのある本（ISBN と書名）・「いらない」と答えた本・仮置き中の本。
+        """推薦から除く本: 所持したことのある本（ISBN と書名。シリーズと巻は owned_series）・「いらない」と答えた本・仮置き中の本。
         あわせて利用者の実験条件（condition）、今 read の所持中の本（read。推薦の起点にできる本）、
         「いらない」と答えた推薦の経路（rejected_paths。"起点のISBN|経由ノード"。得点を下げるのに使う）を返す。
         ignore_batch: 同じ時点の4条件（4.7）を同じ除外の決まりで作るため、その batch の推薦は除外に使わない。実験開始（start_experiment）より前に手放した本・
@@ -1342,6 +1342,9 @@ class KnowledgeGraphRepository:
                    COLLECT { MATCH (u)-[o:OWNS]->(b:Book)
                              WHERE o.removed_at IS NULL OR start IS NULL OR o.removed_at >= start
                              RETURN DISTINCT b.title } AS owned_titles,
+                   COLLECT { MATCH (u)-[o:OWNS]->(b:Book)-[r:PART_OF_SERIES]->(s:Series)
+                             WHERE o.removed_at IS NULL OR start IS NULL OR o.removed_at >= start
+                             RETURN DISTINCT {id: s.id, title: s.title, ordinal: r.ordinal} } AS owned_series,
                    COLLECT { MATCH (u)<-[:FOR_USER]-(r:Recommendation)-[:RECOMMENDS]->(b:Book)
                              WHERE r.response = 'rejected' AND (start IS NULL OR r.created_at >= start)
                              RETURN DISTINCT b.isbn } AS rejected,

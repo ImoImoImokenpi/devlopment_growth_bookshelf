@@ -1,10 +1,10 @@
 // 対話のあとの推薦（docs/育つ本棚_実装定義_改訂.md 第4部 4.5・4.7）。対話パネルを閉じたあと、本棚の上で見せる。
 //   1. 対話パネルのあった右側から、本棚へ種が飛んでいく
 //   2. 本棚の下の札で、本を探す進み具合を 100% まで見せる（/recommendations/generate。recFx の seeking）
-//   3. 1冊ずつ: 起点の本の右隣に配置して育てる（/recommendations/{id}/present）→ 本棚の上のモーダルに、まず
-//      書名・著者・表紙だけを出す →「詳細を見る」で出版者・出版年・ページ数・シリーズ・件名・内容紹介を出し、
-//      アンケート（理由を見る前）への回答を促す →「理由を見る」で理由を出し（reason_shown_at を残す）、
-//      アンケート（理由を見たあと）への回答を促す →「次の推薦へ」。これを推薦の数（最大3回）くり返す。
+//   3. 1冊ずつ: 起点の本の右隣に配置し、推薦のもとになった本からツタが伸びて本が育つ（/recommendations/{id}/present）
+//      → 育ち終えたら本の詳細のモーダル（表紙・書名・著者・出版者・出版年・ページ数・シリーズ・件名・内容紹介）を出し、
+//      アンケート（理由を見る前）への回答を促す →「理由を見る」で同じモーダルに理由を出し（reason_shown_at を残す）、
+//      アンケート（理由を見たあと）への回答を促す →「閉じる」で次のツタが伸びる。これを推薦の数（最大3回）くり返す。
 //      理由の前と後の反応を分けて聞き取る（第6部 6.3）
 //   4. 見せ終えたら（0冊でも）アンケートの案内を出し、「閉じる」で終わる
 import { useContext, useEffect, useRef, useState } from "react";
@@ -21,10 +21,11 @@ export default function RecommendationShow({ sessionId, onDone }) {
   const { myBookshelf, fetchBookshelf } = useContext(MyBookshelfContext);
   const { flushLayoutSync, setRecFx, setHighlightIsbns } = useShelfWorkspace();
   // step: seeking（探し中）/ growing（1冊を育てている）/ card（本を見せている）/ end / error
-  // card の view: book（書名・著者・表紙）→ detail（詳細とアンケートの案内）→ reason（理由とアンケートの案内）
+  // card の view: detail（本の詳細とアンケートの案内）→ reason（理由とアンケートの案内）
   const [state, setState] = useState({ step: "seeking", recs: [], index: 0 });
   const [seeds, setSeeds] = useState(true);
   const startedRef = useRef(false);
+  const reasonRef = useRef(null);
 
   const titleOf = (isbn) => {
     for (const sh of myBookshelf?.shelves || []) {
@@ -40,7 +41,7 @@ export default function RecommendationShow({ sessionId, onDone }) {
     try {
       await showRecommendation(recs[index], { fetchBookshelf, setRecFx, setHighlightIsbns });
       await new Promise(r => setTimeout(r, GROW_MS));
-      setState({ step: "card", recs, index, view: "book" });
+      setState({ step: "card", recs, index, view: "detail" });
     } catch (err) {
       setState({ step: "error", recs, index, error: err.message });
     }
@@ -68,7 +69,10 @@ export default function RecommendationShow({ sessionId, onDone }) {
 
   const { step, recs, index, view } = state;
   const reasonShown = view === "reason";
-  const showDetail = () => setState(st => ({ ...st, view: "detail" }));
+  // 理由は詳細の下に出るので、出したらそこまでスクロールする
+  useEffect(() => {
+    if (reasonShown) reasonRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+  }, [reasonShown, index]);
   const showReason = async () => {
     setState(st => ({ ...st, view: "reason" }));
     try { await markReasonShown(recs[index].id); } catch (err) { console.error(err); }
@@ -87,12 +91,7 @@ export default function RecommendationShow({ sessionId, onDone }) {
               {rec.authors?.length > 0 && <div style={s.meta}>{rec.authors.filter(Boolean).join("、")}</div>}
             </div>
           </div>
-          {view === "book" && (
-            <div style={s.actions}>
-              <button style={s.primary} onClick={showDetail}>詳細を見る</button>
-            </div>
-          )}
-          {view !== "book" && <BookDetail rec={rec} />}
+          <BookDetail rec={rec} />
           {view === "detail" && (
             <>
               <div style={s.survey}>
@@ -106,7 +105,7 @@ export default function RecommendationShow({ sessionId, onDone }) {
           )}
           {reasonShown && (
             <>
-              <div style={s.head}>理由</div>
+              <div style={s.head} ref={reasonRef}>理由</div>
               <div style={s.reason}>{rec.reason_text}</div>
               {rec.link_type === "content" && rec.evidence_text && (
                 <>
@@ -127,13 +126,13 @@ export default function RecommendationShow({ sessionId, onDone }) {
           {reasonShown && (
             <div style={s.survey}>
               理由を読んだうえで、アンケート（<b>理由を見たあと</b>）に回答してください。<br />
-              回答が終わったら「{index + 1 < recs.length ? "次の推薦へ" : "おすすめを終える"}」を押してください。
+              回答が終わったら「閉じる」を押してください。
             </div>
           )}
           {reasonShown && (
             <div style={s.actions}>
               <button style={s.primary} onClick={() => present(recs, index + 1)}>
-                {index + 1 < recs.length ? "次の推薦へ" : "おすすめを終える"}
+                閉じる
               </button>
             </div>
           )}

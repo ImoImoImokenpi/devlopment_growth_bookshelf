@@ -123,12 +123,14 @@ class DialogueApiTest(KgTestCase):
         self.assertEqual((first["type"], first["progress"]), ("question", {"asked": 1, "total": 2, "answered_books": 0, "total_books": 8}))
         self.assertEqual(first["focus_isbns"], [isbn(n) for n in (1, 2, 3, 4)])
 
-        # 1つ目のまとまり: 2往復で閉じる
+        self.assertEqual(first["message"], "『本1』『本2』『本3』『本4』と並んでいますね。この並びについて教えてください。")
+        # 1つ目のきっかけ: 2往復で閉じる。並べ方そのものの答え（同じ作家）は arrangement として取り出す
         step = self.post(f"/dialogue/{sid}/message", {"text": "好きな作家の本を並べています"})
         self.assertFalse(step["cluster_done"])
         step = self.post(f"/dialogue/{sid}/message", {"text": "就職した年に続けて読みました"})
         nxt, cards = self.review_and_next(sid, step)
-        self.assertTrue(cards)                                         # まとまりの発話と本から取り出した
+        self.assertTrue(cards)                                         # きっかけの発話と本から取り出した
+        self.assertIn(("arrangement", "author"), [(c["kind"], c["reason_type"]) for c in cards])
         self.assertTrue(all(set(b["isbn"] for b in c["books"]) <= {isbn(n) for n in (1, 2, 3, 4)} for c in cards))
         self.assertEqual((nxt["type"], nxt["focus_isbns"]), ("question", [isbn(n) for n in (5, 6, 7, 8)]))
         self.assertEqual((nxt["progress"]["asked"], nxt["progress"]["total"]), (2, 2))
@@ -136,19 +138,24 @@ class DialogueApiTest(KgTestCase):
         # 2つ目のまとまり: 「特に意味はない」で次へ
         step = self.post(f"/dialogue/{sid}/message", {"text": "特に意味はないです"})
         cherish, _ = self.review_and_next(sid, step)
-        # 答えの出ていない本があれば、その本をもう1回聞く（1回まで）。そのあと第2段階
-        if cherish["type"] == "question":
-            self.assertLess(cherish["progress"]["answered_books"], 8)
-            step = self.post(f"/dialogue/{sid}/message", {"text": "特に意味はないです"})
-            cherish, _ = self.review_and_next(sid, step)
         self.assertEqual(cherish["type"], "cherish")
         self.assertEqual([c["isbn"] for c in cherish["candidates"]][:1], [isbn(1)])
 
         # 書かずに終えることはできない
         self.post(f"/dialogue/{sid}/cherish", {"items": [{"isbn": isbn(1), "text": " "}]}, status=409)
-        done = self.post(f"/dialogue/{sid}/cherish", {"items": [
+        review = self.post(f"/dialogue/{sid}/cherish", {"items": [
             {"isbn": isbn(1), "text": "転職を考えていたときの支えだった本"},
             {"isbn": isbn(6), "text": "祖父にもらった本"}]})
+        self.assertEqual(review["type"], "cherish_review")
+        by = {c["books"][0]["isbn"]: c for c in review["meanings"]}
+        self.assertEqual((by[isbn(1)]["reason"], by[isbn(1)]["quote"], by[isbn(1)]["status"]),
+                         ("転職を考えていたときの支えだった本",) * 2 + ("proposed",))
+        # ラベルを1回だけ確かめる: 1冊は「合っている」、もう1冊は「直す」
+        self.post(f"/meanings/{by[isbn(1)]['meaning_id']}/confirm", {"checks": {isbn(1): True}})
+        fixed = self.post(f"/meanings/{by[isbn(6)]['meaning_id']}/relabel", {"label": "祖父の思い出"})
+        self.assertEqual((fixed["meaning"]["label"], fixed["meaning"]["status"], fixed["meaning"]["reason"]),
+                         ("祖父の思い出", "confirmed", "祖父にもらった本"))
+        done = self.post(f"/dialogue/{sid}/next")
         self.assertEqual(done["type"], "done")
         self.post(f"/dialogue/{sid}/end")
         rows = self.q("MATCH (:User {id: $u})-[c:CHERISHES]->(b) RETURN b.isbn AS i ORDER BY i", u=USER)
@@ -159,9 +166,12 @@ class DialogueApiTest(KgTestCase):
         self.assertTrue(recs)
         for k, r in enumerate(recs, start=1):
             placed = self.post(f"/recommendations/{r['id']}/present")
+            self.post(f"/recommendations/{r['id']}/reason_shown")    # 本 → 理由の順に見せる（4.5）
             self.assertTrue(placed["layout_id"])
-            got = self.q("MATCH (x:Recommendation {id: $id}) RETURN x.display_order AS o", id=r["id"])[0]["o"]
-            self.assertEqual(got, k)
+            got = self.q("MATCH (x:Recommendation {id: $id}) RETURN x.display_order AS o, x.reason_shown_at AS t",
+                         id=r["id"])[0]
+            self.assertEqual(got["o"], k)
+            self.assertIsNotNone(got["t"])
         # 同じ対話でもう一度呼んでも作り直さない（画面の二重の呼び出しに備える）
         again = self.post(f"/recommendations/generate?session_id={sid}")
         self.assertTrue(again["reused"])

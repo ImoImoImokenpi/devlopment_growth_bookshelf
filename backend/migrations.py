@@ -173,6 +173,8 @@ def run_migrations(engine) -> None:
     with engine.begin() as conn:
         # --- 既存の単発マイグレーション（旧 main.py から移設） ---
         _add_column_if_missing(conn, "registered_books", "spine_color", "VARCHAR")
+        # 表紙の平均色（問いのきっかけの「デザインとしての並び」。graph/kg/cover_color.py）
+        _add_column_if_missing(conn, "registered_books", "cover_lab", "VARCHAR")
         _add_column_if_missing(conn, "shelfdesign", "last_forced_concept_count", "INTEGER DEFAULT 0")
         _add_column_if_missing(conn, "shelfdesign", "grid_cols", "INTEGER")
         # 試し用の本棚（評価の書き出しから外す）

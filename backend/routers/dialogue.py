@@ -712,11 +712,24 @@ def _flow(participant_id: str):
         _neo4j_guard(store.add_turn, participant_id, session_id, utterance_id, role, text)
 
     def meaning_writer(user_id, isbn, text, utterance_id, session_id=None):
-        # 書いた思い入れを確定の意味づけにし、確かめた直後の処理（テーマの統合など）も通す
+        # 書いた思い入れを確認待ちの意味づけにし（理由・引用は書いた文のまま、ラベルだけ LLM）、確認のカードを返す
         from routers.meanings import get_service
         return get_service().add_written_meaning(user_id, isbn, text, utterance_id, session_id=session_id)
 
-    return DialogueFlow(get_repository(), get_llm_client(), on_utterance=on_utterance, meaning_writer=meaning_writer)
+    def colors(isbns):
+        # 表紙の平均色（SQLite の registered_books.cover_lab）。デザインとしての並びに使う
+        from database import SessionLocal
+        from graph.kg.cover_color import parse_lab
+        from models import RegisteredBook
+        db = SessionLocal()
+        try:
+            rows = db.query(RegisteredBook.isbn, RegisteredBook.cover_lab).filter(RegisteredBook.isbn.in_(isbns)).all()
+        finally:
+            db.close()
+        return {i: lab for i, t in rows if (lab := parse_lab(t))}
+
+    return DialogueFlow(get_repository(), get_llm_client(), on_utterance=on_utterance, meaning_writer=meaning_writer,
+                        colors=colors)
 
 
 def _run(fn, *args, **kwargs):

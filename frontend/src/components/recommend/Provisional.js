@@ -27,6 +27,11 @@ export function presentRecommendation(id) {
   return post(`/recommendations/${id}/present`);
 }
 
+// カードの「理由を見る」を押した時刻を残す（4.5。本 → 理由の順に見せる）
+export function markReasonShown(id) {
+  return post(`/recommendations/${id}/reason_shown`);
+}
+
 // ── 推薦の演出（本棚 GridShelfView が recFx を描く） ──
 //   探し中: 本棚の下に「本を探し中」の札（％）を出し、根拠の本をうっすら緑に光らせる
 //   見せる: 1冊ずつ、根拠の本からツタを伸ばして新しい本を育てる

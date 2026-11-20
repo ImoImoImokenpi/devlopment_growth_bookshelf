@@ -26,6 +26,7 @@ UNIQUE = [
     ("BookDescription", "isbn"),
     ("RecommendationRejection", "id"),
     ("TargetCluster", "id"),
+    ("Cue", "id"),
     ("Facet", "id"),
 ]
 
@@ -60,13 +61,26 @@ def statements() -> list[str]:
     return out
 
 
+# データの移行（何度流してもよい。消さない）
+DATA_MIGRATIONS = [
+    # 以前の TargetCluster（まとまり）を Cue（きっかけ）としても読めるようにする（TargetCluster のラベルは残す。第5部 5.2）
+    """
+    MATCH (t:TargetCluster) WHERE NOT t:Cue
+    SET t:Cue, t.cue_type = coalesce(t.cue_type, CASE t.kind WHEN 'even' THEN 'interest' ELSE t.kind END),
+        t.focal_isbns = coalesce(t.focal_isbns, t.isbns), t.reading_order = coalesce(t.reading_order, t.order)
+    """,
+]
+
+
 def run_migration(driver, database: str) -> list[str]:
-    """制約とインデックスを作り、オンラインになるまで待つ。実行した文を返す。"""
+    """制約とインデックスを作り、オンラインになるまで待ち、データを移す。実行した文を返す。"""
     stmts = statements()
     for stmt in stmts:
         driver.execute_query(stmt, database_=database)
     driver.execute_query("CALL db.awaitIndexes(60)", database_=database)
-    return stmts
+    for stmt in DATA_MIGRATIONS:
+        driver.execute_query(stmt, database_=database)
+    return stmts + DATA_MIGRATIONS
 
 
 def ensure_database(driver, name: str, timeout: float = 60.0) -> None:

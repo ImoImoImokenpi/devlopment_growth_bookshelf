@@ -144,6 +144,18 @@ def confirm(meaning_id: str, body: ConfirmRequest, participant_id: str = Depends
                  elapsed_ms=body.elapsed_ms)
 
 
+class RelabelRequest(BaseModel):
+    label: str
+    elapsed_ms: int | None = None
+
+
+@router.post("/{meaning_id}/relabel")
+def relabel(meaning_id: str, body: RelabelRequest, participant_id: str = Depends(resolve_participant_id)):
+    """思い入れのラベルを本人の言葉に直して確かめる（第5部 5.4）。"""
+    _own_meaning(meaning_id, participant_id)
+    return _call(get_service().relabel, meaning_id, body.label, elapsed_ms=body.elapsed_ms)
+
+
 @router.post("/{meaning_id}/books/{isbn}/rephrase-options")
 def rephrase_options(meaning_id: str, isbn: str, participant_id: str = Depends(resolve_participant_id)):
     _own_meaning(meaning_id, participant_id)

@@ -110,6 +110,7 @@ class RegisteredBook(Base):
     spine_color_source = Column(String, default="auto_colorthief")  # "auto_colorthief" | "manual"
     height_source  = Column(String, default="ndl_extent")           # "ndl_extent" | "manual"
     cover          = Column(String)        # NDL/Google Books の書影URL
+    cover_lab      = Column(String)        # 表紙の平均色 "L,a,b"（Lab。scripts/compute_cover_lab.py。第5部 5.2）
     description    = Column(String)
     registered_at  = Column(DateTime, server_default=func.now())
 

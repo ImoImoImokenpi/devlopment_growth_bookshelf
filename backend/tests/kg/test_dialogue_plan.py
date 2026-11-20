@@ -1,102 +1,99 @@
-"""問いかけの対象（まとまり。graph/kg/dialogue_plan.py。仕様 第5部 5.2）。違和感のあるところから聞く。"""
+"""問いのきっかけ（graph/kg/dialogue_plan.py。仕様 第5部 5.2）。7つの型・重なりの整理・全部の本に届ける・同じ一覧。"""
+import unittest
+
 from graph.kg.config import DialogueSettings
-from graph.kg.dialogue_plan import find_gaps, find_target_clusters, split_row
-from graph.kg.models import MeaningIn
+from graph.kg.dialogue_plan import detect_cues, find_cues, split_even
 
-from .base import USER, KgTestCase, at, book, isbn, person
+from .base import USER, KgTestCase, book, isbn, person
 
-A, B = person("作家A", "pa"), person("作家B", "pb")
-S = DialogueSettings(cluster_size=4, min_bare_run=3, max_turns_per_cluster=2, phase1_time_limit_min=None,
-                     cherished_candidates=3, max_turns_phase2=3)
+S = DialogueSettings()
 
 
-def pos(rows):
+def shelf(*rows):
     return [{"isbn": i, "tier": t, "position": p} for t, row in enumerate(rows) for p, i in enumerate(row)]
 
 
-class SplitRowTest(KgTestCase):
-    def test_split_with_small_tail_merged(self):
-        self.assertEqual(split_row(list("abcdef"), 4), [list("abcdef")])        # 端数2冊 → 前に足す
-        self.assertEqual(split_row(list("abcdefg"), 4), [list("abcd"), list("efg")])
-        self.assertEqual(split_row(list("ab"), 4), [list("ab")])
-        self.assertEqual(split_row([], 4), [])
+def run(rows, ndc=None, authors=None, colors=None, explain=None, settings=S):
+    ndc, authors = ndc or {}, authors or {}
+    isbns = [i for r in rows for i in r]
+    material = {i: {"ndc": ndc.get(i), "authors": authors.get(i, [])} for i in isbns}
+
+    def ex(pairs):   # 説明できる得点: 同じ著者なら 3（本物は repository.pair_explainability）
+        return [(explain or {}).get(p, 3.0 if set(authors.get(p[0], [])) & set(authors.get(p[1], [])) else 0.0)
+                for p in pairs]
+
+    return detect_cues(shelf(*rows), material, ex, colors or {}, settings)
 
 
-class FindGapsTest(KgTestCase):
-    def test_kinds_in_turn_and_top_left_first(self):
-        books = pos([["a", "b", "c"], ["d", "e", "f"]])
-        mat = {
-            "a": {"authors": [{"key": "pa", "name": "作家A"}], "ndc": "913", "meanings": [{"id": "M1", "label": "旅"}]},
-            "b": {"authors": [], "ndc": "289", "meanings": [{"id": "M2", "label": "x"}]},
-            "c": {"authors": [], "ndc": "289", "meanings": [{"id": "M2", "label": "x"}]},
-            "d": {"authors": [], "ndc": None, "meanings": []},
-            "e": {"authors": [{"key": "pa", "name": "作家A"}], "ndc": None, "meanings": [{"id": "M1", "label": "旅"}]},
-            "f": {"authors": [], "ndc": None, "meanings": []},
-        }
-        got = find_gaps(books, mat, S)
-        self.assertEqual([(g["reason"], g["isbns"]) for g in got],
-                         [("same_meaning", ["a", "e"]), ("ndc_differs", ["a", "b"])])
-        # 同じ著者（a・e）は、同じ意味づけのまとまりで聞く本だけなので作らない。M2 は同じ段なので違和感にならない
-        self.assertEqual(got[0]["label"], "旅")
-
-    def test_same_author_takes_all_spread_books_up_to_cluster_size(self):
-        books = pos([["a", "b", "c"], ["d", "e"], ["f", "g", "h"]])
-        au = {"authors": [{"key": "pa", "name": "作家A"}], "ndc": None, "meanings": []}
-        none = {"authors": [], "ndc": None, "meanings": []}
-        mat = {i: (au if i in "acdf" else none) for i in "abcdefgh"}
-        got = find_gaps(books, mat, S)
-        self.assertEqual([(g["reason"], g["isbns"]) for g in got], [("same_author", ["a", "c", "d", "f"])])
-        for i in "bgh":
-            mat[i] = au                                   # 7冊 → 各段の先頭を先に、4冊まで
-        got = find_gaps(books, mat, S)
-        self.assertEqual(got[0]["isbns"], ["a", "b", "d", "f"])
-
-    def test_bare_run_split_by_cluster_size(self):
-        books = pos([["a", "b", "c", "d", "e", "f", "g"], ["h", "i"]])
-        mat = {i: {"authors": [], "ndc": None, "meanings": []} for i in "abcdefghi"}
-        self.assertEqual(find_gaps(books, mat, S), [])     # 意味づけが1つもない本棚（実験の始まり）では探さない
-        mat["h"]["meanings"] = [{"id": "M1", "label": "x"}]
-        got = find_gaps(books, mat, S)
-        self.assertEqual([g["isbns"] for g in got], [list("abcd"), list("efg")])   # 2冊の段は続きにならない
+def brief(cues):
+    return [(c["cue_type"], c["isbns"], c["focal_isbns"]) for c in cues]
 
 
-class TargetClusterTest(KgTestCase):
+class DetectCuesTest(unittest.TestCase):
+    def test_outlier(self):
+        # 料理・夜と霧・料理 → 浮いているもの（焦点は真ん中）。両端は全部の本に届けるため両隣と一緒に
+        got = run([["c1", "y", "c2"]], ndc={"c1": "596", "y": "946", "c2": "596"})
+        self.assertEqual(brief(got), [("outlier", ["c1", "y", "c2"], ["y"]),
+                                      ("interest", ["c1", "y"], ["c1"]), ("interest", ["y", "c2"], ["c2"])])
+
+    def test_transition(self):
+        got = run([["a1", "a2", "b1", "b2"]], ndc={"a1": "913", "a2": "913", "b1": "289", "b2": "289"})
+        self.assertEqual(brief(got)[0], ("transition", ["a2", "b1"], ["a2", "b1"]))
+        self.assertNotIn("genre", [c["cue_type"] for c in got])        # 2冊ずつでは「ジャンル」にならない
+
+    def test_genre_density_author_design(self):
+        got = run([["g1", "g2", "g3"]], ndc={"g1": "913.6", "g2": "913.6", "g3": "913.6"},
+                  settings=DialogueSettings(density_min_books=5))
+        self.assertEqual(brief(got), [("genre", ["g1", "g2", "g3"], ["g1", "g2", "g3"])])
+        got = run([["x1", "x2"]], authors={"x1": ["pa"], "x2": ["pa"]})
+        self.assertEqual(brief(got), [("author", ["x1", "x2"], ["x1", "x2"])])
+        lab = {"d1": [50, 10, 10], "d2": [52, 12, 8], "d3": [49, 9, 11]}
+        got = run([["d1", "d2", "d3"]], colors=lab)
+        self.assertEqual(brief(got), [("design", ["d1", "d2", "d3"], ["d1", "d2", "d3"])])   # 興味より具体的
+        books = [f"n{k}" for k in range(10)]
+        got = run([books[:5], books[5:]], ndc={b: ("913" if k % 2 == 0 else str(100 + k)) for k, b in enumerate(books)})
+        dens = [c for c in got if c["cue_type"] == "density"]
+        self.assertEqual(brief(dens), [("density", ["n0", "n2", "n4", "n6", "n8"], ["n0", "n2", "n4", "n6", "n8"])])
+
+    def test_interest_split_evenly_and_every_book_is_focal(self):
+        row = [f"b{k}" for k in range(7)]
+        got = run([row, ["z"]])
+        self.assertEqual(brief(got)[:2], [("interest", row[:4], row[:4]), ("interest", row[4:], row[4:])])
+        self.assertEqual(split_even(list("abcdefghijk"), 5), [list("abcd"), list("efgh"), list("ijk")])
+        self.assertEqual({i for c in got for i in c["focal_isbns"]}, set(row) | {"z"})
+        self.assertEqual(brief(got)[-1], ("interest", ["z"], ["z"]))   # 1冊だけの段
+
+    def test_overlap_keeps_most_specific(self):
+        # 著者でそろえた並び（x1〜x3）と、色の近い並び（x1〜x3）が同じ焦点 → デザインの方が具体的
+        lab = {"x1": [50, 0, 0], "x2": [51, 0, 0], "x3": [50, 1, 0]}
+        # 説明できる得点を 0 にすると、つながらない＋色が近い → design。著者のきっかけは重なりで外れる
+        got = run([["x1", "x2", "x3"]], authors={k: ["pa"] for k in lab}, colors=lab,
+                  explain={("x1", "x2"): 0.0, ("x2", "x3"): 0.0, ("x1", "x3"): 0.0})
+        self.assertEqual([c["cue_type"] for c in got], ["design"])
+
+    def test_same_list_every_time_and_order(self):
+        rows = [["c1", "y", "c2", "p", "q"], ["a1", "a2", "b1", "b2"]]
+        ndc = {"c1": "596", "y": "946", "c2": "596", "a1": "913", "a2": "913", "b1": "289", "b2": "289"}
+        first, second = run(rows, ndc=ndc), run(rows, ndc=ndc)
+        self.assertEqual(brief(first), brief(second))
+        self.assertEqual([c["priority"] for c in first], sorted(c["priority"] for c in first))
+
+
+class FindCuesTest(KgTestCase):
     def setUp(self):
         super().setUp()
-        # 1段目: 本1〜4（作家A）、2段目: 本5〜7（ばらばら）と本8（作家A）
-        books = [book(n, authors=[A]) for n in (1, 2, 3, 4)] + \
-                [book(n, authors=[person(f"作家{n}", f"p{n}")]) for n in (5, 6, 7)] + [book(8, authors=[A])]
+        A = person("作家A", "pa")
+        books = [book(n, authors=[A]) for n in (1, 2)] + [book(n, authors=[person(f"作家{n}", f"p{n}")]) for n in (3, 4, 5)]
         self.setup_user_with_books(books)
-        self.shelf([[1, 2, 3, 4], [5, 6, 7, 8]], 1)
+        self.shelf([[1, 2, 3], [4, 5]], 1)
 
-    def test_gaps_first_then_rest_without_skipping(self):
-        got = find_target_clusters(self.repo, USER, S)
-        # 意味づけのない本棚（実験の対話の始まり）: 同じ著者なのに別の段 → 残りを段ごとに、説明できる度合いの低い順
-        self.assertEqual([(c["reason"], c["isbns"]) for c in got],
-                         [("same_author", [isbn(1), isbn(2), isbn(3), isbn(8)]),   # 別の段に分かれた作家A（4冊まで）
-                          (None, [isbn(4)]),                     # 残りは段ごと（1冊でも）
-                          (None, [isbn(n) for n in (5, 6, 7)])])
-        self.assertIn("同じ著者（作家A）", got[0]["note"])
-        # すべての本がどれかのまとまりに入り、書誌で説明できるまとまりも外さない
-        self.assertEqual({i for c in got for i in c["isbns"]}, {isbn(n) for n in range(1, 9)})
-        self.assertTrue(all(c["status"] == "pending" for c in got))
+    def test_from_graph_and_dormant_books_left_out(self):
+        got = find_cues(self.repo, USER, S)
+        self.assertIn(("author", [isbn(1), isbn(2)], [isbn(1), isbn(2)]), brief(got))
+        # 2→3 の興味のきっかけは、焦点が著者のきっかけと半分重なるので外れ、本3は両隣と一緒に足される
+        self.assertIn(("interest", [isbn(2), isbn(3)], [isbn(3)]), brief(got))
         self.assertEqual([c["order"] for c in got], list(range(len(got))))
-
-    def test_meaning_gap_and_reason_saved(self):
-        s = self.repo.create_session(USER, session_id="S1", started_at=at(2))
-        u = self.repo.add_utterance(s.id, "user", "旅の本です", created_at=at(3))
-        m = self.repo.create_meaning(USER, MeaningIn(kind="group", utterance_ids=[u.id], book_isbns=[isbn(2), isbn(6)],
-                                                     theme_label="旅"), at=at(3))
-        self.repo.confirm_meaning(m.id, at=at(3))
-        got = find_target_clusters(self.repo, USER, S)
-        self.assertEqual((got[0]["reason"], got[0]["isbns"]), ("same_meaning", [isbn(2), isbn(6)]))
-        self.repo.create_target_clusters(s.id, got)
-        saved = self.repo.target_clusters(s.id)[0]
-        self.assertEqual((saved.reason, saved.isbns), ("same_meaning", [isbn(2), isbn(6)]))
-        self.assertIn("旅", saved.note)
-
-    def test_dormant_books_are_not_in_clusters(self):
-        self.repo.set_ownership_states(USER, [{"isbn": isbn(8), "read_status": "unread", "read_status_at": None,
+        self.assertEqual({i for c in got for i in c["focal_isbns"]}, {isbn(n) for n in range(1, 6)})
+        self.repo.set_ownership_states(USER, [{"isbn": isbn(5), "read_status": "unread", "read_status_at": None,
                                                "acquired_via": "recommendation"}])
-        got = find_target_clusters(self.repo, USER, S)
-        self.assertNotIn(isbn(8), [i for c in got for i in c["isbns"]])
+        self.assertNotIn(isbn(5), [i for c in find_cues(self.repo, USER, S) for i in c["isbns"]])

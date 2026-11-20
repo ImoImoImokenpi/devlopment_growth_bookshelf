@@ -1,11 +1,12 @@
-// 本棚との対話パネル（育つ本棚の右ペイン）。2段階の対話（docs/育つ本棚_実装定義_改訂.md 第5部）。
+// 本棚との対話パネル（育つ本棚の右ペイン）。2段階の対話（docs/育つ本棚_実装定義_2026-11-19.md 第5部）。
 //
-//   1. 対話する: LLM が本棚のまとまり（隣り合う3〜5冊）について問い、持ち主が答える（1つのまとまりで2往復まで）
-//   2. 意味づけの確認: まとまりを聞き終えると、意味づけのカードが出る（当てはまる本を選ぶ）。カードの「完了」を押すと
-//   3. 次の問い: LLM が次のまとまりについて問う。1〜3 をくり返す（どこで区切るかはサーバーが決める）
+//   1. 対話する: サーバーが選んだ問いのきっかけ（本の並び）について問い、持ち主が答える（1つのきっかけで2往復まで）
+//   2. 意味づけの確認: きっかけを聞き終えると、意味づけのカードが出る（当てはまる本を選ぶ）。カードの「完了」を押すと
+//   3. 次の問い: 次のきっかけについて問う。1〜3 をくり返す（どこを聞くかはサーバーが決める）
 //   4. 思い入れ: 決まった文で、特に思い入れのある本をたずねる。本棚の読んだ本から何冊でも選び、本ごとに思い入れを書く
-//   5. 「終わる」: パネルが閉じ、本棚の上で推薦を見せる（recommend/RecommendationShow.js。種が飛び、100% になると
-//      1冊ずつ育てて、理由をモーダルで見せる）
+//   5. 「終わる」: 書いた思い入れのラベルを1回だけ確かめる（「合っている」か「直す」）
+//   6. 確かめ終えると、パネルが閉じ、本棚の上で推薦を見せる（recommend/RecommendationShow.js。種が飛び、100% になると
+//      1冊ずつ育てて、本 → 理由の順にモーダルで見せる）
 // ヘッダーの「中断する」は、推薦に進まずに対話をやめる。「あとで答える」にした拡張の提案は、対話の最初に出す。
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { MyBookshelfContext } from "../../context/MyBookshelfContext";
@@ -42,7 +43,7 @@ export default function DialoguePanel({ onClose }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [acceptedCount, setAcceptedCount] = useState(0);
-  // stage: talk（答えを入力）/ review（意味づけを確かめている）/ cherish（思い入れの本を選んで書く）
+  // stage: talk（答えを入力）/ review（意味づけを確かめている）/ cherish（思い入れの本を選んで書く）/ label（思い入れのラベルを確かめる）
   const [stage, setStage] = useState("talk");
   const [progress, setProgress] = useState(null);     // { asked, total（まとまり）, answered_books, total_books（本） }
   const [reviews, setReviews] = useState([]);
@@ -54,6 +55,9 @@ export default function DialoguePanel({ onClose }) {
   // 思い入れ: 候補（上の段）とほかの読んだ本、選んだ本ごとの文 { isbn: text }
   const [cherish, setCherish] = useState(null);
   const [picked, setPicked] = useState({});
+  // 思い入れのラベルの確認: カード（サーバーの確認の形）と、確かめ終えたカード { meaning_id: true }
+  const [labelCards, setLabelCards] = useState([]);
+  const [labelDone, setLabelDone] = useState({});
   const listRef = useRef(null);
   const startedRef = useRef(false);
 
@@ -79,6 +83,12 @@ export default function DialoguePanel({ onClose }) {
     if (data.type === "done") {
       await endSession(sid);
       onClose({ recommendSession: sid });   // パネルを閉じ、本棚の上で推薦を見せる
+      return;
+    }
+    if (data.type === "cherish_review") {
+      setLabelCards(data.meanings || []);
+      setLabelDone({});
+      setStage("label");
       return;
     }
     if (data.type === "cherish") {
@@ -164,6 +174,16 @@ export default function DialoguePanel({ onClose }) {
     run(async () => applyStep(await postJson(`/dialogue/${sessionId}/next`), sessionId));
   }, [stage, lastSettled, lastCards.length, lastRound, run, applyStep, sessionId]);
 
+  // 思い入れのラベルをすべて確かめたら、終わりへ（1回だけ）
+  const labelAdvancedRef = useRef(false);
+  useEffect(() => {
+    if (stage !== "label" || !labelCards.length || labelCards.some(c => !labelDone[c.meaning_id])) return;
+    if (labelAdvancedRef.current) return;
+    labelAdvancedRef.current = true;
+    run(async () => applyStep(await postJson(`/dialogue/${sessionId}/next`), sessionId));
+  }, [stage, labelCards, labelDone, run, applyStep, sessionId]);
+  const onLabelDone = (id) => { setLabelDone(d => ({ ...d, [id]: true })); onConfirmed(); };
+
   const send = () => {
     const text = input.trim();
     if (!text || !sessionId || busy || stage !== "talk") return;
@@ -217,8 +237,8 @@ export default function DialoguePanel({ onClose }) {
             {llmMode === "off" && <span style={{ ...s.modeBadge, ...s.modeBadgeOff }}>停止中</span>}
           </div>
           <div style={s.sub}>
-            {stage === "cherish" ? "思い入れのある本"
-              : progress?.total_books ? `本棚の並びについて（答えが出た本 ${progress.answered_books} / ${progress.total_books} 冊）`
+            {stage === "cherish" || stage === "label" ? "思い入れのある本"
+              : progress?.total ? `本棚の並びについて（きっかけ ${Math.min(progress.asked, progress.total)} / ${progress.total}）`
                 : "本棚の並びについて"}
             {acceptedCount > 0 && `　・意味づけ +${acceptedCount}`}
           </div>
@@ -291,6 +311,16 @@ export default function DialoguePanel({ onClose }) {
           </div>
         )}
 
+        {stage === "label" && labelCards.length > 0 && (
+          <div style={s.review}>
+            <div style={s.reviewTitle}>書いてくださった思い入れの、短い名前を確かめてください</div>
+            {labelCards.map(card => (
+              <LabelCard key={card.meaning_id} card={card} done={!!labelDone[card.meaning_id]}
+                         onDone={() => onLabelDone(card.meaning_id)} onHover={hover} />
+            ))}
+          </div>
+        )}
+
         {busy && <div style={s.thinking}>考え中…</div>}
         {error && (
           <div style={s.error}>
@@ -320,6 +350,11 @@ export default function DialoguePanel({ onClose }) {
           </button>
         </div>
       )}
+      {stage === "label" && (
+        <div style={s.bottomBar}>
+          <div style={s.bottomText}>すべて確かめると、おすすめに進みます</div>
+        </div>
+      )}
       {stage === "cherish" && (
         <div style={s.bottomBar}>
           <div style={s.bottomText}>
@@ -340,7 +375,57 @@ export default function DialoguePanel({ onClose }) {
   );
 }
 
+// 思い入れのラベルの確認（第5部 5.4）: 「この本は『〜』の本、で合っていますか？」を1回だけ。
+// 「合っている」で確かめる（/meanings/{id}/confirm）。「直す」で自分の言葉に書き換えて確かめる（/meanings/{id}/relabel）。
+// 理由と引用は書いた文のまま変わらない
+function LabelCard({ card, done, onDone, onHover }) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(card.label || "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const [label, setLabel] = useState(card.label);
+  const isbns = (card.books || []).map(b => b.isbn);
+  const act = async (fn) => {
+    setBusy(true);
+    setError(null);
+    try { await fn(); onDone(); } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+  const confirm = () => act(() => postJson(`/meanings/${card.meaning_id}/confirm`,
+    { checks: Object.fromEntries(isbns.map(i => [i, true])) }));
+  const relabel = () => act(async () => {
+    const res = await postJson(`/meanings/${card.meaning_id}/relabel`, { label: text.trim() });
+    setLabel(res.meaning?.label || text.trim());
+  });
+  return (
+    <div style={s.labelCard} onMouseEnter={() => onHover(isbns)} onMouseLeave={() => onHover(null)}>
+      <div style={s.labelBook}>『{(card.books || [])[0]?.title}』</div>
+      <div style={s.labelWritten}>「{card.reason}」</div>
+      <div style={s.labelQuestion}>この本は『{label}』の本、で合っていますか？</div>
+      {done ? <div style={s.labelOk}>✓ 確かめました</div> : editing ? (
+        <div style={s.labelEdit}>
+          <input style={s.labelInput} value={text} maxLength={20} onChange={e => setText(e.target.value)} disabled={busy} />
+          <button style={{ ...s.primaryBtn, ...((!text.trim() || busy) ? s.disabled : {}) }} onClick={relabel}
+                  disabled={!text.trim() || busy}>これで確かめる</button>
+        </div>
+      ) : (
+        <div style={s.labelEdit}>
+          <button style={s.primaryBtn} onClick={confirm} disabled={busy}>合っている</button>
+          <button style={s.secondaryBtn} onClick={() => setEditing(true)} disabled={busy}>直す</button>
+        </div>
+      )}
+      {error && <div style={s.error}>{error}</div>}
+    </div>
+  );
+}
+
 const s = {
+  labelCard: { border: "1px solid #e6dcc4", borderRadius: 10, padding: "10px 12px", marginTop: 8, background: "#fffdf7" },
+  labelBook: { fontSize: 13, fontWeight: 700, color: "#4a3f2a" },
+  labelWritten: { fontSize: 12, color: "#6b5a3e", margin: "4px 0", lineHeight: 1.6 },
+  labelQuestion: { fontSize: 13, margin: "6px 0" },
+  labelOk: { fontSize: 12, color: "#3d7a2a" },
+  labelEdit: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" },
+  labelInput: { flex: 1, minWidth: 120, padding: "6px 8px", border: "1px solid #d8ccb0", borderRadius: 6, fontSize: 13 },
   logicLink: { display: "block", marginTop: 6, fontSize: 11, color: "#8a7a5a" },
   extendTag: {
     marginLeft: 6, padding: "1px 8px", borderRadius: 999, background: "#eef4e8", color: "#4f7a3a",

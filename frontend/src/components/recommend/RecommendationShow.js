@@ -1,14 +1,16 @@
 // 対話のあとの推薦（docs/育つ本棚_実装定義_改訂.md 第4部 4.5・4.7）。対話パネルを閉じたあと、本棚の上で見せる。
 //   1. 対話パネルのあった右側から、本棚へ種が飛んでいく
 //   2. 本棚の下の札で、本を探す進み具合を 100% まで見せる（/recommendations/generate。recFx の seeking）
-//   3. 1冊ずつ: 起点の本の右隣に配置して育てる（/recommendations/{id}/present）→ 本棚の上にモーダルで理由を出す
-//      → 「次の推薦へ」。これを推薦の数（最大3回）くり返す。評価の聞き取りはこのモーダルを見ながら行う
+//   3. 1冊ずつ: 起点の本の右隣に配置して育てる（/recommendations/{id}/present）→ 本棚の上のモーダルに、まず
+//      書名・著者・表紙だけを出す（研究者が「読みたいか」を聞く）→「理由を見る」で理由を出す（reason_shown_at を残す）
+//      → 「次の推薦へ」。これを推薦の数（最大3回）くり返す。理由の前と後の反応を分けて聞き取る（第6部 6.3）
 //   4. 見せ終えたら（0冊でも）アンケートの案内を出し、「閉じる」で終わる
 import { useContext, useEffect, useRef, useState } from "react";
 import { MyBookshelfContext } from "../../context/MyBookshelfContext";
 import { useShelfWorkspace } from "../../context/ShelfWorkspaceContext";
 import { FEATURES } from "../../config/features";
-import { GROW_MS, createRecommendations, showRecommendation } from "./Provisional";
+import { GROW_MS, createRecommendations, markReasonShown, showRecommendation } from "./Provisional";
+import BookCover from "../BookCover";
 
 const SEEDS = 9;
 const SEED_MS = 1300;
@@ -16,7 +18,7 @@ const SEED_MS = 1300;
 export default function RecommendationShow({ sessionId, onDone }) {
   const { myBookshelf, fetchBookshelf } = useContext(MyBookshelfContext);
   const { flushLayoutSync, setRecFx, setHighlightIsbns } = useShelfWorkspace();
-  // step: seeking（探し中）/ growing（1冊を育てている）/ card（理由を見せている）/ end / error
+  // step: seeking（探し中）/ growing（1冊を育てている）/ card（本を見せている。reasonShown で理由も）/ end / error
   const [state, setState] = useState({ step: "seeking", recs: [], index: 0 });
   const [seeds, setSeeds] = useState(true);
   const startedRef = useRef(false);
@@ -35,7 +37,7 @@ export default function RecommendationShow({ sessionId, onDone }) {
     try {
       await showRecommendation(recs[index], { fetchBookshelf, setRecFx, setHighlightIsbns });
       await new Promise(r => setTimeout(r, GROW_MS));
-      setState({ step: "card", recs, index });
+      setState({ step: "card", recs, index, reasonShown: false });
     } catch (err) {
       setState({ step: "error", recs, index, error: err.message });
     }
@@ -61,7 +63,11 @@ export default function RecommendationShow({ sessionId, onDone }) {
     onDone();
   };
 
-  const { step, recs, index } = state;
+  const { step, recs, index, reasonShown } = state;
+  const showReason = async () => {
+    setState(st => ({ ...st, reasonShown: true }));
+    try { await markReasonShown(recs[index].id); } catch (err) { console.error(err); }
+  };
   const rec = recs[index];
   return (
     <>
@@ -69,28 +75,45 @@ export default function RecommendationShow({ sessionId, onDone }) {
       {step === "card" && rec && (
         <Modal>
           <div style={s.label}>おすすめ {index + 1} / {recs.length}</div>
-          <div style={s.title}>『{rec.title}』</div>
-          <div style={s.head}>理由</div>
-          <div style={s.reason}>{rec.reason_text}</div>
-          {rec.link_type === "content" && rec.evidence_text && (
+          <div style={s.bookRow}>
+            <BookCover isbn={rec.isbn} cover={rec.cover} title={rec.title} style={s.cover} emptyStyle={s.coverNone} chars={10} />
+            <div>
+              <div style={s.title}>『{rec.title}』</div>
+              {rec.authors?.length > 0 && <div style={s.meta}>{rec.authors.filter(Boolean).join("、")}</div>}
+            </div>
+          </div>
+          {!reasonShown && (
+            <div style={s.actions}>
+              <button style={s.primary} onClick={showReason}>理由を見る</button>
+            </div>
+          )}
+          {reasonShown && (
             <>
-              <div style={s.head}>内容紹介より</div>
-              <div style={s.evidence}>…{rec.evidence_text}…</div>
+              <div style={s.head}>理由</div>
+              <div style={s.reason}>{rec.reason_text}</div>
+              {rec.link_type === "content" && rec.evidence_text && (
+                <>
+                  <div style={s.head}>内容紹介より</div>
+                  <div style={s.evidence}>…{rec.evidence_text}…</div>
+                </>
+              )}
+              <div style={s.meta}>
+                『{titleOf(rec.anchor_isbn) || "起点の本"}』の右隣に置きました。「未読」の本として入っています。
+              </div>
             </>
           )}
-          <div style={s.meta}>
-            『{titleOf(rec.anchor_isbn) || "起点の本"}』の右隣に置きました。「未読」の本として入っています。
-          </div>
-          {FEATURES.researchLinks && (
+          {reasonShown && FEATURES.researchLinks && (
             <a style={s.research} href={`/research/recommendations?rec=${rec.id}`} target="_blank" rel="noopener noreferrer">
               この推薦のロジックを見る（研究者用）↗
             </a>
           )}
-          <div style={s.actions}>
-            <button style={s.primary} onClick={() => present(recs, index + 1)}>
-              {index + 1 < recs.length ? "次の推薦へ" : "おすすめを終える"}
-            </button>
-          </div>
+          {reasonShown && (
+            <div style={s.actions}>
+              <button style={s.primary} onClick={() => present(recs, index + 1)}>
+                {index + 1 < recs.length ? "次の推薦へ" : "おすすめを終える"}
+              </button>
+            </div>
+          )}
         </Modal>
       )}
       {(step === "end" || step === "error") && (
@@ -153,6 +176,10 @@ const s = {
   label: { fontSize: 11.5, fontWeight: 700, color: "#7a9a5a", marginBottom: 6 },
   title: { fontSize: 16, fontWeight: 700, lineHeight: 1.45 },
   head: { fontSize: 11.5, fontWeight: 700, color: "#8a7a5a", marginTop: 14 },
+  bookRow: { display: "flex", gap: 14, alignItems: "flex-start", margin: "6px 0 4px" },
+  cover: { width: 72, height: 104, objectFit: "cover", borderRadius: 4, boxShadow: "0 2px 6px rgba(0,0,0,0.2)", flexShrink: 0 },
+  coverNone: { display: "flex", alignItems: "center", justifyContent: "center", padding: 6, fontSize: 11,
+               background: "#e8e0cc", color: "#6b5a3e", textAlign: "center" },
   reason: { fontSize: 14, lineHeight: 1.7, marginTop: 4, padding: "10px 12px", borderRadius: 10, background: "#f4efe2" },
   evidence: {
     fontSize: 13, lineHeight: 1.7, marginTop: 4, padding: "8px 12px", borderLeft: "3px solid #c9b98a",

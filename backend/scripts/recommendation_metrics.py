@@ -233,7 +233,7 @@ def collect_clusters(starts: dict) -> list[dict]:
     from graph.kg.sync import get_repository
     rows = get_repository()._run(
         """
-        MATCH (u:User)<-[:HELD_BY]-(s:Session)-[:TARGETS]->(t:TargetCluster) WHERE t.status <> 'skipped'
+        MATCH (u:User)<-[:HELD_BY]-(s:Session)-[:TARGETS]->(t:Cue) WHERE t.status <> 'skipped'
         RETURN u.id AS user_id, s.id AS session_id, s.started_at AS started_at, t.isbns AS isbns, t.turns AS turns
         """, read=True)
     out = []

@@ -64,6 +64,11 @@ class MockClient:
             return self._extract_meanings(messages)
         if "options" in props:
             return self._rephrase(messages)
+        if list(props) == ["label"]:
+            text = messages[-1]["content"] if messages else ""
+            return json.dumps({"label": text.strip()[:20] or "思い入れ"}, ensure_ascii=False)
+        if "bridge" in props:
+            return json.dumps({"bridge": "お話ありがとうございます。"}, ensure_ascii=False)
         if "move_on" in props:
             return self._cluster_turn(messages)
         if "facets" in props:
@@ -159,6 +164,12 @@ class MockClient:
         out = []
         for k, (uid, text) in enumerate(utts[-3:]):
             label = re.sub(r"[。、！？!?\s]+$", "", text)[:20] or "モックの意味づけ"
+            way = ("author" if re.search(r"作家|著者|作者", text) else "design" if re.search(r"色|表紙|大きさ", text)
+                   else "genre" if re.search(r"ジャンル|分野", text) else None)
+            if way and not target and len(books) >= 2:   # 並べ方そのものを答えた → arrangement（本人の言葉のまま）
+                out.append({"kind": "arrangement", "books": books, "polarity": 1, "theme": None, "reason": label,
+                            "utterances": [uid], "quote": text[:40], "confidence": 0.9, "reason_type": way})
+                continue
             if target:
                 out.append({"kind": "evocation", "books": [target.group(1)]})
             elif k == 0 and len(books) >= 3:
@@ -168,7 +179,8 @@ class MockClient:
             else:
                 out.append({"kind": "value", "books": []})
             out[-1].update({"polarity": 1, "theme": {"label": label, "kind": "period"}, "reason": label,
-                            "utterances": [uid], "quote": text[:40], "confidence": round(0.9 - k * 0.1, 2)})
+                            "utterances": [uid], "quote": text[:40], "confidence": round(0.9 - k * 0.1, 2),
+                            "reason_type": None})
             if target:
                 break
         return json.dumps({"meanings": out}, ensure_ascii=False)

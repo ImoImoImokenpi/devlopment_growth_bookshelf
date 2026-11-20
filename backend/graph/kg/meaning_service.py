@@ -45,7 +45,7 @@ class ExtractedTheme(BaseModel):
 
 
 class ExtractedMeaning(BaseModel):
-    kind: Literal["group", "evocation", "value", "connection"]
+    kind: Literal["group", "evocation", "value", "connection", "arrangement"]
     polarity: Literal[1, -1] = 1
     books: list[str] = []
     theme: ExtractedTheme | None = None
@@ -53,10 +53,15 @@ class ExtractedMeaning(BaseModel):
     utterances: list[str] = Field(min_length=1)
     quote: str = Field(min_length=1)
     confidence: float = Field(ge=0.0, le=1.0)
+    reason_type: Literal["author", "genre", "design", "other"] | None = None   # arrangement のときだけ
 
 
 class ExtractionOut(BaseModel):
     meanings: list[ExtractedMeaning]
+
+
+class LabelOut(BaseModel):
+    label: str = Field(min_length=1)
 
 
 class RephraseOut(BaseModel):
@@ -73,7 +78,7 @@ EXTRACTION_SCHEMA = {
     "properties": {"meanings": {"type": "array", "items": {
         "type": "object",
         "properties": {
-            "kind": {"type": "string", "enum": ["group", "evocation", "value", "connection"]},
+            "kind": {"type": "string", "enum": ["group", "evocation", "value", "connection", "arrangement"]},
             "polarity": {"type": "integer", "enum": [1, -1]},
             "books": {"type": "array", "items": {"type": "string"}},
             "theme": {"anyOf": [_THEME_SCHEMA, {"type": "null"}]},
@@ -81,11 +86,19 @@ EXTRACTION_SCHEMA = {
             "utterances": {"type": "array", "items": {"type": "string"}},
             "quote": {"type": "string"},
             "confidence": {"type": "number"},
+            "reason_type": {"anyOf": [{"type": "string", "enum": ["author", "genre", "design", "other"]},
+                                      {"type": "null"}]},
         },
-        "required": ["kind", "polarity", "books", "theme", "reason", "utterances", "quote", "confidence"],
+        "required": ["kind", "polarity", "books", "theme", "reason", "utterances", "quote", "confidence",
+                     "reason_type"],
         "additionalProperties": False,
     }}},
     "required": ["meanings"], "additionalProperties": False,
+}
+LABEL_SCHEMA = {
+    "type": "object",
+    "properties": {"label": {"type": "string"}},
+    "required": ["label"], "additionalProperties": False,
 }
 REPHRASE_SCHEMA = {
     "type": "object",
@@ -105,6 +118,10 @@ EXTRACTION_RULES = """あなたは、本棚との対話から持ち主の「意�
   その本を group から外し、別の evocation として出す。
 - value: 本を離れて、自分の好み・大事にしていることを語った。books は空、theme は必須。
 - connection: 2冊だけの間のつながりを語った（テーマにはならないもの）。books はちょうど2冊、theme は null。
+- arrangement: 持ち主が、本の中身や自分にとっての意味ではなく、並べ方そのもの（「同じ作家だから並べた」
+  「表紙の色で並べた」「ジャンルでそろえた」）を語った。books は2冊以上、theme は null。reason は持ち主の言葉のまま。
+  reason_type は author（著者）/ genre（分野・ジャンル）/ design（色・大きさ・見た目）/ other のどれか。
+  arrangement 以外の kind では reason_type を null にする。
 - 「〜ではない」「〜は置かない」のような否定は polarity を -1、それ以外は 1。
 - 本への低い評価（「好きではない」「お気に入り度が低い」「合わなかった」「つまらなかった」「読まなくていい」など）も
   否定として polarity を -1 にする。theme の label は評価の対象を表す言葉にする（例: 「お気に入り度が低いミステリー」→
@@ -121,7 +138,11 @@ confidence: 持ち主の言葉からどれだけはっきり読み取れたか�
 持ち主の言葉から確かに読み取れるものだけを、最大5件出す。なければ空の配列にする。
 出力の形:
 {"meanings": [{"kind": "group", "polarity": 1, "books": ["B1", "B2"], "theme": {"label": "…", "kind": "period"},
-  "reason": "…", "utterances": ["U1"], "quote": "…", "confidence": 0.8}]}"""
+  "reason": "…", "utterances": ["U1"], "quote": "…", "confidence": 0.8, "reason_type": null}]}"""
+
+LABEL_RULES = """あなたは、本棚の持ち主が書いた「思い入れ」の文に、短いラベルを付ける係です。JSON だけを出力します。
+ラベルは、その本が持ち主にとってどんな本かを表す{max_chars}字以内の言葉。できるだけ持ち主の言葉を使い、
+書いてないことは足さない。出力の形: {{"label": "…"}}"""
 
 REPHRASE_RULES = """あなたは、持ち主の意味づけの「言い直しの候補」を作る係です。JSON だけを出力します。
 
@@ -141,6 +162,7 @@ CONFIRM_TEXT = {
     ("value", 1): "『{label}』を大事にしている、で合っていますか？",
     ("value", -1): "『{label}』は合わない、で合っていますか？",
     ("no_meaning", 1): "この本たちは、並べたことに特に理由はない、で合っていますか？",
+    ("arrangement", 1): "この本たちは『{label}』と並べている、で合っていますか？当てはまる本にチェックしてください",
 }
 EXTENSION_TEXT = "『{label}』に、ほかにも当てはまる本はありますか？"
 REASON_QUESTION = "『{title}』は、どんな理由でここに置きましたか？ひと言で教えてください。"
@@ -193,6 +215,8 @@ class MeaningService:
     def label_of(m: MeaningOut) -> str:
         if m.kind == "no_meaning":
             return NO_REASON_TEXT
+        if m.kind == "arrangement":
+            return m.reason_text or ""
         return m.theme_label or m.reason_text or ""
 
     def confirmation(self, meaning_id: str, m: MeaningOut | None = None) -> dict:
@@ -205,6 +229,7 @@ class MeaningService:
             "meaning_id": m.id, "kind": m.kind, "polarity": m.polarity, "status": m.status,
             "basis": getattr(m, "basis", None) or "experience",   # expectation は推薦の起点にしない（第4部 改訂版 4.0）
             "invalid": m.invalid_at is not None, "label": label, "reason": m.reason_text, "quote": m.quote_text,
+            "phase": m.phase, "reason_type": m.reason_type,
             "text": text,
             "books": [{"isbn": i, "title": titles.get(i, i), "status": st} for i, st in m.book_status.items()],
         }
@@ -223,12 +248,12 @@ class MeaningService:
         books = [b for b in self.repo.shelf_books(user_id) if b["tier"] is not None]
         phase = None
         if cluster_id:
-            cluster = next((c for c in self.repo.target_clusters(session_id) if c.id == cluster_id), None)
+            cluster = next((c for c in self.repo.cues(session_id) if c.id == cluster_id), None)
             if cluster is None:
                 raise ValueError(f"まとまり {cluster_id!r} がありません")
             utts = [u for u in utts if u.get("cluster_id") == cluster_id]
             books = [b for b in books if b["isbn"] in set(cluster.isbns)]
-            phase = "deep" if cluster.kind == "deep" else "even"
+            phase = "deep" if cluster.cue_type == "deep" else "even"
             if not any(u["speaker"] == "user" for u in utts):
                 return []
         bid = {f"B{i + 1}": b["isbn"] for i, b in enumerate(books)}
@@ -256,7 +281,7 @@ class MeaningService:
                 if unknown_b or unknown_u:
                     raise ValueError(f"本棚にない本・持ち主の発言でないIDがあります: {unknown_b + unknown_u}")
                 shape = {"group": (2, None, True), "evocation": (1, 1, True), "value": (0, 0, True),
-                         "connection": (2, 2, False)}[x.kind]
+                         "connection": (2, 2, False), "arrangement": (2, None, False)}[x.kind]
                 nb = len(set(x.books))
                 if nb < shape[0] or (shape[1] is not None and nb > shape[1]) or (x.theme is not None) != shape[2]:
                     raise ValueError(f"kind={x.kind} の本・テーマの数が違います（本{nb}冊・テーマ{'あり' if x.theme else 'なし'}）")
@@ -281,7 +306,8 @@ class MeaningService:
                     theme_label=_short(x.theme.label, self.s.label_max_chars) if x.theme else None,
                     theme_kind=x.theme.kind if x.theme else None,
                     reason_text=_short(x.reason, self.s.label_max_chars), quote_text=_short(x.quote, 200),
-                    confidence=x.confidence, phase=phase))
+                    confidence=x.confidence, phase=phase,
+                    reason_type=(x.reason_type or "other") if x.kind == "arrangement" else None))
             except Exception as e:  # noqa: BLE001
                 logger.warning("意味づけの候補を残せませんでした: %s", e)
                 self._log("extract_failed", user_id=user_id, session_id=session_id, kind=x.kind, detail=str(e)[:200])
@@ -422,18 +448,48 @@ class MeaningService:
 
     # ------------------------------------------------------------ 本人が書いた思い入れ（第5部 5.4）
     def add_written_meaning(self, user_id: str, isbn: str, text: str, utterance_id: str, *,
-                            session_id: str | None = None, phase: str = "deep") -> MeaningOut:
-        """思い入れのある本について本人が書いた文を、その本の evocation として確定で残す（確認は出さない。
-        本人の言葉そのものなので、理由・テーマのラベル・引用はその文から作る）。確かめた直後の処理（テーマの統合・
-        件名と検索語・今のグラフの Concept）も通す。"""
-        label = _short(text, self.s.label_max_chars)
+                            session_id: str | None = None, phase: str = "deep") -> dict:
+        """思い入れのある本について本人が書いた文を、その本の evocation（確認待ち）にする（第5部 5.4）。
+        理由（reason_text）と引用（quote_text）は書いた文のまま。LLM が作るのはテーマのラベル（label_max_chars 字以内）だけで、
+        持ち主が1回確かめる（confirm）か直す（relabel）まで confirmed にしない。確認のカードを返す。"""
+        text = text.strip()
+        label = self.make_label(text)
         m = self.repo.create_meaning(user_id, MeaningIn(
             kind="evocation", utterance_ids=[utterance_id], book_isbns=[isbn], theme_label=label,
-            reason_text=label, quote_text=_short(text, 200), confidence=1.0, status="confirmed", phase=phase))
-        self._on_confirmed(m)
-        self._log("confirm_book", user_id=user_id, session_id=session_id, meaning_id=m.id, isbn=isbn,
-                  kind="evocation", result="written")
-        return m
+            reason_text=text, quote_text=text, confidence=1.0, phase=phase))
+        self._log("written_meaning", user_id=user_id, session_id=session_id, meaning_id=m.id, isbn=isbn,
+                  kind="evocation", detail=label)
+        return self.confirmation(m.id, m)
+
+    def make_label(self, text: str) -> str:
+        """書いた文からテーマのラベルを作る（LLM）。作れなければ文の頭。"""
+        n = self.s.label_max_chars
+        try:
+            out = call_json(self.llm, [LABEL_RULES.format(max_chars=n)], [{"role": "user", "content": text}],
+                            LabelOut, json_schema=LABEL_SCHEMA, max_tokens=100, retries=self.s.llm_retries)
+            label = _short(out.label, n)
+            if label:
+                return label
+        except Exception as e:  # noqa: BLE001 - ラベルが作れなくても、本人が確かめるときに直せる
+            logger.warning("思い入れのラベルを作れませんでした: %s", e)
+        return _short(text, n)
+
+    def relabel(self, meaning_id: str, label: str, *, elapsed_ms: int | None = None) -> dict:
+        """確認のカードの「直す」: テーマのラベルを本人の言葉に書き換えて、confirmed にする（理由・引用は変えない）。"""
+        label = _short(label, self.s.label_max_chars)
+        if not label:
+            raise ValueError("ラベルを入力してください")
+        m = self.repo.get_meaning(meaning_id)
+        if m.status != "proposed" or m.theme_ids or m.aligned_subjects:
+            raise ValueError("確認待ちで、まだテーマにつないでいない意味づけだけ直せます")
+        self.repo.set_theme_label(meaning_id, label)
+        m, before = self.repo.decide_books(meaning_id, {i: "confirmed" for i, st in m.book_status.items()
+                                                        if st == "proposed"})
+        for i in m.book_status:
+            self._log("confirm_book", user_id=m.user_id, meaning_id=m.id, isbn=i, kind=m.kind,
+                      result="label_edited", detail=label, elapsed_ms=elapsed_ms)
+        concept_id = self._on_confirmed(m) if m.status == "confirmed" and before != "confirmed" else None
+        return {"meaning": self.confirmation(m.id, m), "unresolved": [], "concept_id": concept_id}
 
     # ------------------------------------------------------------ 確かめた直後: テーマの統合（3章）
     def _on_confirmed(self, m: MeaningOut) -> str | None:

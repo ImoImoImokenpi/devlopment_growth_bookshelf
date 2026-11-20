@@ -54,13 +54,22 @@ DEFAULT_DIALOGUE_PATH = Path(__file__).resolve().parents[2] / "config" / "dialog
 @dataclass(frozen=True)
 class DialogueSettings:
     """2段階の対話の設定（backend/config/dialogue.json。環境変数 KG_DIALOGUE_SETTINGS で変更可。第5部 5.7）。"""
-    cluster_size: int = 4                # まとまりの冊数（違和感のない本を段ごとに左から区切る・意味づけのない本の続きを区切る）
-    min_bare_run: int = 3                # 意味づけのない本がこの冊数以上続く並びを違和感にする
-    max_turns_per_cluster: int = 2       # 1つのまとまりで深掘りする往復の上限
-    phase1_time_limit_min: float | None = None   # 第1段階の上限時間（分）。None なら上限なし（全部の本に答えが出るまで）
-    followup_rounds: int = 1             # 聞き終えても答えのない本を、もう1回聞く回数
+    explainable_threshold: float = 3.0   # 隣り合う2冊が「説明できる」（同じ著者×3＋同じ件名×2＋同じシリーズ×3）の下限（仮）
+    color_delta_e: float = 20.0          # 表紙の色が近い（Lab の ΔE）の上限（仮）
+    transition_min_run: int = 2          # 変わり目の両側の並びの最小冊数
+    design_min_run: int = 3              # デザインとしての並びの最小冊数
+    genre_min_run: int = 3               # ジャンルに関する並びの最小冊数
+    author_min_run: int = 2              # 著者でそろえた並びの最小冊数
+    density_min_books: int = 4           # 本の密度: 同じ分類（NDC 上3桁）の本の最小冊数（仮）
+    density_ratio: float = 0.3           # 本の密度: 本棚全体に占める割合の下限（仮）
+    max_cue_books: int = 5               # 1つのきっかけに出す本の上限
+    max_turns_per_cue: int = 2           # 1つのきっかけで深掘りする往復の上限
+    phase1_time_limit_min: float | None = 25.0   # 第1段階の上限時間（分。仮）。None なら上限なし
     cherished_candidates: int = 3        # 第2段階で示す思い入れの本の候補の数
-    max_turns_phase2: int = 3            # 第2段階で深掘りする往復の上限
+    banned_words: tuple[str, ...] = ("浮い", "変わり目", "ジャンル", "分野", "著者", "作家", "同じ作", "色", "デザイン",
+                                     "多い", "集め", "まとめ", "シリーズ", "分類")   # 問いに出さない言葉（5.5）
+    bridge_max_chars: int = 40           # つなぎの一言の上限
+    followup_max_chars: int = 80         # 深掘りの問いの上限
 
 
 def load_dialogue_settings(path: str | os.PathLike | None = None) -> DialogueSettings:
@@ -69,6 +78,8 @@ def load_dialogue_settings(path: str | os.PathLike | None = None) -> DialogueSet
         return DialogueSettings()
     data = json.loads(p.read_text(encoding="utf-8"))
     fields = DialogueSettings.__dataclass_fields__
+    if isinstance(data.get("banned_words"), list):
+        data["banned_words"] = tuple(data["banned_words"])
     return DialogueSettings(**{k: v for k, v in data.items() if k in fields})
 
 

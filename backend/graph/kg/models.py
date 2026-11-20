@@ -46,6 +46,7 @@ class MeaningKind(str, Enum):
     GROUP = "group"             # 本2冊以上・テーマ1
     VALUE = "value"             # 本0冊・テーマ1
     NO_MEANING = "no_meaning"   # 本2冊以上・テーマ0（「特に理由はない」の記録。推薦の根拠には使わない）
+    ARRANGEMENT = "arrangement" # 本2冊以上・テーマ0（本人が述べた並べ方そのもの。推薦の起点・根拠には使わない）
 
 
 class BookStatus(str, Enum):
@@ -97,7 +98,11 @@ MEANING_SHAPE: dict[str, tuple[int, int | None, int]] = {
     MeaningKind.GROUP.value: (2, None, 1),
     MeaningKind.VALUE.value: (0, 0, 1),
     MeaningKind.NO_MEANING.value: (2, None, 0),
+    MeaningKind.ARRANGEMENT.value: (2, None, 0),
 }
+
+# arrangement の並べ方の種類（本人の言葉から取り出す）
+REASON_TYPES = ("author", "genre", "design", "other")
 
 # VIA で経由できる書誌ノードと、その一意キー
 VIA_KEYS: dict[str, str] = {"Subject": "ndl_auth_id", "Person": "ndl_auth_id", "NDC": "code", "Series": "id",
@@ -269,6 +274,7 @@ class MeaningIn(_Model):
     theme_label: str | None = None
     theme_kind: ThemeKind | None = None
     phase: Literal["even", "deep"] | None = None   # 第5部: even（第1段階）/ deep（第2段階）
+    reason_type: Literal["author", "genre", "design", "other"] | None = None   # arrangement の並べ方の種類
 
 
 class MeaningOut(_Model):
@@ -277,6 +283,7 @@ class MeaningOut(_Model):
     kind: MeaningKind
     basis: str = "experience"           # experience（読んだ本）/ expectation（読んでない本についての期待）
     phase: str | None = None            # even / deep（第5部）
+    reason_type: str | None = None      # arrangement の並べ方の種類（author / genre / design / other）
     reason_text: str | None = None
     polarity: int
     confidence: float
@@ -309,20 +316,26 @@ class SessionOut(_Model):
     end_reason: str | None = None                  # all_answered / time_limit
 
 
-class TargetClusterOut(_Model):
-    """問いかけのまとまり（第5部 5.2）。"""
+# 問いのきっかけの型（第5部 5.2）。優先の順。deep は第2段階、read_completed は読み終えた本
+CUE_TYPES = ("outlier", "transition", "interest", "density", "design", "genre", "author")
+CUE_PRIORITY = {t: n for n, t in enumerate(CUE_TYPES, start=1)}
+
+
+class CueOut(_Model):
+    """問いのきっかけ（第5部 5.2。以前の TargetCluster を広げたもの）。"""
     id: str
     session_id: str
-    isbns: list[str]
-    explainability: float
-    order: int | None = None                       # 問う順
-    status: str = "pending"                        # pending / asked / closed / answered / skipped（本がすべて答えありになった）
+    cue_type: str                                  # outlier・transition・interest・density・design・genre・author・deep・read_completed
+    isbns: list[str]                               # 問いに出す本（本棚の読み順）
+    focal_isbns: list[str] = []                    # 焦点の本（「答えあり」を見る本）
+    priority: int | None = None                    # 型の優先（1〜7。read_completed は 0、deep は null）
+    reading_order: int | None = None               # 本棚の読み順（上の段から、左から右へ）での位置
+    order: int | None = None                       # 聞く順
+    status: str = "pending"                        # pending / asked / closed / answered / skipped
     turns: int = 0                                 # 使った往復数
-    kind: str = "even"                             # even（第1段階）/ read_completed（読み終えた本）/ deep（第2段階）
-    reason: str | None = None                      # 違和感の種類（same_meaning・ndc_differs・same_author・bare_run）・followup
-    note: str | None = None                        # LLM に渡す「このまとまりを選んだわけ」（持ち主には言わない）
-    followup_round: int | None = None              # 答えのない本を聞き直すまとまりの回
 
+
+TargetClusterOut = CueOut   # 前の名前（読み出しの互換）
 
 class UtteranceOut(_Model):
     id: str
@@ -416,6 +429,7 @@ class RecommendationOut(_Model):
     batch_id: str | None = None
     display_order: int | None = None
     presented_at: UtcDatetime | None = None
+    reason_shown_at: UtcDatetime | None = None   # 理由を見せた時刻（4.5。本 → 理由の順に見せる）
 
 
 # ============================================================ 本の詳細（書誌）

@@ -128,7 +128,7 @@ def _asked_isbns(session_id: str | None) -> set[str] | None:
     """その対話で問いかけたまとまりの本（baseline の起点をそろえる。4.7）。対話がなければ None（限らない）。"""
     if not session_id:
         return None
-    return {i for c in _repo().target_clusters(session_id) if c.status != "skipped" for i in c.isbns}
+    return {i for c in _repo().cues(session_id) if c.status in ("asked", "closed", "answered") for i in c.isbns}
 
 
 def _shown_list(db: Session, participant_id: str, session_id: str) -> list[dict]:
@@ -223,6 +223,16 @@ def present(recommendation_id: str, db: Session = Depends(get_db),
         order = rec.get("presented_count", 0) + 1
         _call(_repo().mark_presented, recommendation_id, order)
     return {"id": recommendation_id, "isbn": rec["isbn"], "layout_id": row.id, "anchor_isbn": rec["anchor_isbn"]}
+
+
+@router.post("/{recommendation_id}/reason_shown")
+def reason_shown(recommendation_id: str, participant_id: str = Depends(resolve_participant_id)):
+    """カードの「理由を見る」を押した時刻を残す（4.5。本 → 理由の順に見せる）。"""
+    rec = _call(_repo().get_recommendation, recommendation_id)
+    if rec is None or rec["user_id"] != participant_id:
+        raise HTTPException(status_code=404, detail="この本棚の推薦ではありません")
+    _call(_repo().mark_reason_shown, recommendation_id)
+    return {"id": recommendation_id}
 
 
 # ------------------------------------------------------------ 研究者用: 推薦の記録（/research/recommendations）

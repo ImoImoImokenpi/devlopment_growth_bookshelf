@@ -81,6 +81,7 @@
 | 機能 | 状況 | メモ |
 |---|---|---|
 | 第1段階: 問いのきっかけ（7つの型） | ✅ | 浮いているもの・変わり目・興味に関する並び・本の密度・デザインとしての並び（表紙の色）・ジャンル・著者でそろえる、を本棚のデータから決まった手順で見つける（同じ本棚なら同じ一覧）。焦点が重なるものは整理し、どの焦点にも入らない本は両隣と一緒に足す（全部の本に届く）。聞く順は型の優先 → 本棚の読み順 |
+| 隣どうしの決め方 | ✅ | 知識グラフに保存してある「隣り合う」（ADJACENT_TO。今の並び）で決める。空きマスや眠っている本を挟んだところで並びが切れ、両側は別の並びとして聞く。「本の密度」だけは離れた本もまとめる |
 | 最初の問いはサーバーが作る | ✅ | 「『A』『B』『C』と並んでいますね。この並びについて教えてください。」など決まった形。型の言葉は出さない。LLM はつなぎの一言と開いた深掘りだけ |
 | 問いの検証 | ✅ | 禁止語（浮い・ジャンル・著者・作家・色・まとめ など）・『』の書名・問いは1つ・理由の候補を示さない・字数。通らなければ1回出し直し、だめなら決まった文（question_fallback） |
 | 飛ばす・終わる | ✅ | 焦点の本がすべて答えありのきっかけは飛ばす。全部の本に答えが出るか、25分（`config/dialogue.json`）か、聞くきっかけがなくなったら第2段階へ |
@@ -103,12 +104,16 @@
 |---|---|---|
 | 観点（Facet） | ✅ | 意味づけを確かめた直後に裏で作る。本人の発話に根ざさない観点・NDL の典拠に完全一致しない件名は捨てる。改訂より前の意味づけには `scripts/backfill_facets.py` で作る（本番は未実行） |
 | 候補を集める | ✅ | 書誌の道（起点の本の著者・件名・シリーズ・分類。ノードごとに新しい順に10冊）と意味の道（観点ごとに8冊）。分類は候補が20冊未満のときだけ。1人の著者は3冊まで |
+| 候補から外す本 | ✅ | 本棚にある・あった本、「いらない」と答えた本、手持ちと同じ書名の本、続きの巻（下巻・中巻・2巻目以降で、同じシリーズのそれより前の巻を持っていない本。巻は NDL の巻、なければ書名から） |
 | 照合（本人の言葉 × 内容紹介） | ✅ | 意味の道だけで来た候補に、第1段（埋め込みの最大値）→ 第2段（LLM の「あり／なし」を ID つきで）。判定は FitJudgment に残して使い回す |
 | 内容紹介 | ✅ | openBD → Google Books（`graph/kg/description.py`）。BookDescription に残す |
 | 点数 | ✅ | 意味づけの強さ・書誌の近さ（共有ノードの idf の合計。NDL の総件数から）・内容の合い方を正規化して同じ重みで平均 |
 | 選び方 | ✅ | MMR と制約（著者の重なり・同じ起点2冊まで・思い入れの起点1冊まで）で機械的に3冊。LLM には選ばせない |
-| 理由 | ✅ | LLM は理由の文と引用の ID だけを書き、引用・内容紹介の文はサーバーが原文を差し込む。検証で落ちたら MMR の順で次の本に入れ替える |
-| 見せ方 | ✅ | 「終わる」のあと、種が飛んで 100% になり、1冊ずつ起点の本の右隣に置き、推薦のもとの本からツタが伸びて本が育ったら、本の詳細と内容紹介のモーダルでアンケート（理由の前）への回答を促し、「理由を見る」で理由を出してアンケート（理由のあと）への回答を促し、「閉じる」で次のツタへ（reason_shown_at を残す。3回）。作るとき（`/generate`）は置かず、見せるとき（`/{id}/present`）に置く |
+| テーマの網羅 | ✅ | 3冊の枠を上位のテーマに1冊ずつ配る（最も強いテーマから3冊とも出ないように）。テーマが3つ未満ならサント・ラグ式で配る。テーマは選んだ経路の意味づけから（Theme・件名に統合したテーマ・connection・それ以外は意味づけ1つ）、重みは支える本の冊数。制約で選べなくなったテーマの枠は配り直す。baseline は使わない。`theme_coverage: false` で MMR だけに戻せる |
+| 理由 | ✅ | LLM は理由の文と引用の ID だけを書き、引用・内容紹介の文はサーバーが原文を差し込む。検証で落ちたら次の本に入れ替える（網羅のときは同じテーマの次の本、なければ配り直し）。80字はプロンプトで頼む目安で、超えても捨てない（空なら捨てる） |
+| 表紙のない本 | ✅ | 表紙（NDL → Google Books）を取れない本は推薦せず、次の本にする（裏の3条件も同じ） |
+| 速さ | ✅ | NDL の検索（3本ずつ。間隔は3秒のまま）・照合の判定と理由（4つずつ）・表紙を同時に動かす。結果と記録の順は順番に動かしたときと同じ。段階ごとの秒数を trace.timings とログに残す |
+| 見せ方 | ✅ | 「終わる」のあと、種が飛んで 100% になり、1冊ずつ起点の本の右隣に置く。推薦のもとの本からツタが伸びて本が育ったら、本の詳細（表紙・書名・著者・出版者・出版年・ページ数・シリーズ・訳者など・件名・内容紹介）のモーダルでアンケート（理由の前。手書き）への回答を促し、「理由を見る」で同じモーダルに理由を出してアンケート（理由のあと）への回答を促し、「閉じる」で次のツタへ（reason_shown_at を残す。3回）。作るとき（`/generate`）は置かず、見せるとき（`/{id}/present`）に置く。詳細は `/generate` の応答に足す |
 | 推薦の本の扱い | ✅ | 未読・acquired_via = recommendation で入り、読み終えるまで対話・意味づけ・推薦の材料にしない（眠っている本）。「新」の札が付いているあいだ、選ぶと理由のカードを出す |
 | 4条件 | ✅ | proposed（見せる）と、裏で作る baseline・no_facets・no_content_check。同じ候補の検索結果を使い回す |
 | 前の版のおすすめ（`/recommend/auto`・concept・対話中の「本を入れて」・仮置き） | ⏸ | API（`routers/recommend.py`）は残っているが、画面からは呼ばない |
@@ -117,7 +122,7 @@
 
 | データベース | 中身 |
 |---|---|
-| `bookshelf`（確定スキーマ。`graph/kg/`） | 書誌（Book・Person・Subject・NDC・Series・Publisher）、所持と配置（OWNS・PLACED_IN・ADJACENT_TO）、対話（Session・Utterance・TargetCluster）、意味づけ（Meaning・Theme・Facet・CHERISHES）、推薦（Recommendation・RecommendationRun・FitJudgment・RecommendationRejection・BookDescription）、ログ（MeaningEvent）。スキーマは `docs/knowledge_graph_schema.md`、制約は `scripts/kg_migrate.py` |
+| `bookshelf`（確定スキーマ。`graph/kg/`） | 書誌（Book・Person・Subject・NDC・Series・Publisher）、所持と配置（OWNS・PLACED_IN・ADJACENT_TO）、対話（Session・Utterance・Cue（以前の TargetCluster））、意味づけ（Meaning・Theme・Facet・CHERISHES）、推薦（Recommendation・RecommendationRun・FitJudgment・RecommendationRejection・BookDescription）、ログ（MeaningEvent）。スキーマは `docs/knowledge_graph_schema.md`、制約は `scripts/kg_migrate.py` |
 | `neo4j`（今のアプリのグラフ。`graph/main_kg/` など） | 本の特徴・概要（BookSummary）・前の版の意味づけ（Concept）・対話の記録（DialogueSession・Turn）・評価の前後の記録 |
 | `bookshelftest` | テスト用（毎回空にする） |
 
@@ -127,15 +132,16 @@
 | 埋め込み（テーマの統合・照合の第1段） | ✅ 手元で計算（`graph/kg/embedding.py`）。MiniLM（既定）と Ruri v3 130m・310m を設定で切り替え。Theme・Subject の埋め込みはモデルごとのプロパティ（`embedding_minilm` など） |
 | 時点指定（ある時刻の並び・意味づけ） | ✅ `get_graph_as_of` |
 | 実験の開始 | ✅ `/research/experiment/start`。開始より前の意味づけ・推薦は使わない |
+| 本番の移行 | ✅ 2026-11-20 に `bookshelf` へ `scripts/kg_migrate.py` を実行（Cue・Facet の制約、以前の TargetCluster 63件を Cue に） |
 
 ### 2.8 評価のための記録
 
 | 機能 | 状況 | メモ |
 |---|---|---|
-| 推薦の回の記録（trace） | ✅ | 候補・観点・照合の判定と通過数・点数・MMR の順・理由の書き直し・重みの感度分析（`RecommendationRun.trace`） |
+| 推薦の回の記録（trace） | ✅ | 候補・観点・照合の判定と通過数・点数・MMR の順・テーマの網羅（theme_coverage・theme_keys・allocation）・理由の書き直し・重みの感度分析（網羅を外したときの3冊も）・段階ごとの秒数（`RecommendationRun.trace`）。推薦ごとに theme_key も残す |
 | 研究者用の推薦の記録の画面 | ✅ | `/research/recommendations`（`pages/RecommendationTrace.js`）。合言葉（環境変数 `RESEARCH_KEY`、ヘッダ `X-Research-Key`）で守る。前の版の記録は推薦した本と設定だけ出す |
-| 対話のログ | ✅ | MeaningEvent の cluster_start（違和感の種類つき）・cluster_end・phase_end・cherish_choice・cherish_none と、意味づけの確認の操作 |
-| 評価の集計 | ✅ | `scripts/recommendation_metrics.py`: 書誌的な距離・条件どうしの重なり・本1冊あたりの往復数・照合の通過率・重みの感度分析 |
+| 対話のログ | ✅ | MeaningEvent の cue_start（型・焦点の本）・cue_end・cue_skipped・question_fallback・phase_end・cherish_choice・cherish_none・written_meaning・confirm_book と、意味づけの確認の操作 |
+| 評価の集計 | ✅ | `scripts/recommendation_metrics.py`: 書誌的な距離・条件どうしの重なり・本1冊あたりの往復数・照合の通過率・重みの感度分析・テーマの網羅（使われたテーマの数・推薦に出たテーマの割合）。`scripts/cue_metrics.py`: 問いのきっかけの型ごと |
 | 第三者判定用の CSV | ✅ | `scripts/export_judgement_csv.py`（条件名を伏せ、ランダムな順。キーは別ファイル） |
 | 埋め込みモデルの比較 | ✅ | `scripts/make_labeling_sheet.py`（判定データの表）→ 研究者が label を埋める → `scripts/compare_embeddings.py`（AUC・分布・しきい値の候補・時間） |
 | 対話の始まりと終わりの状態・育ちの振り返り | ✅ | 前の版からのもの（`graph/evaluation/`、`/evaluation/*`、見出しの「🌱 育ちを見る」） |
@@ -145,7 +151,8 @@
 
 | 場所 | 中身 |
 |---|---|
-| 対話の第1段階 | まとまりごとの問いと返事（`{message, move_on}`） |
+| 対話の第1段階 | つなぎの一言と深掘り（`{message, move_on}`）。最初の問いはサーバーが作る |
+| 対話の第2段階 | 書いた思い入れの短いラベル |
 | 意味づけ | まとまりの発話からの取り出し・外した本の言い直しの候補 |
 | 観点 | 意味づけごとの観点・件名・検索語 |
 | 照合の第2段 | 本人の言葉と内容紹介の「あり／なし」 |
@@ -160,20 +167,21 @@
 
 | 項目 | 状況 |
 |---|---|
-| 本番の知識グラフの移行（Facet の制約・FitJudgment のインデックス） | ❌ 未実行（`scripts/kg_migrate.py --database neo4j --production`） |
 | 改訂より前の意味づけの観点 | ❌ 未作成（`scripts/backfill_facets.py --apply`。実際の LLM を呼ぶ）。作るまで、それらの意味づけからの推薦は書誌の道だけ |
 | 照合のしきい値（stage1_floor）・テーマの統合のしきい値 | 🟡 MiniLM 用の値のまま。判定データ（`backend/evaluation_exports/fit_labels.csv`、50組）の label を埋めて、モデルと一緒に決める |
 | 照合の第2段の温度 | 🟡 LLM の呼び出しに温度を指定する口がないので、API の既定のまま |
 | 対話の設定の仮の値 | 🟡 explainable_threshold・color_delta_e・本の密度のしきい値・25分は予備実験で決める |
-| 表紙の色 | ❌ 未計算（`scripts/compute_cover_lab.py --apply`）。計算するまで「デザインとしての並び」は出ない |
-| 実際の LLM・ブラウザでの通しの確認 | 🟡 自動テストは偽物の LLM で通っている。対話の画面・推薦のモーダル・研究者用の画面の見た目はブラウザで未確認 |
+| 推薦の仮の値 | 🟡 stage1_floor・stage1_keep・mmr_lambda・flat_range・idf_corpus_size と、同時に動かす数（parallel_search 3・parallel_llm 4）は予備実験で決める |
+| 表紙の色 | 🟡 2026-11-20 に計算済み（57冊のうち56冊。1冊は書影がない）。本を加えたら `scripts/compute_cover_lab.py --apply` をもう一度 |
+| 続きの巻の判定 | 🟡 書名から巻を読む決まり（「三体2」なども拾う）を使うので、末尾が数字の書名で巻ではない本も外れることがある |
+| 実際の LLM・ブラウザでの通しの確認 | 🟡 自動テストは偽物の LLM で通っている。対話の画面・推薦のモーダル（詳細・アンケートの案内）・研究者用の画面の見た目と、推薦の速さは実際の LLM・NDL・ブラウザで未確認 |
 | 意味づけを育てる（合わせる・分ける・名前を変える） | ❌ 見送り |
 
 ---
 
 ## 4. テストとスクリプト
 
-テスト: `backend/tests/`（unittest。199件）。`cd backend && ./venv/Scripts/python.exe -m unittest discover -s tests -t .`。
+テスト: `backend/tests/`（unittest。216件）。`cd backend && ./venv/Scripts/python.exe -m unittest discover -s tests -t .`。
 知識グラフのテストは Neo4j の `bookshelftest` を使い、LLM と外部 API は偽物。
 
 | スクリプト（`backend/scripts/`） | 用途 |
@@ -212,9 +220,10 @@
 | 本棚の切り替え | `frontend/src/components/shelves/ShelfSwitcher.js`、`context/ShelvesContext.js` |
 | 本棚の共有状態（選んだ本・強調・つながり） | `frontend/src/context/ShelfWorkspaceContext.js` |
 | 本棚 API | `backend/routers/bookshelf.py`、`routers/shelves.py` |
-| 対話 | `backend/routers/dialogue.py`、`graph/kg/dialogue_flow.py`（進行）、`graph/kg/dialogue_plan.py`（まとまり・違和感） |
+| 対話 | `backend/routers/dialogue.py`、`graph/kg/dialogue_flow.py`（進行・問いの検証）、`graph/kg/dialogue_plan.py`（問いのきっかけ） |
 | 意味づけ | `backend/routers/meanings.py`、`graph/kg/meaning_service.py`、`graph/kg/facets.py`（観点） |
-| 推薦 | `backend/routers/recommendations.py`、`graph/kg/recommender.py`、`graph/kg/description.py`、`graph/kg/ndl.py` |
+| 推薦 | `backend/routers/recommendations.py`、`graph/kg/recommender.py`（段階A〜C・テーマの網羅）、`graph/kg/description.py`、`graph/kg/ndl.py` |
+| 表紙の色 | `backend/graph/kg/cover_color.py`、`scripts/compute_cover_lab.py` |
 | 確定スキーマの読み書き | `backend/graph/kg/repository.py`（1関数1クエリ）、`models.py`、`migrate.py` |
 | 設定 | `backend/config/dialogue.json`・`meaning.json`・`recommend.json`・`question_weights.json` |
 | 研究者用 | `backend/routers/research.py`（実験の開始）、`backend/researcher.py`（合言葉） |

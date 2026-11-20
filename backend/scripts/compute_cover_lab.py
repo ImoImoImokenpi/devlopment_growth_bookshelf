@@ -14,8 +14,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (growth-bookshelf research tool)"}
-
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -28,6 +26,8 @@ def main() -> None:
     from graph.kg.cover_color import average_lab, format_lab
     from migrations import run_migrations
     from models import RegisteredBook
+    from routers.search import _ndl_service
+    headers = _ndl_service.COVER_HEADERS   # 書影の取り方はアプリと同じ（NDL のサムネイルは Referer がないと 403）
 
     run_migrations(engine)
     db = SessionLocal()
@@ -43,7 +43,7 @@ def main() -> None:
         done = 0
         for b in books:
             try:
-                r = requests.get(b.cover, timeout=8, headers=HEADERS)
+                r = requests.get(b.cover, timeout=8, headers=headers)
                 data = r.content if r.ok and "image" in r.headers.get("content-type", "") else None
             except Exception as e:  # noqa: BLE001
                 print(f"{b.isbn}: 取れませんでした（{e}）")

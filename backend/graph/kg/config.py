@@ -103,6 +103,9 @@ class RecommendSettings:
     ndc_only_when_fewer_than: int = 20 # 候補がこの冊数より少ないときだけ分類（NDC）でも探す
     max_per_author: int = 3            # 1人の著者から残す候補の数の上限
     candidate_cache_hours: float = 24  # 段階A の検索結果を使い回す時間
+    # 並行（結果は変えない。順番に処理したときと同じ結果になる）。既定の1は順番に（テスト）。config/recommend.json で増やす
+    parallel_search: int = 1           # NDL の検索を同時に投げる数（投げる間隔は ndl.MIN_INTERVAL のまま）
+    parallel_llm: int = 1              # 照合の判定・理由を同時に書かせる数
     # 照合（4.3）
     stage1_floor: float = 0.2          # 第1段（埋め込み）の値の下限（意味の道だけで来た候補）
     stage1_keep: int = 30              # 意味づけごとに第2段へ進める上位の数

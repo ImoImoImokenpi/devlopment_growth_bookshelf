@@ -45,6 +45,7 @@ import unicodedata
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from pydantic import BaseModel
@@ -403,6 +404,14 @@ class CandidateCache:
 _shared_cache = CandidateCache()
 
 
+def _pmap(fn, items: list, workers: int) -> list:
+    """fn を items に当てた結果を items の順で返す。workers が2以上なら同時に動かす（外部 API・LLM の待ち時間を重ねる）。"""
+    if workers <= 1 or len(items) <= 1:
+        return [fn(x) for x in items]
+    with ThreadPoolExecutor(max_workers=min(workers, len(items)), thread_name_prefix="recommend") as ex:
+        return list(ex.map(fn, items))
+
+
 class RecommendError(RuntimeError):
     """推薦を作れなかった（起点がない・候補がない）。message は画面に出せる文。"""
 
@@ -606,8 +615,24 @@ class Recommender:
                     strength=None, label=b["label"], key=b["key"], value=b["value"], rel=b["rel"], seed_bib=bib))
         return out
 
-    def _query(self, label: str, value: str) -> tuple[list[BookIn], int | None]:
+    def _fetch_ahead(self, queries: list[tuple[str, str]]) -> dict[tuple[str, str], Exception]:
+        """問い合わせを parallel_search 本ずつ同時に投げ、結果を使い回せるようにしておく。失敗したものはその例外を返す
+        （同じ問い合わせをもう一度待たないため）。parallel_search が1なら何もしない（下の順番の処理で引く）。"""
+        if self.settings.parallel_search <= 1:
+            return {}
+
+        def one(q):
+            try:
+                self._query(*q)
+                return None
+            except Exception as e:  # noqa: BLE001
+                return e
+        return {q: e for q, e in zip(queries, _pmap(one, queries, self.settings.parallel_search)) if e is not None}
+
+    def _query(self, label: str, value: str, failed: dict | None = None) -> tuple[list[BookIn], int | None]:
         """1つの問い合わせ（使い回せる結果があればそれ）。出版年の新しい順に並べて返す。シリーズは書名で探す。"""
+        if failed and (label, value) in failed:
+            raise failed[(label, value)]
         n = self.settings.search_per_query
         key = (label, value, n)
         hit = self.cache.get(key, self.settings.candidate_cache_hours * 3600)
@@ -706,6 +731,12 @@ class Recommender:
                 by_facet.setdefault(sp.facet_id, []).append(sp)
         node_log, facet_log = [], []
         step = 50 / max(1, len(order) + len(by_facet))
+        # 分類（NDC）以外の問い合わせを先に同時に投げておく（結果は self.cache に入る。処理と記録は下で今までどおりの順に）
+        ahead = [(label, sps[0].value) for (label, _), sps in order if label != "NDC"]
+        for fid in sorted(by_facet):
+            for sp in by_facet[fid]:
+                ahead += self._node_queries(sp.label, sp.value)
+        failed = self._fetch_ahead(list(dict.fromkeys(ahead)))
         done = 0
         for (label, key), sps in order:
             log = {"node": f"{label}:{key}", "value": sps[0].value, "searched": False, "hits": 0, "kept": 0,
@@ -719,7 +750,7 @@ class Recommender:
             self._progress(progress, 12 + step * (done - 1), 12 + step * done,
                            f"{what}「{sps[0].value}」で本を探しています", basis_isbns=log["anchors"])
             try:
-                books, total = self._query(label, sps[0].value)
+                books, total = self._query(label, sps[0].value, failed)
             except Exception as e:  # noqa: BLE001
                 log["error"] = str(e)[:200]
                 continue
@@ -760,7 +791,7 @@ class Recommender:
                          "error": None}
                     flog["queries"].append(q)
                     try:
-                        books, total = self._query(index, value)
+                        books, total = self._query(index, value, failed)
                     except Exception as e:  # noqa: BLE001
                         q["error"] = str(e)[:200]
                         continue
@@ -908,19 +939,19 @@ class Recommender:
             keep += [(c.fit_by_meaning[mid][0], mid, c.isbn) for c in ranked]
         keep.sort(key=lambda x: (-x[0], x[2], x[1]))
         cached = self.repo.fit_judgments(user_id, [(m, i) for _, m, i in keep])
-        budget = s.stage2_max_per_run
         by_isbn = {c.isbn: c for c in meaning_only}
+        # 新しく判定する組（上から stage2_max_per_run 組まで）。判定は1組ずつ独立なので、同時に書かせる
+        todo = [(mid, isbn) for _, mid, isbn in keep if (mid, isbn) not in cached][:s.stage2_max_per_run]
+        fresh = dict(zip(todo, _pmap(lambda t: self.judge(user_id, by_isbn[t[1]], t[0], words.get(t[0], [])),
+                                     todo, s.parallel_llm)))
         judgments = []
         for v, mid, isbn in keep:
             c = by_isbn[isbn]
             j = cached.get((mid, isbn))
             reused = j is not None
             if j is None:
-                if budget <= 0:
-                    j = {"meaning_id": mid, "isbn": isbn, "relation": None, "why": "判定の上限に達した"}
-                else:
-                    budget -= 1
-                    j = self.judge(user_id, c, mid, words.get(mid, []))
+                j = fresh.get((mid, isbn)) or {"meaning_id": mid, "isbn": isbn, "relation": None,
+                                               "why": "判定の上限に達した"}
             c.judgment[mid] = j
             judgments.append({**{k: j.get(k) for k in ("meaning_id", "isbn", "relation", "utterance_id",
                                                         "evidence_id", "why")},
@@ -1316,6 +1347,15 @@ class Recommender:
         trace: dict = {"settings": asdict(s), "labels": {}}
         status, error, saved = "ok", None, []
         rejections: list[dict] = []
+        timings: dict[str, float] = {}
+        trace["timings"] = timings   # 段階ごとの秒数（遅いところを見つけるため）
+        clock = [time.monotonic()]
+
+        def lap(name):
+            now = time.monotonic()
+            timings[name] = round(now - clock[0], 2)
+            clock[0] = now
+
         try:
             ex = self.repo.recommend_exclusions(user_id, ignore_batch=batch_id)
             condition = condition or ex.get("condition") or "proposed"
@@ -1323,12 +1363,16 @@ class Recommender:
             rows = self.seed_rows(user_id) if condition != "baseline" else []
             found = self.generate_candidates(user_id, condition, ex, trace=trace, progress=progress,
                                              seed_isbns=seed_isbns, rows=rows if condition != "baseline" else None)
+            lap("search")
             self._progress(progress, 62, 70, f"見つかった{len(found)}冊の内容紹介を読み、あなたの言葉と照らし合わせています")
             anchor_isbns = {p.anchor_isbn for c in found for p in c.paths} if condition == "baseline" else None
             desc = self.describe(found, anchor_isbns)
             words = self.words({r["meaning_id"]: r for r in rows})
+            lap("describe")
             self.stage1(found, words, condition, {a: desc.get(a) for a in (anchor_isbns or [])})
+            lap("embed")
             kept = self.match(user_id, found, words, condition, trace)
+            lap("judge")
             if not kept:
                 raise RecommendError("起点の本とつながる、まだ持っていない本が見つかりませんでした")
             cands = self.score(kept, condition)
@@ -1350,12 +1394,27 @@ class Recommender:
             trace["rounds"] = rounds
             chosen: list[tuple[Candidate, dict]] = []
             replacements = 0
+
+            def reason(c):
+                rr: list = []
+                result, problems = self.write_reason(user_id, c, cands, info, words, condition, anchors, rr)
+                return result, problems, rr
+
+            # 全部通ったときに選ばれる本（理由は本ごとに独立）を先に同時に書かせる。落ちた本の入れ替えは下で順に
+            first: list[Candidate] = []
+            for c in order:
+                if len(first) >= s.pick:
+                    break
+                if not self._blocked(c, first):
+                    first.append(c)
+            ready = dict(zip((c.isbn for c in first), _pmap(reason, first, s.parallel_llm)))                 if s.parallel_llm > 1 else {}
             for c in order:
                 if len(chosen) >= s.pick:
                     break
                 if self._blocked(c, [x for x, _ in chosen]):
                     continue
-                result, problems = self.write_reason(user_id, c, cands, info, words, condition, anchors, rounds)
+                result, problems, rr = ready.get(c.isbn) or reason(c)
+                rounds += rr
                 rejections += problems
                 if result is None:
                     rounds.append({"isbn": c.isbn, "result": "replaced"})
@@ -1364,6 +1423,7 @@ class Recommender:
                         break
                     continue
                 chosen.append((c, result))
+            lap("reason")
             self._progress(progress, 92, 96, "本棚に置く準備をしています")
             saved = self._save(user_id, condition, chosen, shown=shown, batch_id=batch_id)
             trace["chosen"] = [{k: v for k, v in r.items() if k != "book"} for r in saved]
@@ -1380,6 +1440,8 @@ class Recommender:
             status, error = "error", str(e)[:500]
             raise
         finally:
+            timings["total"] = round(sum(v for k, v in timings.items() if k != "total") + time.monotonic() - clock[0], 2)
+            logger.info("推薦 %s %s: %s", condition, user_id, timings)
             try:
                 self.repo.save_recommendation_run(
                     user_id, run_id, condition=condition, status=status, error=error,

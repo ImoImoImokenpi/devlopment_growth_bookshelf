@@ -11,6 +11,8 @@
   "ndc_only_when_fewer_than": 20,
   "max_per_author": 3,
   "candidate_cache_hours": 24,
+  "parallel_search": 3,
+  "parallel_llm": 4,
   "stage1_floor": 0.2,
   "stage1_keep": 30,
   "stage2_max_per_run": 60,

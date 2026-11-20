@@ -350,6 +350,23 @@ class ReasonTest(RecommenderTestBase):
         self.assertEqual([g["isbn"] for g in got], [i for i in order if i != nb(1).isbn][:2])
         self.assertIn({"isbn": nb(1).isbn, "result": "replaced"}, run["rounds"])
 
+    def test_parallel_gives_same_result(self):
+        """NDL の検索・理由を同時に動かしても、順番に動かしたときと同じ本・同じ理由・同じ記録の順になる。"""
+        def reason(p, n):
+            return {**good_reason(p), "quote_id": "x"} if p["book"]["title"] == "候補1" else good_reason(p)
+
+        def rounds():
+            runs = self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t ORDER BY x.at DESC, x.id")
+            return [{k: r.get(k) for k in ("isbn", "attempt", "result")} for r in json.loads(runs[0]["t"])["rounds"]]
+
+        seq, _ = self.run_rec(reason, batch_id="B1")
+        seq_rounds = rounds()
+        self.q("MATCH (x:RecommendationRun) DETACH DELETE x")
+        par, _ = self.run_rec(reason, batch_id="B1", settings=replace(SETTINGS, parallel_llm=4, parallel_search=3))
+        self.assertEqual([(g["isbn"], g["reason_text"]) for g in seq], [(g["isbn"], g["reason_text"]) for g in par])
+        self.assertEqual(seq_rounds, rounds())
+        self.assertIn("timings", json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"]))
+
     def test_bibliographic_candidate_with_negative_judgment_cannot_use_content(self):
         """書誌の道の候補は照合で落ちないが、判定が「なし」なら content の理由は検証で落ちる。"""
         desc = FakeDescriber({nb(1).isbn: "転職の迷いを描く。"})

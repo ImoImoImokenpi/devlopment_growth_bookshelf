@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import uuid
@@ -188,13 +189,16 @@ async def generate(background_tasks: BackgroundTasks, progress_id: str | None = 
 
     recs = await run_in_threadpool(_call, make_proposed)
     background_tasks.add_task(make_hidden_conditions, participant_id, batch_id, session_id, seed_isbns)
-    out = []
-    for r in recs:
-        cover = None
+    async def cover_of(isbn):
         try:
-            cover = await fetch_cover(r["isbn"])
+            return await fetch_cover(isbn)
         except Exception as e:  # noqa: BLE001 - 表紙がなくても置ける
-            logger.info("表紙を取れませんでした %s: %s", r["isbn"], e)
+            logger.info("表紙を取れませんでした %s: %s", isbn, e)
+            return None
+
+    covers = await asyncio.gather(*(cover_of(r["isbn"]) for r in recs))   # 表紙は同時に取る
+    out = []
+    for r, cover in zip(recs, covers):
         reg = _register(db, r["book"], participant_id, cover)   # 書誌の登録だけ（本棚にはまだ置かない）
         db.commit()
         out.append({k: v for k, v in r.items() if k != "book"} | {"cover": reg.cover, "layout_id": None})

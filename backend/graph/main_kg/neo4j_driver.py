@@ -22,8 +22,10 @@ class Neo4jDriver:
             cls._instance = cls()
         return cls._instance
 
-    def session(self, database: str = "neo4j"):
-        return self._driver.session(database=database)
+    def session(self, database: str | None = None):
+        # 試し用の環境では環境変数 APP_NEO4J_DATABASE で別のデータベースに向けられる（既定は "neo4j"）
+        import os
+        return self._driver.session(database=database or os.environ.get("APP_NEO4J_DATABASE", "neo4j"))
 
 
 # モジュールレベル互換（既存の呼び出し元を変更なしで動作させる）

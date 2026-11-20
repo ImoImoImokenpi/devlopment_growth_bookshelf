@@ -50,15 +50,23 @@ def get_recommender():
     return _recommender
 
 
+_main_loop: asyncio.AbstractEventLoop | None = None   # /generate が覚えるアプリのイベントループ
+
+
 def _cover_from_thread(isbn: str) -> str | None:
-    """推薦（run_in_threadpool・BackgroundTasks のスレッドで動く）から表紙を確かめる。アプリのイベントループで
-    fetch_cover を動かす。ループの外（スクリプトなど）では確かめず、表紙ありとして扱う（"unchecked"）。"""
-    from anyio import from_thread
+    """推薦（どのスレッドで動いていても。並行に動かすスレッドを含む）から表紙を確かめる。
+    /generate で覚えたアプリのイベントループで fetch_cover を動かし、結果を待つ。
+    ループを覚えていない（スクリプトなど）・ループのスレッドから呼ばれたときは確かめず、表紙ありとして扱う（"unchecked"）。"""
     from routers.search import fetch_cover
-    try:
-        return from_thread.run(fetch_cover, isbn)
-    except RuntimeError:
+    loop = _main_loop
+    if loop is None or loop.is_closed():
         return "unchecked"
+    try:
+        if asyncio.get_running_loop() is loop:
+            return "unchecked"
+    except RuntimeError:
+        pass
+    return asyncio.run_coroutine_threadsafe(fetch_cover(isbn), loop).result(timeout=120)
 
 
 def _repo():
@@ -194,6 +202,9 @@ async def generate(background_tasks: BackgroundTasks, progress_id: str | None = 
     experience の意味づけがなければ no_seeds の回を残して 0冊を返す（画面は UI の評価の案内に進む）。"""
     from graph.recommendation import progress
     from routers.search import fetch_cover
+
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()   # 推薦のスレッドから表紙を確かめるため
 
     if session_id:
         runs = await run_in_threadpool(_call, _repo().session_runs, session_id)

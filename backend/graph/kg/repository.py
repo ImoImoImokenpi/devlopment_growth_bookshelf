@@ -900,6 +900,19 @@ class KnowledgeGraphRepository:
             {"uid": user_id}, read=True,
         )
 
+    def shelf_adjacency(self, user_id: str) -> list[list[str]]:
+        """利用者の本棚で今隣り合っている本の組（ADJACENT_TO、valid_to が空）。向きはない（[小さい ISBN, 大きい ISBN]）。
+        空きマスを挟んだ本は隣り合わない（update_shelf_state が作らない）。"""
+        rows = self._run(
+            """
+            MATCH (:User {id: $uid})-[:HAS_SHELF]->(s:Shelf)
+            MATCH (a:Book)-[r:ADJACENT_TO {shelf_id: s.id}]->(b:Book) WHERE r.valid_to IS NULL
+            RETURN a.isbn AS a, b.isbn AS b
+            """,
+            {"uid": user_id}, read=True,
+        )
+        return [sorted((r["a"], r["b"])) for r in rows]
+
     def shelf_bib_material(self, user_id: str) -> dict[str, dict]:
         """問いのきっかけ（第5部 5.2）の材料: isbn → {authors: [典拠 ID]（著者だけ。訳者などは除く）,
         ndc: いちばん細かい NDC（桁の多いもの。同じ桁なら小さいもの）}。"""

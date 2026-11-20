@@ -71,6 +71,16 @@ class DetectCuesTest(unittest.TestCase):
                   explain={("x1", "x2"): 0.0, ("x2", "x3"): 0.0, ("x1", "x3"): 0.0})
         self.assertEqual([c["cue_type"] for c in got], ["design"])
 
+    def test_gap_breaks_the_row(self):
+        # 同じ段でも、隣り合っていない（空きマスを挟む）ところで並びが切れる。切れた両側は別の並び
+        got = run([["a", "b", "c", "d"]], ndc={k: "913" for k in "abcd"})
+        self.assertIn(("genre", list("abcd"), list("abcd")), brief(got))   # 続いていれば4冊で1つのジャンル
+        got = detect_cues(shelf(["a", "b", "c", "d"]), {k: {"ndc": "913", "authors": []} for k in "abcd"},
+                          lambda pairs: [0.0] * len(pairs), {}, S, adjacent=[["a", "b"], ["c", "d"]])
+        self.assertNotIn("genre", [c["cue_type"] for c in got])        # 2冊ずつでは「ジャンル」にならない
+        # b と c を1つの並びとして聞かない（本の密度は、離れた本もまとめる型なので別）
+        self.assertTrue(all(not ({"b", "c"} <= set(c["isbns"])) for c in got if c["cue_type"] != "density"))
+
     def test_same_list_every_time_and_order(self):
         rows = [["c1", "y", "c2", "p", "q"], ["a1", "a2", "b1", "b2"]]
         ndc = {"c1": "596", "y": "946", "c2": "596", "a1": "913", "a2": "913", "b1": "289", "b2": "289"}
@@ -86,6 +96,14 @@ class FindCuesTest(KgTestCase):
         books = [book(n, authors=[A]) for n in (1, 2)] + [book(n, authors=[person(f"作家{n}", f"p{n}")]) for n in (3, 4, 5)]
         self.setup_user_with_books(books)
         self.shelf([[1, 2, 3], [4, 5]], 1)
+
+    def test_empty_cell_from_graph(self):
+        # 2段目の本4と本5のあいだに空きマス → 隣り合わない（ADJACENT_TO がない）ので、同じ並びにしない
+        self.shelf([[1, 2, 3], [4, None, 5]], 2)
+        self.assertNotIn(sorted([isbn(4), isbn(5)]), self.repo.shelf_adjacency(USER))
+        got = find_cues(self.repo, USER, S)
+        self.assertTrue(all(not ({isbn(4), isbn(5)} <= set(c["isbns"])) for c in got if c["cue_type"] != "density"))
+        self.assertEqual({i for c in got for i in c["focal_isbns"]}, {isbn(n) for n in range(1, 6)})
 
     def test_from_graph_and_dormant_books_left_out(self):
         got = find_cues(self.repo, USER, S)

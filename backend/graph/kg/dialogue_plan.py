@@ -3,7 +3,10 @@
 卒業研究で見られた7つの並び方の型を、本棚のデータから決まった手順で見つける。型はシステムがどこを聞くかを
 決めるためだけに使い、問いの文にも LLM にも出さない（5.5）。同じ本棚からは、何度作っても同じ一覧になる。
 
-隣どうしの判定（同じ段で隣り合う2冊）:
+隣どうしは、知識グラフに保存してある「隣り合う」（ADJACENT_TO。今の並び）で決める。空きマスを挟んだ本や、
+あいだに眠っている本がある本は隣り合わないので、並びはそこで切れる（切れた先は別の並びとして扱う）。
+
+隣どうしの判定（隣り合う2冊）:
   説明できる … 同じ著者×3＋同じ件名×2＋同じシリーズ×3（config/question_weights.json）が explainable_threshold 以上
   同じ分類   … いちばん細かい NDC の上3桁が同じ
   つながる   … 説明できる か 同じ分類
@@ -76,17 +79,27 @@ def _runs(row: list[str], linked) -> list[list[str]]:
 
 
 def detect_cues(books: list[dict], material: dict[str, dict], explain, colors: dict[str, list[float]],
-                settings: DialogueSettings) -> list[dict]:
+                settings: DialogueSettings, adjacent=None) -> list[dict]:
     """きっかけの一覧（聞く順）: [{cue_type, isbns, focal_isbns, priority, reading_order}]。
     books: 段・位置のある本（shelf_books）。material: isbn → {authors, ndc}。
-    explain(pairs) → 組ごとの「説明できる」得点の一覧。colors: isbn → Lab。"""
+    explain(pairs) → 組ごとの「説明できる」得点の一覧。colors: isbn → Lab。
+    adjacent: 隣り合う本の組（repository.shelf_adjacency）。None なら同じ段で位置の続く本を隣とみなす（テスト用）。"""
     s = settings
     order = sorted((b for b in books if b.get("tier") is not None), key=lambda b: (b["tier"], b["position"], b["isbn"]))
     reading = {b["isbn"]: n for n, b in enumerate(order)}
-    rows: dict[int, list[str]] = {}
+    # 並び: 同じ段で、隣り合う本が続く範囲（空きマス・眠っている本のところで切れる）
+    adj = None if adjacent is None else {frozenset(p) for p in adjacent}
+    pos = {b["isbn"]: (b["tier"], b["position"]) for b in order}
+    rows_list: list[list[str]] = []
     for b in order:
-        rows.setdefault(b["tier"], []).append(b["isbn"])
-    rows_list = [rows[t] for t in sorted(rows)]
+        i = b["isbn"]
+        prev = rows_list[-1][-1] if rows_list else None
+        joined = prev is not None and pos[prev][0] == pos[i][0] and (
+            frozenset((prev, i)) in adj if adj is not None else pos[i][1] == pos[prev][1] + 1)
+        if joined:
+            rows_list[-1].append(i)
+        else:
+            rows_list.append([i])
 
     # 隣どうし（と、浮いているものの判定に使う1冊とばしの組）の「説明できる」得点
     pairs = sorted({(r[i], r[i + 1]) for r in rows_list for i in range(len(r) - 1)}
@@ -196,7 +209,8 @@ def find_cues(repo, user_id: str, settings: DialogueSettings | None = None,
     books = [b for b in repo.shelf_books(user_id) if b["tier"] is not None]
     if not books:
         return []
-    cues = detect_cues(books, repo.shelf_bib_material(user_id), repo.pair_explainability, colors or {}, s)
+    cues = detect_cues(books, repo.shelf_bib_material(user_id), repo.pair_explainability, colors or {}, s,
+                       adjacent=repo.shelf_adjacency(user_id))
     for n, c in enumerate(cues):
         c.update({"id": str(uuid.uuid4()), "order": n, "status": "pending"})
     return cues

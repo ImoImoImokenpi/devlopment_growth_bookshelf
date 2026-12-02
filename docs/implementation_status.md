@@ -51,6 +51,7 @@
 |---|---|
 | 本棚の作成・名前の変更・切り替え（見出しのドロップダウン） | ✅ |
 | 本棚の削除（本が1冊もない本棚だけ。本棚が1つだけのときは消せない） | ✅ 最初の本棚は中身（これまでのデータ）を残して一覧から外す。本棚が1つもなくなると戻る |
+| 利用者（P00・P01…）の切り替え・利用者を加える（研究者用） | ✅ 見出しの本棚メニューの「利用者」。研究者の合言葉（`RESEARCH_KEY`）を毎回入れたときだけ一覧（`GET /research/participants`）が出て、開く・新しい ID を加える（`POST /research/participants`。最初の本棚だけをつくる）ができる。合言葉はブラウザに覚えない。切り替える前に保存待ちの並びを保存し、その利用者が前に開いていた本棚を開く。使い方の案内は利用者ごとに初回に出る |
 | 本を別の本棚へ移す（1冊・まとめて） | ⏸ 画面から外した（本の詳細の欄・まとめて選んだときのメニュー）。API（`POST /shelves/move-book`）と `ShelvesContext.moveBookToShelf` は残してある |
 
 ### 2.3 本を集める
@@ -181,7 +182,7 @@
 
 ## 4. テストとスクリプト
 
-テスト: `backend/tests/`（unittest。216件）。`cd backend && ./venv/Scripts/python.exe -m unittest discover -s tests -t .`。
+テスト: `backend/tests/`（unittest。222件）。`cd backend && ./venv/Scripts/python.exe -m unittest discover -s tests -t .`。
 知識グラフのテストは Neo4j の `bookshelftest` を使い、LLM と外部 API は偽物。
 
 | スクリプト（`backend/scripts/`） | 用途 |

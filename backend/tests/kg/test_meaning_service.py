@@ -131,6 +131,56 @@ class ScenarioTest(ScenarioBase):
         ans = [(e["round"], e.get("accepted"), e.get("declined")) for e in self.events("extension_answer")]
         self.assertEqual(ans, [(1, 1, 2), (2, 0, 1)])
 
+    def test_extension_by_book_text_reaches_books_without_meanings(self):
+        """3.3 の点数②: 意味づけのない本も、テーマのラベルと書名・件名・内容紹介の類似度で提案に出る。どちらで出たかを残す。"""
+        _, mid = self._confirm_m1()
+        emb = self.svc.embedder
+        emb.vectors["広辞苑"] = emb.vectors[sc.M1_THEME]   # 書名がラベルとそっくり（広辞苑には意味づけがない）
+        r1 = self.svc.extension(mid)
+        self.assertIn(B["広辞苑"], [b["isbn"] for b in r1["books"]])
+        detail = self.events("extension_round")[-1]["detail"]
+        self.assertIn(f"{B['広辞苑']}:", detail)
+        self.assertTrue(any(x.startswith(B["広辞苑"]) and x.endswith(":text") for x in detail.split(",")))
+        self.assertTrue(any(x.startswith(B["旅をする木"]) and x.endswith(":theme") for x in detail.split(",")))
+
+    def test_evocation_extension_makes_a_new_group(self):
+        """3.3: evocation は書き換えず、もとの本とチェックした本で新しい group を作って EXTENDS でつなぐ。
+        テーマ・理由・根拠の発話は引き継ぎ、次の提案は group に対して行う。"""
+        x = self.extract()
+        eid = x["evocation"]["meaning_id"]
+        self.svc.confirm(eid, checks={B["深夜特急"]: True})
+        theme = self.themes_of(eid)
+        self.repo.record_extension_proposals(eid, 1, [{"isbn": B["旅をする木"], "score": 0.9},
+                                                      {"isbn": B["7つの習慣"], "score": 0.7}])
+        r = self.svc.decide_extension(eid, accepted=[B["旅をする木"]])
+        gid = r["meaning"]["meaning_id"]
+        self.assertNotEqual(gid, eid)
+        self.assertEqual(r["extended_from"], eid)
+        g, e = self.repo.get_meaning(gid), self.repo.get_meaning(eid)
+        self.assertEqual((g.kind, g.status), ("group", "confirmed"))
+        self.assertEqual(set(g.book_isbns), {B["深夜特急"], B["旅をする木"]})
+        self.assertEqual(e.book_isbns, [B["深夜特急"]])                       # もとの evocation は変えない
+        self.assertEqual(self.themes_of(gid), theme)                          # テーマを引き継ぐ
+        self.assertEqual(g.reason_text, e.reason_text)
+        self.assertTrue(set(e.utterance_ids) <= set(g.utterance_ids))
+        self.assertEqual(self.q("MATCH (:Meaning {id: $g})-[:EXTENDS]->(m:Meaning) RETURN m.id AS id", g=gid),
+                         [{"id": eid}])
+        # 1回目の提案の記録は group に写り、2回目は group について（7つの習慣は declined なので出ない）
+        res = {r_["i"]: r_["r"] for r_ in self.q(
+            "MATCH (:Meaning {id: $id})-[p:EXTENSION_PROPOSED]->(b) RETURN b.isbn AS i, p.result AS r", id=gid)}
+        self.assertEqual(res, {B["旅をする木"]: "accepted", B["7つの習慣"]: "declined"})
+        r2 = self.svc.extension(eid)
+        if r2 is not None:
+            self.assertEqual((r2["meaning_id"], r2["round"]), (gid, 2))
+            self.assertNotIn(B["7つの習慣"], [b["isbn"] for b in r2["books"]])
+
+    def test_connection_is_not_extended(self):
+        u = self.repo.add_utterance(self.sid, "user", "この2冊は同じ頃に読んだ", utterance_id="UT-C")
+        m = self.repo.create_meaning(sc.USER, MeaningIn(kind="connection", book_isbns=[B["夜と霧"], B["広辞苑"]],
+                                                        utterance_ids=[u.id], reason_text="同じ頃に読んだ",
+                                                        status="confirmed"))
+        self.assertIsNone(self.svc.extension(m.id))
+
     def test_second_round_only_after_accepted(self):
         _, mid = self._confirm_m1()
         self.assertIsNotNone(self.svc.extension(mid))
@@ -195,6 +245,40 @@ class ResolveAndRulesTest(ScenarioBase):
                          {B["君たちはどう生きるか"], B["嫌われる勇気"], B["夜と霧"]})
         self.assertEqual(r["no_meaning"]["status"], "confirmed")
         self.assertEqual(r["meaning"]["status"], "confirmed")       # ほかの2冊は確かめた
+
+    def test_edit_words_keeps_checks(self):
+        """3.3: 確認の画面の「言葉を直す」は、本のチェックはそのままで、ラベルの言い方だけを直す（Utterance（edit）に残す）。"""
+        x = self.extract()
+        mid = x["group"]["meaning_id"]
+        r = self.svc.relabel(mid, "就活のころの支え", confirm=False)
+        self.assertEqual(r["meaning"]["status"], "proposed")
+        self.assertEqual(r["meaning"]["label"], "就活のころの支え")
+        self.assertIn("『就活のころの支え』", r["meaning"]["text"])
+        self.assertTrue(all(b["status"] == "proposed" for b in r["meaning"]["books"]))
+        self.assertEqual(self.q("MATCH (:Meaning {id: $id})-[:DERIVED_FROM]->(u:Utterance {type: 'edit'}) "
+                                "RETURN u.text AS t", id=mid), [{"t": "就活のころの支え"}])
+        self.assertEqual(self.events("confirm_book")[-1]["result"], "words_edited")
+        # このあと、いつもどおり本ごとにチェックして確かめる
+        done = self.svc.confirm(mid, checks={b["isbn"]: True for b in x["group"]["books"]})
+        self.assertEqual(done["meaning"]["status"], "confirmed")
+
+    def test_reason_differs_only_once_per_book(self):
+        """3.3: b（理由が違う）は1冊につき1回まで。取り出し直した意味づけをまた外したときは、c・d だけを示す。"""
+        x = self.extract()
+        mid = x["group"]["meaning_id"]
+        r = self.svc.resolve(mid, B["夜と霧"], "b", text="夜と霧は大学の授業で読んだ本です")
+        again = r["created"][0]
+        book = next(b for b in again["books"] if b["isbn"] == B["夜と霧"])
+        self.assertEqual(book["options"], ["c", "d"])
+        out = self.svc.confirm(again["meaning_id"], checks={B["夜と霧"]: False})
+        self.assertEqual(next(u for u in out["unresolved"] if u["isbn"] == B["夜と霧"])["options"], ["c", "d"])
+        for opt in ("a", "b"):
+            with self.assertRaises(ValueError):
+                self.svc.resolve(again["meaning_id"], B["夜と霧"], opt, text="もう一度")
+        self.svc.resolve(again["meaning_id"], B["夜と霧"], "d")
+        # ほかの本は、これまでどおり a〜d
+        self.assertEqual(next(b for b in x["group"]["books"] if b["isbn"] == B["嫌われる勇気"])["options"],
+                         ["a", "b", "c", "d"])
 
     def test_do_not_want_to_answer(self):
         x = self.extract()

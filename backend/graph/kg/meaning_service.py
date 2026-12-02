@@ -33,7 +33,11 @@ from .repository import KnowledgeGraphRepository
 logger = logging.getLogger(__name__)
 
 THEME_KINDS = ("period", "event", "emotion", "value", "taste")
-EXTENSION_KINDS = ("group", "connection", "evocation")
+# 拡張の提案をする kind（3.3）。connection は「2冊の間のつながり」なので拡張しない
+EXTENSION_KINDS = ("group", "evocation")
+# 今のグラフの Concept にも書く kind（対話の材料。3.7）
+CONCEPT_KINDS = ("group", "connection", "evocation")
+_SENTENCE = re.compile(r"(?<=[。！？!?])|\n")
 RESOLVE_OPTIONS = {"a": "言葉が少し違う", "b": "理由が違う", "c": "特に理由はない", "d": "答えたくない"}
 NO_REASON_TEXT = "特に理由はない"
 
@@ -225,14 +229,24 @@ class MeaningService:
         titles = self._titles(m.user_id)
         label = _short(self.label_of(m), 40)
         text = CONFIRM_TEXT.get((m.kind, m.polarity), CONFIRM_TEXT.get((m.kind, 1), "")).format(label=label)
+        opts = self._resolve_options(m)
         return {
             "meaning_id": m.id, "kind": m.kind, "polarity": m.polarity, "status": m.status,
             "basis": getattr(m, "basis", None) or "experience",   # expectation は推薦の起点にしない（第4部 改訂版 4.0）
             "invalid": m.invalid_at is not None, "label": label, "reason": m.reason_text, "quote": m.quote_text,
             "phase": m.phase, "reason_type": m.reason_type,
             "text": text,
-            "books": [{"isbn": i, "title": titles.get(i, i), "status": st} for i, st in m.book_status.items()],
+            "books": [{"isbn": i, "title": titles.get(i, i), "status": st, "options": opts.get(i, list(RESOLVE_OPTIONS))}
+                      for i, st in m.book_status.items()],
         }
+
+    def _resolve_options(self, m: MeaningOut) -> dict[str, list[str]]:
+        """外した本に示す選択肢（本ごと）。b（理由が違う）は1冊につき1回まで。取り出し直した意味づけをまた外したときは
+        c・d だけを示す（3.3）。"""
+        if not m.book_status:
+            return {}
+        used = self.repo.b_used_isbns(m.user_id, self.repo.meaning_session(m.id))
+        return {i: (["c", "d"] if i in used else list(RESOLVE_OPTIONS)) for i in m.book_status}
 
     # ------------------------------------------------------------ 抽出（6.1）
     def extract(self, session_id: str, *, target_isbn: str | None = None, cluster_id: str | None = None,
@@ -350,7 +364,9 @@ class MeaningService:
         if before != "confirmed" and m.status == "confirmed":
             concept_id = self._on_confirmed(m)
         titles = self._titles(m.user_id)
-        unresolved = [{"isbn": i, "title": titles.get(i, i)} for i, st in m.book_status.items() if st == "proposed"]
+        opts = self._resolve_options(m)
+        unresolved = [{"isbn": i, "title": titles.get(i, i), "options": opts.get(i, list(RESOLVE_OPTIONS))}
+                      for i, st in m.book_status.items() if st == "proposed"]
         return {"meaning": self.confirmation(m.id, m), "unresolved": unresolved, "concept_id": concept_id}
 
     def rephrase_options(self, meaning_id: str, isbn: str) -> list[str]:
@@ -386,6 +402,8 @@ class MeaningService:
         if m.book_status.get(isbn) != "proposed":
             raise ValueError(f"この本は確認待ちではありません: {isbn}（{m.book_status.get(isbn)}）")
         sid = self.repo.meaning_session(meaning_id)
+        if option == "a" and isbn in self.repo.b_used_isbns(m.user_id, sid):
+            raise ValueError("取り出し直した意味づけでは「特に理由はない」か「答えたくない」を選んでください")
         titles = self._titles(m.user_id)
         out: dict = {"option": option}
 
@@ -407,13 +425,15 @@ class MeaningService:
             self._log("confirm_book", user_id=m.user_id, meaning_id=meaning_id, isbn=isbn, kind=m.kind, result="a",
                       choice=utype, detail=text, elapsed_ms=elapsed_ms)
         elif option == "b":
+            if isbn in self.repo.b_used_isbns(m.user_id, sid):
+                raise ValueError("この本の「理由が違う」はもう答えてもらいました。「特に理由はない」か「答えたくない」を選んでください")
             text = (text or "").strip()
             if not text:
                 return {"option": "b", "question": REASON_QUESTION.format(title=_short_title(titles.get(isbn, "")))}
             self.repo.add_utterance(sid, "user", text, type="speech")
             m, _ = self.repo.decide_books(meaning_id, {isbn: "rejected"})
             self._log("confirm_book", user_id=m.user_id, meaning_id=meaning_id, isbn=isbn, kind=m.kind, result="b",
-                      elapsed_ms=elapsed_ms)
+                      session_id=sid, elapsed_ms=elapsed_ms)
             out["created"] = self.extract(sid, target_isbn=isbn)
         elif option == "c":
             utt = self.repo.add_utterance(sid, "user", NO_REASON_TEXT, type="selection")
@@ -474,14 +494,28 @@ class MeaningService:
             logger.warning("思い入れのラベルを作れませんでした: %s", e)
         return _short(text, n)
 
-    def relabel(self, meaning_id: str, label: str, *, elapsed_ms: int | None = None) -> dict:
-        """確認のカードの「直す」: テーマのラベルを本人の言葉に書き換えて、confirmed にする（理由・引用は変えない）。"""
+    def relabel(self, meaning_id: str, label: str, *, confirm: bool = True, elapsed_ms: int | None = None) -> dict:
+        """言葉を本人の言葉に直す（理由・引用の原文は変えない）。
+          confirm = True  … 思い入れの確認のカード（第5部 5.4）の「直す」: ラベルを書き換えて、その意味づけを confirmed にする
+          confirm = False … 確認の画面の「言葉を直す」（3.3）: 本のチェックはそのままで、ラベル（ラベルのない種類は理由）の
+                            言い方だけを直す。直した文は Utterance（edit）に残して DERIVED_FROM でつなぐ"""
         label = _short(label, self.s.label_max_chars)
         if not label:
             raise ValueError("ラベルを入力してください")
         m = self.repo.get_meaning(meaning_id)
         if m.status != "proposed" or m.theme_ids or m.aligned_subjects:
             raise ValueError("確認待ちで、まだテーマにつないでいない意味づけだけ直せます")
+        if not confirm:
+            sid = self.repo.meaning_session(meaning_id)
+            utt = self.repo.add_utterance(sid, "user", label, type="edit")
+            if m.theme_label or m.kind in ("group", "evocation", "value"):
+                self.repo.set_meaning_words(meaning_id, label=label, utterance_id=utt.id)
+            else:   # connection・arrangement はラベルを持たないので、理由の言い方を直す
+                self.repo.set_meaning_words(meaning_id, reason=label, utterance_id=utt.id)
+            m = self.repo.get_meaning(meaning_id)
+            self._log("confirm_book", user_id=m.user_id, meaning_id=m.id, kind=m.kind, result="words_edited",
+                      detail=label, elapsed_ms=elapsed_ms)
+            return {"meaning": self.confirmation(m.id, m), "unresolved": [], "concept_id": None}
         self.repo.set_theme_label(meaning_id, label)
         m, before = self.repo.decide_books(meaning_id, {i: "confirmed" for i, st in m.book_status.items()
                                                         if st == "proposed"})
@@ -500,7 +534,7 @@ class MeaningService:
                 self.term_enricher(m)
             except Exception as e:  # noqa: BLE001 - 件名・検索語が作れなくても、確認は終わる
                 logger.warning("件名・検索語を作る処理を始められませんでした: %s", e)
-        if self.concept_writer and m.polarity == 1 and m.kind in EXTENSION_KINDS:
+        if self.concept_writer and m.polarity == 1 and m.kind in CONCEPT_KINDS:
             isbns = [i for i, st in m.book_status.items() if st == "confirmed"]
             try:
                 return self.concept_writer(m.user_id, isbns, self.label_of(m))
@@ -566,7 +600,13 @@ class MeaningService:
     # ------------------------------------------------------------ 拡張の提案（4章）
     def extension(self, meaning_id: str) -> dict | None:
         """拡張の提案の候補。答えていない（または「あとで」にした）提案があれば、それを出す。
-        なければ、回数の制限（最大2回。2回目は1回目に accepted があったときだけ）の中で新しく選ぶ。なければ None。"""
+        なければ、回数の制限（最大2回。2回目は1回目に accepted があったときだけ）の中で新しく選ぶ。なければ None。
+        evocation を拡張して group を作ったあとは、その group について提案する（3.3）。
+        点数 = max(① その本につながるほかの確定した意味づけのテーマとの類似度、② この意味づけのテーマのラベルと、
+        その本の書名・件名・内容紹介（取ってあるものだけ）の各文との類似度の最大値) ＋ 配置のボーナス。LLM は使わない。"""
+        group_id = self.repo.extended_by(meaning_id)
+        if group_id:
+            return self.extension(group_id)
         ctx = self.repo.extension_context(meaning_id, self._model)
         if (not ctx or ctx["kind"] not in EXTENSION_KINDS or ctx["status"] != "confirmed"
                 or ctx["invalid_at"] is not None):
@@ -599,11 +639,18 @@ class MeaningService:
         if need:
             for t, v in zip(need, self._enc([t["label"] for t in need])):
                 t["embedding"] = v
+        # ②: テーマのラベルと、本の書名・件名・内容紹介の各文（意味づけのない本も候補にするため）
+        texts = {b["isbn"]: self._book_texts(b) for b in cands}
+        uniq = list(dict.fromkeys(t for ts in texts.values() for t in ts))
+        label_vec = self._enc([ctx["label"] or ""])[0]
+        vec = dict(zip(uniq, self._enc(uniq))) if uniq else {}
         scored = []
         for b in cands:
-            sim = max((cosine(base, t["embedding"]) for t in b["themes"] if t["embedding"]), default=0.0)
+            by_theme = max((cosine(base, t["embedding"]) for t in b["themes"] if t["embedding"]), default=0.0)
+            by_text = max((cosine(label_vec, vec[t]) for t in texts[b["isbn"]]), default=0.0)
+            sim, via = (by_theme, "theme") if by_theme >= by_text else (by_text, "text")
             bonus = self.s.extension_bonus if (b["tier"] not in tiers or b["isbn"] not in neighbors) else 0.0
-            scored.append((sim + bonus, sim, b))
+            scored.append((sim + bonus, via, b))
         scored.sort(key=lambda x: (-x[0], x[2]["isbn"]))
         picks = [x for x in scored if x[0] >= self.s.extension_threshold][: self.s.extension_max_books]
         if not picks:
@@ -611,15 +658,29 @@ class MeaningService:
         rnd = done + 1
         self.repo.record_extension_proposals(meaning_id, rnd,
                                              [{"isbn": b["isbn"], "score": round(s, 4)} for s, _, b in picks])
+        # どちらで出たか（theme = ①、text = ②）もログに残す（3.5）
         self._log("extension_round", user_id=ctx["user_id"], meaning_id=meaning_id, kind=ctx["kind"], round=rnd,
-                  shown=len(picks), detail=",".join(f"{b['isbn']}:{s:.3f}" for s, _, b in picks))
+                  shown=len(picks), detail=",".join(f"{b['isbn']}:{s:.3f}:{via}" for s, via, b in picks))
         return {"meaning_id": meaning_id, "round": rnd, "prompt": prompt, "label": label,
                 "books": [{"isbn": b["isbn"], "title": b["title"], "score": round(s, 4)} for s, _, b in picks]}
 
+    @staticmethod
+    def _book_texts(b: dict) -> list[str]:
+        """拡張の提案の点数②に使う、本の書名・件名・内容紹介の各文（取ってあるものだけ）。"""
+        out = [(b.get("title") or "").strip()] + [s for s in (b.get("subjects") or []) if s]
+        out += [x.strip() for x in _SENTENCE.split(b.get("description") or "") if x and x.strip()]
+        return [t for t in out if t]
+
     def decide_extension(self, meaning_id: str, *, accepted: list[str] | None = None, deferred: bool = False,
                          elapsed_ms: int | None = None) -> dict:
-        """拡張の提案への答え。チェックした本は accepted（その本を confirmed で足し、選んだ操作を
-        type=selection の発話として DERIVED_FROM でつなぐ）、チェックしなかった本は declined、「あとで」は deferred。"""
+        """拡張の提案への答え。チェックした本は accepted、チェックしなかった本は declined、「あとで」は deferred。
+        選んだ操作は type=selection の発話にして DERIVED_FROM でつなぐ。accepted の本は kind ごとに（3.3）:
+          group     … その本の ABOUT_BOOK を confirmed で足す
+          evocation … もとの evocation は変えず、もとの本とチェックした本で新しい group を confirmed で作る
+                      （テーマ・理由・根拠の発話を引き継ぎ、(新しい group)-[:EXTENDS]->(もとの evocation)。次の提案は group に）"""
+        group_id = self.repo.extended_by(meaning_id)
+        if group_id:
+            return self.decide_extension(group_id, accepted=accepted, deferred=deferred, elapsed_ms=elapsed_ms)
         ctx = self.repo.extension_context(meaning_id, self._model)
         if not ctx:
             raise ValueError(f"Meaning {meaning_id!r} がありません")
@@ -636,25 +697,47 @@ class MeaningService:
             if unknown:
                 raise ValueError(f"提案していない本です: {sorted(unknown)}")
             results = {i: ("accepted" if i in acc else "declined") for i in open_isbns}
+        self.repo.decide_extension(meaning_id, results)
+        out_id = meaning_id
+        if not deferred and acc:
             titles = {b["isbn"]: b["title"] for b in ctx["owned"]}
             sid = self.repo.meaning_session(meaning_id)
             label = _short(ctx["label"], 40)
-            for isbn in [i for i in open_isbns if i in acc]:
-                utt = self.repo.add_utterance(sid, "user", f"『{_short_title(titles.get(isbn, isbn))}』も『{label}』に当てはまる",
-                                              type="selection")
-                self.repo.add_book_to_meaning(meaning_id, isbn, utt.id)
-            if acc and self.concept_writer and ctx["kind"] in EXTENSION_KINDS:
+            utts = [self.repo.add_utterance(sid, "user", f"『{_short_title(titles.get(i, i))}』も『{label}』に当てはまる",
+                                            type="selection") for i in open_isbns if i in acc]
+            if ctx["kind"] == "evocation":
+                out_id = self._group_from_evocation(meaning_id, [i for i in open_isbns if i in acc], [u.id for u in utts])
+            else:
+                for isbn, utt in zip([i for i in open_isbns if i in acc], utts):
+                    self.repo.add_book_to_meaning(meaning_id, isbn, utt.id)
                 m = self.repo.get_meaning(meaning_id)
-                if m.polarity == 1:
+                if self.concept_writer and m.polarity == 1:
                     try:
                         self.concept_writer(m.user_id, sorted(acc), self.label_of(m))
                     except Exception as e:  # noqa: BLE001
                         logger.warning("今のグラフの Concept に書けませんでした: %s", e)
-        self.repo.decide_extension(meaning_id, results)
         counts = {k: sum(1 for v in results.values() if v == k) for k in ("accepted", "declined", "deferred")}
         self._log("extension_answer", user_id=ctx["user_id"], meaning_id=meaning_id, kind=ctx["kind"], round=rnd,
-                  shown=len(open_isbns), elapsed_ms=elapsed_ms, **counts)
-        return {"meaning": self.confirmation(meaning_id), "round": rnd, "results": results}
+                  shown=len(open_isbns), elapsed_ms=elapsed_ms,
+                  detail=f"group:{out_id}" if out_id != meaning_id else None, **counts)
+        return {"meaning": self.confirmation(out_id), "round": rnd, "results": results,
+                "extended_from": meaning_id if out_id != meaning_id else None}
+
+    def _group_from_evocation(self, evocation_id: str, accepted: list[str], utterance_ids: list[str]) -> str:
+        """evocation の拡張: もとの本とチェックした本で新しい group を confirmed で作り、EXTENDS でつなぐ（3.3）。
+        もとの evocation は書き換えない。テーマ・理由・根拠の発話はもとのものを引き継ぐ。"""
+        e = self.repo.get_meaning(evocation_id)
+        books = [i for i, st in e.book_status.items() if st == "confirmed"] + [i for i in accepted
+                                                                              if i not in e.book_status]
+        g = self.repo.create_meaning(e.user_id, MeaningIn(
+            kind="group", polarity=e.polarity, book_isbns=books,
+            utterance_ids=list(dict.fromkeys(list(e.utterance_ids) + utterance_ids)),
+            theme_label=e.theme_label or e.reason_text or "", theme_kind=e.theme_kind,
+            reason_text=e.reason_text, quote_text=e.quote_text, confidence=e.confidence,
+            phase=e.phase, status="confirmed"))
+        self.repo.link_extends(g.id, evocation_id)
+        self._on_confirmed(self.repo.get_meaning(g.id))
+        return g.id
 
     def deferred_extension(self, user_id: str) -> dict | None:
         """「あとで」にした拡張の提案のうち、いちばん新しいもの（次の対話の最初に出す）。"""

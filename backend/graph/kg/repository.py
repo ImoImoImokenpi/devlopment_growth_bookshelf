@@ -1061,7 +1061,8 @@ class KnowledgeGraphRepository:
           books:    この Meaning の本（rejected 以外）と、その段（tier）
           neighbors: この Meaning の本と今隣り合っている本
           proposed: これまでの EXTENSION_PROPOSED（isbn・round・result）
-          owned:    利用者が所持している本と、その段・ほかの確認済みの Meaning のテーマ（ラベル・埋め込み）"""
+          owned:    利用者が所持している本と、その段・件名のラベル・内容紹介（取ってあるものだけ）・
+                    ほかの確認済みの Meaning のテーマ（ラベル・埋め込み）"""
         rows = self._run(
             """
             MATCH (m:Meaning {id: $id})-[:HELD_BY]->(u:User)
@@ -1081,6 +1082,9 @@ class KnowledgeGraphRepository:
                    COLLECT { MATCH (u)-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL AND NOT (o.acquired_via = 'recommendation' AND coalesce(o.read_status, 'read') = 'unread')
                              OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
                              RETURN {isbn: b.isbn, title: b.title, tier: p.tier,
+                                     subjects: COLLECT { MATCH (b)-[:HAS_SUBJECT]->(sx:Subject) RETURN sx.label },
+                                     description: coalesce(b.description,
+                                         head(COLLECT { MATCH (d:BookDescription {isbn: b.isbn}) RETURN d.text })),
                                      themes: COLLECT {
                                          MATCH (b)<-[ab2:ABOUT_BOOK {status: 'confirmed'}]-(m2:Meaning {status: 'confirmed'})
                                                -[:HELD_BY]->(u)
@@ -1094,6 +1098,43 @@ class KnowledgeGraphRepository:
             {"id": meaning_id}, read=True,
         )
         return rows[0] if rows else None
+
+    def link_extends(self, group_id: str, evocation_id: str, *, at: datetime | None = None) -> None:
+        """拡張の提案で evocation から作った group を、もとの evocation につなぐ（(group)-[:EXTENDS]->(evocation)。3.3）。
+        テーマ（EXPRESSES・テーマの統合でつないだ件名の ALIGNED_WITH）はもとのものを引き継ぐ。
+        もとの evocation の提案の記録（EXTENSION_PROPOSED）も group に写す（2回目の提案は group に対して行うため）。"""
+        self._run(
+            """
+            MATCH (g:Meaning {id: $gid}), (e:Meaning {id: $eid})
+            MERGE (g)-[x:EXTENDS]->(e) ON CREATE SET x.at = $at
+            WITH g, e
+            CALL (g, e) {
+                MATCH (e)-[:EXPRESSES]->(t:Theme) MERGE (g)-[:EXPRESSES]->(t)
+            }
+            CALL (g, e) {
+                MATCH (e)-[a:ALIGNED_WITH]->(s:Subject) WHERE coalesce(a.source, 'embedding') <> 'llm'
+                MERGE (g)-[b:ALIGNED_WITH]->(s) ON CREATE SET b = properties(a)
+            }
+            CALL (g, e) {
+                MATCH (e)-[p:EXTENSION_PROPOSED]->(b:Book)
+                WHERE NOT EXISTS { (g)-[:EXTENSION_PROPOSED {round: p.round}]->(b) }
+                CREATE (g)-[q:EXTENSION_PROPOSED]->(b) SET q = properties(p)
+            }
+            """,
+            {"gid": group_id, "eid": evocation_id, "at": _utc(at)},
+        )
+
+    def extended_by(self, meaning_id: str) -> str | None:
+        """この意味づけ（evocation）を拡張して作った、有効な group の id（なければ None）。"""
+        rows = self._run(
+            """
+            MATCH (g:Meaning)-[:EXTENDS]->(:Meaning {id: $id})
+            WHERE g.invalid_at IS NULL
+            RETURN g.id AS id ORDER BY g.created_at DESC LIMIT 1
+            """,
+            {"id": meaning_id}, read=True,
+        )
+        return rows[0]["id"] if rows else None
 
     def record_extension_proposals(self, meaning_id: str, round: int, books: list[dict], *,
                                    at: datetime | None = None) -> None:
@@ -1735,6 +1776,38 @@ class KnowledgeGraphRepository:
                          {"id": meaning_id, "label": label})
         if not rows:
             raise NotFoundError(f"Meaning {meaning_id!r} がありません")
+
+    def set_meaning_words(self, meaning_id: str, *, label: str | None = None, reason: str | None = None,
+                          utterance_id: str | None = None) -> None:
+        """確認の画面の「言葉を直す」（3.3）: 確認待ちの意味づけのラベル・理由の言い方を書き換え、直した文の発話
+        （Utterance（edit））を DERIVED_FROM でつなぐ。本の状態（ABOUT_BOOK）は変えない。"""
+        rows = self._run(
+            """
+            MATCH (m:Meaning {id: $id})
+            SET m.theme_label = CASE WHEN $label IS NULL THEN m.theme_label ELSE $label END,
+                m.reason_text = CASE WHEN $reason IS NULL THEN m.reason_text ELSE $reason END
+            WITH m
+            CALL (m) {
+                MATCH (x:Utterance {id: $uid}) MERGE (m)-[:DERIVED_FROM]->(x)
+            }
+            RETURN m.id AS id
+            """,
+            {"id": meaning_id, "label": label, "reason": reason, "uid": utterance_id},
+        )
+        if not rows:
+            raise NotFoundError(f"Meaning {meaning_id!r} がありません")
+
+    def b_used_isbns(self, user_id: str, session_id: str | None) -> set[str]:
+        """その対話で「理由が違う」（b）をもう使った本（b は1冊につき1回まで。3.3）。"""
+        rows = self._run(
+            """
+            MATCH (e:MeaningEvent {action: 'confirm_book', result: 'b', user_id: $uid})
+            WHERE $sid IS NULL OR e.session_id = $sid
+            RETURN DISTINCT e.isbn AS isbn
+            """,
+            {"uid": user_id, "sid": session_id}, read=True,
+        )
+        return {r["isbn"] for r in rows if r["isbn"]}
 
     def create_cues(self, session_id: str, cues: list[dict]) -> list[CueOut]:
         """問いのきっかけを残す（第5部 5.2）。cues: [{id, cue_type, isbns, focal_isbns, priority, reading_order, order,

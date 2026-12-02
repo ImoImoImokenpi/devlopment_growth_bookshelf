@@ -4,7 +4,10 @@
 //   確認（チェックボックス） … 「この本たちは『〜』でまとまっている、で合っていますか？」当てはまる本にチェック。
 //                              最初はすべてチェック済みで、当てはまらない本だけ外せばよい（持ち主の負担を小さくするため）。
 //                              外した本には 言葉が少し違う / 理由が違う / 特に理由はない / 答えたくない を出す。
+//                              「言葉を直す」で、本のチェックはそのままに、ラベルの言い方だけを直せる（3.3）。
+//                              外した本の選択肢は本ごと（「理由が違う」は1冊につき1回まで。2回目は c・d だけ）。
 //   言い直し（選択肢）       … 言葉が少し違う: LLM が作った言い直しの候補から選ぶか、自分で入力する。
+//                              その本だけ言葉が違う場合に使う。
 //   拡張の提案（チェックボックス＋「あとで」） … 確かめた意味づけに、ほかにも当てはまる本を尋ねる（最大2回）。
 // 自由記述は必須にしない。操作にかかった時間（elapsed_ms）を送り、評価用のログに残す。
 import { useEffect, useRef, useState } from "react";
@@ -137,6 +140,7 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
     : meaning.kind === "connection" ? "つながり" : meaning.kind === "no_meaning" ? "特に理由はない" : "本の意味";
   const isbns = (meaning.books || []).map(b => b.isbn);
   const locked = !!result;
+  const canEdit = phase === "confirm" && !locked && meaning.kind !== "no_meaning";
 
   return (
     <div style={{ ...s.card, ...(phase === "done" && meaning.status !== "confirmed" ? s.cardOff : {}) }}
@@ -150,8 +154,9 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
           </span>
         )}
       </div>
-      <div style={s.text}>{card.text}</div>
+      <div style={s.text}>{meaning.text || card.text}</div>
       {card.quote && <div style={s.quote}>あなたの言葉：「{card.quote}」</div>}
+      {canEdit && <EditWords meaning={meaning} onDone={(m) => setMeaning(m)} />}
 
       {phase === "confirm" && (card.books?.length ? (
         <div style={s.checks}>
@@ -186,7 +191,46 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
   );
 }
 
-// チェックを外した本: a〜d を選ぶ（a は言い直しの選択肢、b は短い問い）
+// 確認の画面の「言葉を直す」: 本のチェックはそのままで、ラベルの言い方だけを直す（POST /meanings/{id}/relabel・confirm: false）
+function EditWords({ meaning, onDone }) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState(meaning.label || "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const elapsed = useTimer(open);
+
+  const save = async () => {
+    if (!draft.trim() || busy) return;
+    setBusy(true); setError(null);
+    try {
+      const res = await call("POST", `/meanings/${meaning.meaning_id}/relabel`,
+        { label: draft.trim(), confirm: false, elapsed_ms: elapsed() });
+      onDone(res.meaning);
+      setOpen(false);
+    } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+
+  if (!open) {
+    return (
+      <div style={s.row}>
+        <button style={s.link} onClick={() => { setDraft(meaning.label || ""); setOpen(true); }}>言葉を直す</button>
+      </div>
+    );
+  }
+  return (
+    <div style={s.sub}>
+      <div style={s.subTitle}>あなたの言い方に直してください（本のチェックはそのままです）</div>
+      <input style={s.input} value={draft} maxLength={20} onChange={e => setDraft(e.target.value)} autoFocus />
+      <div style={s.row}>
+        <button style={s.link} onClick={() => setOpen(false)} disabled={busy}>やめる</button>
+        <button style={s.primary} onClick={save} disabled={busy || !draft.trim()}>直す</button>
+      </div>
+      {error && <div style={s.error}>{error}</div>}
+    </div>
+  );
+}
+
+// チェックを外した本: a〜d を選ぶ（a は言い直しの選択肢、b は短い問い）。book.options があれば、その選択肢だけを出す
 function ResolveBox({ meaningId, book, onDone }) {
   const [mode, setMode] = useState(null);   // null / "a" / "b"
   const [options, setOptions] = useState([]);
@@ -232,7 +276,7 @@ function ResolveBox({ meaningId, book, onDone }) {
       <div style={s.subTitle}>『{shortTitle(book.title)}』はどうしますか？</div>
       {!mode && (
         <div style={s.row}>
-          {OPTIONS.map(([v, l]) => (
+          {OPTIONS.filter(([v]) => !book.options || book.options.includes(v)).map(([v, l]) => (
             <button key={v} style={s.secondary} onClick={() => choose(v)} disabled={busy}>{l}</button>
           ))}
         </div>

@@ -146,14 +146,16 @@ def confirm(meaning_id: str, body: ConfirmRequest, participant_id: str = Depends
 
 class RelabelRequest(BaseModel):
     label: str
+    confirm: bool = True           # False: 確認の画面の「言葉を直す」（本のチェックはそのまま。3.3）
     elapsed_ms: int | None = None
 
 
 @router.post("/{meaning_id}/relabel")
 def relabel(meaning_id: str, body: RelabelRequest, participant_id: str = Depends(resolve_participant_id)):
-    """思い入れのラベルを本人の言葉に直して確かめる（第5部 5.4）。"""
+    """言葉を本人の言葉に直す。confirm = True は思い入れのラベルを直して確かめる（第5部 5.4）、
+    False は確認の画面で言い方だけを直す（3.3。直した文は Utterance（edit）に残す）。"""
     _own_meaning(meaning_id, participant_id)
-    return _call(get_service().relabel, meaning_id, body.label, elapsed_ms=body.elapsed_ms)
+    return _call(get_service().relabel, meaning_id, body.label, confirm=body.confirm, elapsed_ms=body.elapsed_ms)
 
 
 @router.post("/{meaning_id}/books/{isbn}/rephrase-options")

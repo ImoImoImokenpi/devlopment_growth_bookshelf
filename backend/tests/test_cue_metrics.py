@@ -20,3 +20,14 @@ class CueMetricsTest(unittest.TestCase):
                           out["outlier"]["recommended_rate"]), (2, 1.5, 0.5, 1.0))
         self.assertEqual((out["author"]["skipped"], out["author"]["arrangement_rate"]), (1, 0.5))
         self.assertEqual((out["genre"]["cues"], out["genre"]["asked"], out["genre"]["meaning_rate"]), (1, 0, None))
+
+    def test_books_closed_by_arrangement_only(self):
+        """5.3 の 6・5.6: 並べ方の説明だけで閉じた本（arrangement の本で、ほかの意味づけに入らなかった本）を型ごとに数える。"""
+        rows = [
+            {"cue_type": "author", "status": "answered", "turns": 2, "focal_isbns": ["a", "b", "c"], "meanings": [
+                {"kind": "arrangement", "books": ["a", "b", "c"], "recommended": 0},
+                {"kind": "evocation", "books": ["b"], "recommended": 0}]},
+            {"cue_type": "author", "status": "answered", "turns": 1, "focal_isbns": ["d"], "meanings": []},
+        ]
+        out = summarize(rows)["author"]
+        self.assertEqual((out["arrangement_only_books"], out["arrangement_only_rate"]), (2, 0.5))

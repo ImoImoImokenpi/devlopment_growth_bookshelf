@@ -8,6 +8,9 @@
   meaning_rate  聞いたきっかけのうち、確かめた意味づけ（no_meaning を除く）が1つ以上得られた割合
   arrangement_rate  得られた意味づけのうち arrangement（並べ方そのもの）の割合
   recommended_rate  得られた意味づけのうち、見せた推薦の根拠になった割合
+  arrangement_only_books  聞いたきっかけの焦点の本のうち、並べ方の説明（arrangement）だけで閉じた本の数
+                          （そのきっかけで、ほかの意味づけが確かめられなかった本。5.3 の 6・5.6）
+  arrangement_only_rate   その割合（聞いたきっかけの焦点の本に対して）
 どの型の並びが語られやすいかを見る。読むだけで、何も書き換えない。
 
   python scripts/cue_metrics.py [--practice] [--json 出力]
@@ -27,7 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 def summarize(rows: list[dict]) -> dict:
     """rows: repository.cue_outcomes の行 → 型ごとの集計。"""
     acc: dict[str, dict] = defaultdict(lambda: {"cues": 0, "asked": 0, "skipped": 0, "turns": 0, "with_meaning": 0,
-                                                "meanings": 0, "arrangement": 0, "recommended": 0})
+                                                "meanings": 0, "arrangement": 0, "recommended": 0,
+                                                "focal_books": 0, "arrangement_only": 0})
     for r in rows:
         a = acc[r["cue_type"] or "unknown"]
         a["cues"] += 1
@@ -43,6 +47,12 @@ def summarize(rows: list[dict]) -> dict:
         a["meanings"] += len(ms)
         a["arrangement"] += sum(1 for m in ms if m["kind"] == "arrangement")
         a["recommended"] += sum(1 for m in ms if (m.get("recommended") or 0) > 0)
+        # 並べ方の説明だけで閉じた本: arrangement の本で、ほかの種類の意味づけ（no_meaning を除く）に入らなかった本
+        focal = set(r.get("focal_isbns") or [])
+        arranged = {i for m in ms if m["kind"] == "arrangement" for i in (m.get("books") or [])}
+        other = {i for m in ms if m["kind"] != "arrangement" for i in (m.get("books") or [])}
+        a["focal_books"] += len(focal)
+        a["arrangement_only"] += len((arranged - other) & focal)
 
     def rate(x, n):
         return round(x / n, 3) if n else None
@@ -50,7 +60,9 @@ def summarize(rows: list[dict]) -> dict:
     return {t: {"cues": a["cues"], "asked": a["asked"], "skipped": a["skipped"],
                 "mean_turns": rate(a["turns"], a["asked"]), "meaning_rate": rate(a["with_meaning"], a["asked"]),
                 "meanings": a["meanings"], "arrangement_rate": rate(a["arrangement"], a["meanings"]),
-                "recommended_rate": rate(a["recommended"], a["meanings"])}
+                "recommended_rate": rate(a["recommended"], a["meanings"]),
+                "arrangement_only_books": a["arrangement_only"],
+                "arrangement_only_rate": rate(a["arrangement_only"], a["focal_books"])}
             for t, a in sorted(acc.items())}
 
 

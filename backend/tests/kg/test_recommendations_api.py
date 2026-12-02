@@ -124,7 +124,8 @@ class RecommendationsApiTest(KgTestCase):
         """推薦で4条件の RecommendationRun ができ、proposed だけが shown=true。作った時点では置かず、
         見せるときに1冊ずつ起点の右隣に、未読・推薦から入れた本として置き、知識グラフにすぐ写す。"""
         recs = self.post("/recommendations/generate")["recommendations"]
-        self.assertEqual([r["isbn"] for r in recs], [nb(i).isbn for i in (1, 2, 5)])
+        # 候補1〜4 は件名「職業」を共有するので、MMR の似かた（4.4.2）で 1 のあとは件名の違う 5 が先に来る
+        self.assertEqual([r["isbn"] for r in recs], [nb(i).isbn for i in (1, 5, 2)])
         self.assertTrue(all(r["layout_id"] is None for r in recs))
         self.assertTrue(all("authors" in r and "publisher" in r and "subjects" in r for r in recs))   # 理由の前に見せる詳細
         self.assertEqual(len(self.rows()), 4)                       # まだ置いていない
@@ -240,7 +241,8 @@ class RecommendationsApiTest(KgTestCase):
         self.assertEqual(top["paths"][0]["relations"][0], self.m.id)
         self.assertEqual([r["isbn"] for r in recs], t["mmr_order"][:1] + [i for i in t["mmr_order"][1:]
                                                                          if i in {x["isbn"] for x in recs}])
-        self.assertEqual({k for k in t["sensitivity"]}, {"equal", "legacy", "rrf", "no_theme_coverage"})
+        self.assertEqual({k for k in t["sensitivity"]},
+                         {"equal", "legacy", "rrf", "missing_dropped", "no_theme_coverage"})
         self.assertEqual(t["theme_coverage"], "on")
         self.assertEqual(sum(len(x["chosen"]) for x in t["allocation"]["themes"]), len(recs))
         # 理由: 書かせた回ごとの結果と、根拠の発話

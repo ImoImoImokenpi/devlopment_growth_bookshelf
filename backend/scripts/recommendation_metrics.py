@@ -175,12 +175,13 @@ def match_pass_rates(runs: list[dict]) -> dict:
 
 
 def sensitivity_summary(runs: list[dict]) -> dict:
-    """重みの感度分析（4.8）: 推薦の回ごとの trace.sensitivity から、①等しい重みとの Jaccard・Kendall τ の平均。"""
+    """重みの感度分析（4.8）: 推薦の回ごとの trace.sensitivity から、①等しい重みとの Jaccard・Kendall τ の平均
+    （②legacy・③rrf・④missing_dropped（欠損を平均から除く）・網羅を外したとき）。"""
     acc: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
     for r in runs:
         t = r.get("trace")
         t = json.loads(t) if isinstance(t, str) else (t or {})
-        for name in ("legacy", "rrf", "no_theme_coverage"):
+        for name in ("legacy", "rrf", "missing_dropped", "no_theme_coverage"):
             v = (t.get("sensitivity") or {}).get(name)
             if not v:
                 continue

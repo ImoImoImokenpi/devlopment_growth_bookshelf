@@ -256,8 +256,10 @@ class CandidatePath:
     theme_cherished: bool = False  # そのテーマに思い入れの本（CHERISHES）が入っているか
     factor: float = 1.0
     terms: dict = field(default_factory=dict)       # 各項の生の値
-    normalized: dict = field(default_factory=dict)  # 各項の正規化した値
+    normalized: dict = field(default_factory=dict)  # 各項の正規化した値（欠損の項は、その回の中央値で補った値）
     relevance: float = 0.0
+    imputed: list = field(default_factory=list)     # 中央値で補った項（4.4.1）
+    relevance_dropped: float = 0.0                  # 欠損を平均から除いたときの関連度（感度分析の④。以前のやり方）
 
     @property
     def meaning_id(self) -> str | None:
@@ -272,7 +274,8 @@ class CandidatePath:
         return {"nodes": self.nodes, "relations": self.relations, "anchor_isbn": self.anchor_isbn,
                 "meaning_ids": self.meaning_ids, "kind": self.kind, "facet_id": self.facet_id,
                 "anchor_cherished": self.anchor_cherished, "theme_key": self.theme_key, "factor": self.factor,
-                "terms": self.terms, "normalized": self.normalized, "relevance": round(self.relevance, 4)}
+                "terms": self.terms, "normalized": self.normalized, "imputed": self.imputed,
+                "relevance": round(self.relevance, 4)}
 
 
 @dataclass
@@ -299,6 +302,10 @@ class Candidate:
     @property
     def ndc(self) -> str | None:
         return self.book.ndc.code if self.book.ndc else None
+
+    @property
+    def subject_keys(self) -> set[str]:
+        return {k for _, lab, k in book_bib(self.book) if lab == "Subject"}
 
     @property
     def has_bib_path(self) -> bool:
@@ -1169,7 +1176,9 @@ class Recommender:
         return max(0.0, math.log(self.settings.idf_corpus_size / max(1.0, df)))
 
     def score(self, cands: list[Candidate], condition: str) -> list[Candidate]:
-        """各経路の項（生の値）→ 候補全体で min-max 正規化 → 関連度 = 等しい重みの平均（欠損は入れない）。"""
+        """各経路の項（生の値）→ 候補全体で min-max 正規化 → 欠損の項はその回の正規化した値の中央値で補う
+        （内容紹介のない本が、合い方の低い本より有利にも不利にもならないように。4.4.1）→ 関連度 = 等しい重みの平均。
+        補った項は imputed に、欠損を平均から除いた関連度（以前のやり方）は relevance_dropped に残す（感度分析の④）。"""
         s = self.settings
         shared_of: dict[tuple[str, int], set] = {}
         for c in cands:
@@ -1210,6 +1219,19 @@ class Recommender:
                         continue
                     lo, hi = rng[n]
                     p.normalized[n] = 0.5 if hi - lo < s.flat_range else round((v - lo) / (hi - lo), 4)
+        medians = {}
+        for n in names:
+            vals = [p.normalized[n] for c in cands for p in c.paths if n in p.normalized]
+            medians[n] = round(statistics.median(vals), 4) if vals else None
+        for c in cands:
+            for p in c.paths:
+                own = list(p.normalized.values())
+                p.relevance_dropped = (sum(own) / len(own) if own else 0.0) * p.factor
+                p.imputed = []
+                for n in names:
+                    if n not in p.normalized and medians[n] is not None:
+                        p.normalized[n] = medians[n]
+                        p.imputed.append(n)
                 vals = list(p.normalized.values())
                 p.relevance = (sum(vals) / len(vals) if vals else 0.0) * p.factor
             c.paths.sort(key=lambda p: (-p.relevance, -p.terms["closeness"], p.anchor_isbn))
@@ -1220,9 +1242,12 @@ class Recommender:
     # ---------------------------------------------------------------- 段階C: 選択
     @staticmethod
     def _sim(a: Candidate, b: Candidate) -> float:
-        if a.author_keys & b.author_keys:
-            return 1.0
-        return 0.5 if a.ndc and a.ndc == b.ndc else 0.0
+        """MMR の似かた（4.4.2）: 同じいちばん細かい NDC なら 0.5、共有する件名があれば 0.5（合計の上限1）。
+        著者の重なりは選択の制約（_blocked）で除くので数えない。"""
+        v = 0.5 if a.ndc and a.ndc == b.ndc else 0.0
+        if a.subject_keys & b.subject_keys:
+            v += 0.5
+        return min(1.0, v)
 
     def _coverage(self, cands: list[Candidate], condition: str, value=None, penalty: float | None = None,
                   record: bool = True) -> ThemeCoverage | None:
@@ -1400,24 +1425,28 @@ class Recommender:
                 return Problem("evidence_id_mismatch", "bibliographic の理由に内容紹介の文があります")
             if not any(r["type"] in BIB_RELS for r in grounding):
                 return Problem("bibliographic_without_bib_relation", "書誌のつながりの根拠（書誌の関係）がありません")
-        if "{quote}" in assembled or "{evidence}" in assembled:
-            return Problem("quote_id_invalid", "原文に置き換えられない位置の印があります")
-        if not assembled:
+        # 言葉の検証は LLM が書いた部分（{quote}・{evidence} を入れる前）だけにかける。本人の言葉と内容紹介の原文は
+        # ID で選ばれた原文そのものなので検証しない（本人の引用に「きっと」や他の書名があっても落とさない。4.4.4）
+        written = re.sub(r"「?\{quote\}」?|\{evidence\}", "", out.reason or "").strip()
+        if not written:
             return Problem("reason_empty", "理由が空です")
-        if any(w in assembled for w in PUSHY):
+        if any(w in written for w in PUSHY):
             return Problem("pushy", "売り込みの言葉を使っています")
-        core = _title_core(anchor_title)
-        if core and core not in _norm(assembled):
-            return Problem("reason_no_title", "理由に起点の本の書名がありません")
         titles = {_norm(re.split(r"\s[:：]\s|[:：]", unicodedata.normalize("NFKC", t))[0])
                   for t in (anchor_title, c.book.title) if t}
-        for t in re.findall(r"『(.+?)』", assembled):
+        for t in re.findall(r"『(.+?)』", written):
             nt = _norm(t)
             if not any(nt and (nt in x or x in nt) for x in titles):
                 return Problem("unknown_title_or_name", f"入力にない書名があります: 『{t}』")
         for n in bad_names:
-            if _norm(n) in _norm(assembled):
+            if _norm(n) in _norm(written):
                 return Problem("unknown_title_or_name", f"2冊の著者でない人名があります: {n}")
+        # 組み立てたあとの文: 起点の本の書名があり、位置の印が残っていない
+        if "{quote}" in assembled or "{evidence}" in assembled:
+            return Problem("quote_id_invalid", "原文に置き換えられない位置の印があります")
+        core = _title_core(anchor_title)
+        if core and core not in _norm(assembled):
+            return Problem("reason_no_title", "理由に起点の本の書名がありません")
         return None
 
     def write_reason(self, user_id: str, c: Candidate, cands: list[Candidate], info: dict, words: dict,
@@ -1474,14 +1503,15 @@ class Recommender:
         return {"rank": rank, "isbn": c.isbn, "title": c.book.title, "authors": [a.person.name for a in c.book.authors],
                 "ndc": c.ndc, "relevance": round(c.relevance, 4), "mmr": c.mmr,
                 "terms": c.best.terms, "normalized": c.best.normalized,
-                "missing": [n for n, v in c.best.terms.items() if v is None],
+                "missing": [n for n, v in c.best.terms.items() if v is None], "imputed": c.best.imputed,
                 "anchor_isbn": c.best.anchor_isbn, "picked": c.isbn in picked, "skipped": skipped.get(c.isbn),
                 "has_description": bool(c.description),
                 "paths": [{**p.as_dict(), "via": f"{p.via[0]}:{p.via[1]}"} for p in c.paths]}
 
     def sensitivity(self, cands: list[Candidate], order: list[Candidate], condition: str = "proposed") -> dict:
-        """重みの感度分析（4.8）: ①等しい重み ②以前の手で決めた重み ③RRF の上位と選ばれる3冊、①との Jaccard と Kendall τ。
-        テーマの網羅を使うときは、選ばれる3冊も網羅で選び、網羅を外したとき（MMR だけ）の3冊も残す。"""
+        """重みの感度分析（4.8）: ①等しい重み ②以前の手で決めた重み ③RRF ④欠損を平均から除く（以前のやり方）の上位と
+        選ばれる3冊、①との Jaccard と Kendall τ。テーマの網羅を使うときは、選ばれる3冊も網羅で選び、
+        網羅を外したとき（MMR だけ）の3冊も残す。"""
         s = self.settings
         n = s.trace_top_n
 
@@ -1514,7 +1544,10 @@ class Recommender:
         if covered:
             plain = [c.isbn for c in order[:s.pick]]
             out["no_theme_coverage"] = {"picked": plain, "jaccard_picked": jaccard(plain, equal_pick)}
-        for name, fn, pen in (("legacy", legacy, s.w3), ("rrf", rrf, 0.0)):
+        def dropped(c):
+            return c.best.relevance_dropped
+
+        for name, fn, pen in (("legacy", legacy, s.w3), ("rrf", rrf, 0.0), ("missing_dropped", dropped, None)):
             top = [c.isbn for c in sorted(cands, key=lambda c: (-fn(c), c.isbn))][:n]
             picked = pick_with(fn, pen)
             out[name] = {"top": top, "picked": picked, "jaccard_top": jaccard(top, equal_top),
@@ -1731,7 +1764,9 @@ class Recommender:
                     via.append(ViaNode(label="Facet", key=p.facet_id))
             via = list({(v.label, v.key): v for v in via}.values())
             meaning_ids = [x for x in out.grounding_relation_ids if ":" not in x]
-            term_values = json.dumps({"terms": c.best.terms, "normalized": c.best.normalized}, ensure_ascii=False)
+            # 欠損を中央値で補った項は imputed: true で残す（4.4.1）
+            term_values = json.dumps({"terms": c.best.terms, "normalized": c.best.normalized,
+                                      "imputed": {n: True for n in c.best.imputed}}, ensure_ascii=False)
             rec = self.repo.save_recommendation(RecommendationIn(
                 user_id=user_id, isbn=c.isbn, rank=rank, score=round(c.relevance, 4), reason_text=r["assembled"],
                 quoted_text=r["quoted"] if condition != "baseline" else None, anchor_isbn=c.best.anchor_isbn,

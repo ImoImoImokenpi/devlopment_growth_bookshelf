@@ -243,7 +243,8 @@ class ScoringTest(RecommenderTestBase):
         self.assertGreater(got[nb(2).isbn], 0)
 
     def test_flat_range_and_missing_fit(self):
-        """差が flat_range 未満の項は全候補で 0.5。内容紹介のない候補は内容の合い方を平均に入れない。"""
+        """差が flat_range 未満の項は全候補で 0.5。内容紹介のない候補の内容の合い方は、その回の正規化した値の
+        中央値で補う（4.4.1）。欠損を平均から除いた値（以前のやり方）は relevance_dropped に残す。"""
         self.evoc(1)
         search = FakeSearch({("Person", "作家A"): [nb(1, authors=[A]), nb(2, authors=[A])]},
                             totals={("Person", "作家A"): 12})
@@ -252,9 +253,35 @@ class ScoringTest(RecommenderTestBase):
         got = {c.isbn: c.best for c in ranked}
         self.assertEqual(got[nb(1).isbn].normalized["strength"], 0.5)     # 同じ意味づけ → 差がない
         self.assertEqual(got[nb(1).isbn].normalized["closeness"], 0.5)
-        self.assertNotIn("fit", got[nb(2).isbn].normalized)               # 欠損
-        self.assertIsNone(got[nb(2).isbn].terms["fit"])
-        self.assertAlmostEqual(got[nb(2).isbn].relevance, 0.5)             # 2項の平均
+        self.assertIsNone(got[nb(2).isbn].terms["fit"])                     # 欠損
+        self.assertEqual(got[nb(2).isbn].imputed, ["fit"])
+        self.assertEqual(got[nb(2).isbn].normalized["fit"], got[nb(1).isbn].normalized["fit"])   # 値があるのは1冊なので、その値が中央値
+        self.assertEqual(got[nb(1).isbn].imputed, [])
+        self.assertAlmostEqual(got[nb(2).isbn].relevance_dropped, 0.5)     # 2項の平均（以前のやり方）
+
+    def test_mmr_similarity_ndc_and_subject(self):
+        """4.4.2: 似かた = 同じいちばん細かい NDC 0.5 ＋ 共有する件名 0.5（上限1）。著者は数えない（制約で除く）。"""
+        def cand(n, **kw):
+            return Candidate(book=nb(n, **kw), paths=[])
+        sim = Recommender._sim
+        self.assertEqual(sim(cand(1, ndc="913.6"), cand(2, ndc="913.6")), 0.5)
+        self.assertEqual(sim(cand(1, subjects=[WORK]), cand(2, subjects=[WORK, CHANGE])), 0.5)
+        self.assertEqual(sim(cand(1, ndc="913.6", subjects=[WORK]), cand(2, ndc="913.6", subjects=[WORK])), 1.0)
+        self.assertEqual(sim(cand(1, authors=[A]), cand(2, authors=[A])), 0.0)
+        self.assertEqual(sim(cand(1, ndc="913.6"), cand(2, ndc="913.68")), 0.0)
+
+    def test_imputed_median_does_not_favor_missing(self):
+        """欠損の本は、合い方の低い本より有利にも不利にもならない（中央値）。"""
+        self.evoc(1)
+        search = FakeSearch({("Person", "作家A"): [nb(i, authors=[A]) for i in (1, 2, 3, 4)]},
+                            totals={("Person", "作家A"): 12})
+        desc = FakeDescriber({nb(1).isbn: "転職の話。", nb(2).isbn: "転職と仕事の話。", nb(3).isbn: "料理の話。"})
+        _, ranked = self.scored(search, describer=desc)
+        got = {c.isbn: c.best for c in ranked}
+        fits = sorted(got[nb(i).isbn].normalized["fit"] for i in (1, 2, 3))
+        self.assertEqual(got[nb(4).isbn].imputed, ["fit"])
+        self.assertEqual(got[nb(4).isbn].normalized["fit"], fits[1])         # 3冊の中央値
+        self.assertLess(got[nb(4).isbn].relevance, max(got[nb(i).isbn].relevance for i in (1, 2, 3)))
 
 
 class LaterVolumeTest(RecommenderTestBase):
@@ -484,6 +511,20 @@ class ReasonTest(RecommenderTestBase):
         self.assertIn("closeness", json.loads(row["tv"])["terms"])
         self.assertIsNotNone(row["mmr"])
         self.assertEqual({q["id"] for q in llm.calls["reason"][0]["quotes"]}, {"UT1#1"})
+
+    def test_words_in_the_quote_are_not_checked(self):
+        """4.4.4: 言葉の検証は LLM が書いた部分だけ。本人の言葉の原文に「きっと」や別の書名があっても落とさない。
+        LLM が書いた部分に売り込みの言葉があれば落とす。"""
+        self.q("MATCH (u:Utterance {id: 'UT1'}) SET u.text = 'きっと『夜と霧』みたいに支えになると思った'")
+        got, _ = self.run_rec(good_reason)
+        self.assertEqual(len(got), 2)
+        self.assertIn("「きっと『夜と霧』みたいに支えになると思った」", got[0]["reason_text"])
+        self.q("MATCH (x:RecommendationRejection) DETACH DELETE x")
+        self.q("MATCH (x:Recommendation) DETACH DELETE x")
+        got, _ = self.run_rec(lambda p, n: {**good_reason(p), "reason": f"『{p['anchor']['title']}』の{{quote}}。きっと合います"},
+                              settings=replace(SETTINGS, max_replacements=0))
+        self.assertEqual(got, [])
+        self.assertEqual(self.checks()[0], "pushy")
 
     def test_same_input_same_books(self):
         """同じ入力で2回推薦すると同じ本になる（LLM の書く文が変わっても）。"""

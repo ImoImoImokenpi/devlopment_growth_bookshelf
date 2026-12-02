@@ -398,6 +398,12 @@ class Candidate:
     best: CandidatePath | None = None
     relevance: float = 0.0
     mmr: float | None = None
+    priority: float = 0.0   # 意味の道の優先（4.4.2）。選ぶ順は relevance + priority で決める
+
+    @property
+    def order_value(self) -> float:
+        """選ぶ順の値: 関連度に、意味の道で見つかった候補の優先（meaning_path_priority）を足したもの。"""
+        return self.relevance + self.priority
 
     @property
     def isbn(self) -> str:
@@ -593,7 +599,7 @@ class ThemeCoverage:
                  lam: float = 0.7, record: bool = True):
         self.cands = sorted(cands, key=lambda c: c.isbn)
         self.pick, self.blocked, self.sim, self.lam = pick, blocked, sim, lam
-        self.value = value or (lambda c: c.relevance)
+        self.value = value or (lambda c: c.order_value)
         self.penalty = penalty
         self.record = record
         info: dict[str, dict] = {}
@@ -1355,10 +1361,13 @@ class Recommender:
                         p.imputed.append(n)
                 vals = list(p.normalized.values())
                 p.relevance = (sum(vals) / len(vals) if vals else 0.0) * p.factor
-            c.paths.sort(key=lambda p: (-p.relevance, -p.terms["closeness"], p.anchor_isbn))
+            # 意味の道（観点から探した経路）を、書誌の道より必ず先に選ぶ（meaning_path_priority。4.4.2）
+            prio = {id(p): (s.meaning_path_priority if p.kind == "meaning" else 0.0) for p in c.paths}
+            c.paths.sort(key=lambda p: (-(p.relevance + prio[id(p)]), -p.terms["closeness"], p.anchor_isbn))
             c.best = c.paths[0]
             c.relevance = c.best.relevance
-        return sorted(cands, key=lambda c: (-c.relevance, c.isbn))
+            c.priority = prio[id(c.best)]
+        return sorted(cands, key=lambda c: (-c.order_value, c.isbn))
 
     # ---------------------------------------------------------------- 段階C: 選択
     @staticmethod
@@ -1395,7 +1404,7 @@ class Recommender:
         """MMR と制約で1冊ずつ選び、制約を満たす候補すべてに順番を付ける（MMR の順）。同点は書誌的な近さ → ISBN の小さい方。
         value・penalty を渡すと、感度分析の別の得点（得点 − penalty × 似かた）で選ぶ。"""
         lam = self.settings.mmr_lambda
-        value = value or (lambda c: c.relevance)
+        value = value or (lambda c: c.order_value)
         order: list[Candidate] = []
         remaining = sorted(cands, key=lambda c: c.isbn)
         while remaining:
@@ -1632,9 +1641,11 @@ class Recommender:
     def sensitivity(self, cands: list[Candidate], order: list[Candidate], condition: str = "proposed") -> dict:
         """重みの感度分析（4.8）: ①等しい重み ②以前の手で決めた重み ③RRF ④欠損を平均から除く（以前のやり方）の上位と
         選ばれる3冊、①との Jaccard と Kendall τ。テーマの網羅を使うときは、選ばれる3冊も網羅で選び、
-        網羅を外したとき（MMR だけ）の3冊も残す。"""
+        網羅を外したとき（MMR だけ）の3冊も残す。②〜④にも意味の道の優先（priority）を同じように効かせ、重みの違いだけを比べる。
+        意味の道の優先を外したときの3冊も残す（no_meaning_priority）。"""
         s = self.settings
         n = s.trace_top_n
+        big = 10.0   # 優先は、どの得点の差よりも大きく効かせる（意味の道の候補を必ず先に）
 
         def legacy(c):
             t = c.best.normalized
@@ -1649,7 +1660,7 @@ class Recommender:
         def rrf(c):
             return sum(1 / (60 + r[c.isbn]) for r in ranks.values() if c.isbn in r)
 
-        equal_top = [c.isbn for c in sorted(cands, key=lambda c: (-c.relevance, c.isbn))][:n]
+        equal_top = [c.isbn for c in sorted(cands, key=lambda c: (-c.order_value, c.isbn))][:n]
         covered = self._coverage(cands, condition, record=False) is not None
 
         def pick_with(value=None, penalty=None):
@@ -1668,7 +1679,15 @@ class Recommender:
         def dropped(c):
             return c.best.relevance_dropped
 
-        for name, fn, pen in (("legacy", legacy, s.w3), ("rrf", rrf, 0.0), ("missing_dropped", dropped, None)):
+        if any(c.priority for c in cands):
+            raw = pick_with(lambda c: c.relevance)
+            out["no_meaning_priority"] = {"picked": raw, "jaccard_picked": jaccard(raw, equal_pick)}
+
+        def prioritized(fn):
+            return lambda c: fn(c) + big * c.priority
+
+        for name, fn, pen in (("legacy", prioritized(legacy), s.w3), ("rrf", prioritized(rrf), 0.0),
+                              ("missing_dropped", prioritized(dropped), None)):
             top = [c.isbn for c in sorted(cands, key=lambda c: (-fn(c), c.isbn))][:n]
             picked = pick_with(fn, pen)
             out[name] = {"top": top, "picked": picked, "jaccard_top": jaccard(top, equal_top),

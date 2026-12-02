@@ -16,7 +16,7 @@ def fit_by_word(content):
     return {"relation": "なし", "utterance_id": "", "evidence_id": "", "why": "x"}
 
 
-class FitJudgmentTest(RecommenderTestBase):
+class FitJudgmentBase(RecommenderTestBase):
     def setUp(self):
         super().setUp()
         self.m = self.evoc(4)            # 本4（作家C）。意味の道だけで候補を探す
@@ -42,6 +42,8 @@ class FitJudgmentTest(RecommenderTestBase):
         kept = r.match(USER, cands, words, "proposed", trace)
         return {c.isbn: c for c in kept}, trace
 
+
+class FitJudgmentTest(FitJudgmentBase):
     def test_title_match_alone_is_dropped(self):
         kept, trace = self.matched()
         self.assertEqual(set(kept), {nb(31).isbn})
@@ -94,3 +96,34 @@ class FitJudgmentTest(RecommenderTestBase):
         kept, trace = self.matched(settings=replace(SETTINGS, stage2_max_per_run=0))
         self.assertEqual(kept, {})                         # 判定の上限 0 → 判定できない候補は残さない
         self.assertTrue(all(j["relation"] is None for j in trace["judgments"]))
+
+
+class MeaningPathPriorityTest(FitJudgmentBase):
+    """4.4.2: 意味の道（観点から探して照合を通った）候補を、書誌の道だけの候補より必ず先に選ぶ（meaning_path_priority）。"""
+
+    @staticmethod
+    def reason(p, n=1):
+        rels = p["relations"]
+        if any(r["type"] in ("WRITTEN_BY", "HAS_SUBJECT", "CLASSIFIED_AS") for r in rels):
+            return good_reason(p, n)
+        meaning = next(r["relation_id"] for r in rels if r["confirmed"] is True)
+        return {"link_type": "content", "grounding_relation_ids": [meaning], "quote_id": p["quotes"][0]["id"],
+                "reason": f"『{p['anchor']['title']}』について{{quote}}と話していました。{{evidence}}"}
+
+    def run_rec(self, settings):
+        # 作家C の本（本4 と同じ著者。書誌的な近さは高いが、意味の道ではない）も候補にする
+        self.search.table[("Person", "作家C")] = [nb(40, title="作家Cの新刊", authors=[person("作家C", "pc")])]
+        llm = SchemaLLM(fit_by_word, self.reason)
+        return self.rec(self.search, llm, settings=settings, describer=self.desc).recommend(USER, batch_id="B1")
+
+    def test_meaning_path_first(self):
+        got = self.run_rec(replace(SETTINGS, max_same_anchor=3))
+        self.assertEqual([g["isbn"] for g in got][:2], [nb(31).isbn, nb(40).isbn])
+        self.assertIn("という言葉で探しました", got[0]["search_note"])
+        import json
+        run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
+        self.assertEqual(run["sensitivity"]["no_meaning_priority"]["picked"][0], nb(40).isbn)
+
+    def test_priority_off(self):
+        got = self.run_rec(replace(SETTINGS, max_same_anchor=3, meaning_path_priority=0.0))
+        self.assertEqual(got[0]["isbn"], nb(40).isbn)   # 優先しなければ、同じ著者の本が先（書誌的な近さが高い）

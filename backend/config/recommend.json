@@ -19,6 +19,7 @@
   "value_bonus": 0.2,
   "cherished_bonus": 0.2,
   "preference_bonus": 0.2,
+  "meaning_path_priority": 1.0,
   "idf_corpus_size": 4000000,
   "flat_range": 0.05,
   "mmr_lambda": 0.7,

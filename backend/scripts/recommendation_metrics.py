@@ -181,7 +181,7 @@ def sensitivity_summary(runs: list[dict]) -> dict:
     for r in runs:
         t = r.get("trace")
         t = json.loads(t) if isinstance(t, str) else (t or {})
-        for name in ("legacy", "rrf", "missing_dropped", "no_theme_coverage"):
+        for name in ("legacy", "rrf", "missing_dropped", "no_theme_coverage", "no_meaning_priority"):
             v = (t.get("sensitivity") or {}).get(name)
             if not v:
                 continue

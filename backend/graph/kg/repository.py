@@ -1438,7 +1438,7 @@ class KnowledgeGraphRepository:
                    head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
                    coalesce(r.grounding_relation_ids, []) AS grounding,
                    r.link_type AS link_type, r.evidence_text AS evidence_text, b.description AS description,
-                   r.moved_at AS moved_at
+                   r.favorite_note AS favorite_note, r.moved_at AS moved_at
             ORDER BY created_at DESC, rank
             """,
             {"uid": user_id}, read=True,
@@ -1467,7 +1467,8 @@ class KnowledgeGraphRepository:
                    r.quoted_text AS quoted_text, r.rank AS rank, r.created_at AS created_at,
                    head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
                    coalesce(r.grounding_relation_ids, []) AS grounding,
-                   r.link_type AS link_type, r.evidence_text AS evidence_text, b.description AS description
+                   r.link_type AS link_type, r.evidence_text AS evidence_text, b.description AS description,
+                   r.favorite_note AS favorite_note
             ORDER BY created_at DESC, rank
             """,
             {"uid": user_id, "ids": list(ids)}, read=True,
@@ -1521,7 +1522,8 @@ class KnowledgeGraphRepository:
                     grounding_relation_ids: $grounding, paths: $paths,
                     link_type: $link_type, evidence_text: $evidence_text, shown: $shown, batch_id: $batch_id,
                     relevance: $relevance, term_values: $term_values, mmr_score: $mmr_score,
-                    quote_id: $quote_id, evidence_id: $evidence_id, theme_key: $theme_key
+                    quote_id: $quote_id, evidence_id: $evidence_id, theme_key: $theme_key,
+                    favorite_note: $favorite_note, favorite_rank: $favorite_rank, favorite_of: $favorite_of
                 })
                 CREATE (r)-[:FOR_USER]->(u)
                 CREATE (r)-[:RECOMMENDS]->(b)
@@ -1550,7 +1552,8 @@ class KnowledgeGraphRepository:
              "link_type": rec.link_type, "evidence_text": rec.evidence_text, "shown": rec.shown,
              "batch_id": rec.batch_id, "relevance": rec.relevance, "term_values": rec.term_values,
              "mmr_score": rec.mmr_score, "quote_id": rec.quote_id, "evidence_id": rec.evidence_id,
-             "theme_key": rec.theme_key},
+             "theme_key": rec.theme_key, "favorite_note": rec.favorite_note, "favorite_rank": rec.favorite_rank,
+             "favorite_of": rec.favorite_of},
         )
         if not rows:
             raise NotFoundError(f"利用者 {rec.user_id!r} または本 {rec.isbn!r} がありません")
@@ -1724,7 +1727,7 @@ class KnowledgeGraphRepository:
                    r.quoted_text AS quoted_text, r.rank AS rank, r.link_type AS link_type,
                    r.evidence_text AS evidence_text, b.description AS description,
                    r.display_order AS display_order, r.presented_at AS presented_at,
-                   r.reason_shown_at AS reason_shown_at,
+                   r.reason_shown_at AS reason_shown_at, r.favorite_note AS favorite_note,
                    head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
                    coalesce(r.grounding_relation_ids, []) AS grounding
             ORDER BY r.rank
@@ -1796,6 +1799,66 @@ class KnowledgeGraphRepository:
         )
         if not rows:
             raise NotFoundError(f"Meaning {meaning_id!r} がありません")
+
+    def set_preference_ranks(self, meaning_id: str, direction: str) -> dict[str, int]:
+        """好きな順（arrangement・preference）の確かめた本に、今の並びと向きから順位を付ける（ABOUT_BOOK.rank。3.3）。
+        段の上から、段の中は direction（left: 左の本ほど好き / right: 右の本ほど好き）の順。並びにない本は最後。
+        Meaning.direction も残す。戻り値は {isbn: 順位}。"""
+        if direction not in ("left", "right"):
+            raise ValueError(f"direction が不明: {direction}")
+        rows = self._run(
+            """
+            MATCH (m:Meaning {id: $id})-[:HELD_BY]->(u:User)
+            SET m.direction = $dir
+            WITH m, u
+            MATCH (m)-[ab:ABOUT_BOOK]->(b:Book)
+            CALL (ab) { WITH ab WHERE coalesce(ab.status, 'proposed') <> 'confirmed' SET ab.rank = null }   // 外した本は順位なし
+            WITH m, u, ab, b WHERE ab.status = 'confirmed'
+            OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
+            WITH ab, b, p ORDER BY coalesce(p.tier, 999999),
+                 CASE WHEN $dir = 'right' THEN -coalesce(p.position, -999999) ELSE coalesce(p.position, 999999) END,
+                 b.isbn
+            WITH collect({ab: ab, isbn: b.isbn}) AS xs
+            UNWIND range(0, size(xs) - 1) AS i
+            WITH xs[i].ab AS ab, xs[i].isbn AS isbn, i + 1 AS rank
+            SET ab.rank = rank
+            RETURN isbn, rank
+            """,
+            {"id": meaning_id, "dir": direction},
+        )
+        return {r["isbn"]: r["rank"] for r in rows}
+
+    def book_ranks(self, meaning_id: str) -> dict[str, int]:
+        """好きな順の意味づけの本ごとの順位（付いているものだけ）。"""
+        rows = self._run(
+            "MATCH (:Meaning {id: $id})-[ab:ABOUT_BOOK]->(b:Book) WHERE ab.rank IS NOT NULL "
+            "RETURN b.isbn AS isbn, ab.rank AS rank",
+            {"id": meaning_id}, read=True,
+        )
+        return {r["isbn"]: r["rank"] for r in rows}
+
+    def favorite_ranks(self, user_id: str) -> dict[str, dict]:
+        """推薦に使う好きな順（4.4.1）: 確かめた有効な好きな順の意味づけで、今も本棚にある本の順位。
+        {isbn: {rank, of（その並びの冊数）, meaning_id}}。同じ本が2つの並びにあれば、上位の割合が高い方。"""
+        rows = self._run(
+            """
+            MATCH (u:User {id: $uid})<-[:HELD_BY]-(m:Meaning {kind: 'arrangement', reason_type: 'preference',
+                                                              status: 'confirmed'})
+            WHERE m.invalid_at IS NULL AND m.polarity = 1
+            WITH u, m, COUNT { MATCH (m)-[x:ABOUT_BOOK {status: 'confirmed'}]->() WHERE x.rank IS NOT NULL } AS n
+            MATCH (m)-[ab:ABOUT_BOOK {status: 'confirmed'}]->(b:Book)
+            WHERE ab.rank IS NOT NULL AND EXISTS { MATCH (u)-[o:OWNS]->(b) WHERE o.removed_at IS NULL }
+            RETURN b.isbn AS isbn, ab.rank AS rank, n AS of, m.id AS meaning_id
+            ORDER BY isbn, meaning_id
+            """,
+            {"uid": user_id}, read=True,
+        )
+        out: dict[str, dict] = {}
+        for r in rows:
+            score = (r["of"] - r["rank"] + 1) / r["of"] if r["of"] else 0.0
+            if r["isbn"] not in out or score > out[r["isbn"]]["score"]:
+                out[r["isbn"]] = {"rank": r["rank"], "of": r["of"], "meaning_id": r["meaning_id"], "score": score}
+        return out
 
     def b_used_isbns(self, user_id: str, session_id: str | None) -> set[str]:
         """その対話で「理由が違う」（b）をもう使った本（b は1冊につき1回まで。3.3）。"""

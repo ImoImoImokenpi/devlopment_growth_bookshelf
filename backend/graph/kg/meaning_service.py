@@ -57,7 +57,7 @@ class ExtractedMeaning(BaseModel):
     utterances: list[str] = Field(min_length=1)
     quote: str = Field(min_length=1)
     confidence: float = Field(ge=0.0, le=1.0)
-    reason_type: Literal["author", "genre", "design", "other"] | None = None   # arrangement のときだけ
+    reason_type: Literal["author", "genre", "design", "preference", "other"] | None = None   # arrangement のときだけ
 
 
 class ExtractionOut(BaseModel):
@@ -90,7 +90,7 @@ EXTRACTION_SCHEMA = {
             "utterances": {"type": "array", "items": {"type": "string"}},
             "quote": {"type": "string"},
             "confidence": {"type": "number"},
-            "reason_type": {"anyOf": [{"type": "string", "enum": ["author", "genre", "design", "other"]},
+            "reason_type": {"anyOf": [{"type": "string", "enum": ["author", "genre", "design", "preference", "other"]},
                                       {"type": "null"}]},
         },
         "required": ["kind", "polarity", "books", "theme", "reason", "utterances", "quote", "confidence",
@@ -124,7 +124,9 @@ EXTRACTION_RULES = """あなたは、本棚との対話から持ち主の「意�
 - connection: 2冊だけの間のつながりを語った（テーマにはならないもの）。books はちょうど2冊、theme は null。
 - arrangement: 持ち主が、本の中身や自分にとっての意味ではなく、並べ方そのもの（「同じ作家だから並べた」
   「表紙の色で並べた」「ジャンルでそろえた」）を語った。books は2冊以上、theme は null。reason は持ち主の言葉のまま。
-  reason_type は author（著者）/ genre（分野・ジャンル）/ design（色・大きさ・見た目）/ other のどれか。
+  reason_type は author（著者）/ genre（分野・ジャンル）/ design（色・大きさ・見た目）/
+  preference（好きな順・お気に入りの順など、好みの順番で並べた）/ other のどれか。
+  好きな順に並べたと語ったときは、その並びの本をすべて books に入れる（順番は本棚の位置から分かるので書かない）。
   arrangement 以外の kind では reason_type を null にする。
 - 「〜ではない」「〜は置かない」のような否定は polarity を -1、それ以外は 1。
 - 本への低い評価（「好きではない」「お気に入り度が低い」「合わなかった」「つまらなかった」「読まなくていい」など）も
@@ -168,6 +170,11 @@ CONFIRM_TEXT = {
     ("no_meaning", 1): "この本たちは、並べたことに特に理由はない、で合っていますか？",
     ("arrangement", 1): "この本たちは『{label}』と並べている、で合っていますか？当てはまる本にチェックしてください",
 }
+# 好きな順（arrangement・preference）の確認の文。向き（左から／右から）を選んでもらう（3.3）
+PREFERENCE_TEXT = ("この本たちは、好きな順に並べている、で合っていますか？どちらの端の本ほど好きかを選んで、"
+                   "当てはまる本にチェックしてください")
+PREFERENCE_EXTENSION_TEXT = "この段のほかの本も、好きな順の並びに入っていますか？"
+DIRECTIONS = ("left", "right")
 EXTENSION_TEXT = "『{label}』に、ほかにも当てはまる本はありますか？"
 REASON_QUESTION = "『{title}』は、どんな理由でここに置きましたか？ひと言で教えてください。"
 _QUOTE_STRIP = re.compile(r"[\s、。，．,.!?！？「」『』（）()…・〜ー\-—\"'“”‘’]")
@@ -230,15 +237,26 @@ class MeaningService:
         label = _short(self.label_of(m), 40)
         text = CONFIRM_TEXT.get((m.kind, m.polarity), CONFIRM_TEXT.get((m.kind, 1), "")).format(label=label)
         opts = self._resolve_options(m)
+        preference = self._is_preference(m)
+        ranks = self.repo.book_ranks(m.id) if preference else {}
+        if preference:
+            text = PREFERENCE_TEXT
         return {
             "meaning_id": m.id, "kind": m.kind, "polarity": m.polarity, "status": m.status,
             "basis": getattr(m, "basis", None) or "experience",   # expectation は推薦の起点にしない（第4部 改訂版 4.0）
             "invalid": m.invalid_at is not None, "label": label, "reason": m.reason_text, "quote": m.quote_text,
             "phase": m.phase, "reason_type": m.reason_type,
+            "preference": preference, "direction": m.direction,
             "text": text,
-            "books": [{"isbn": i, "title": titles.get(i, i), "status": st, "options": opts.get(i, list(RESOLVE_OPTIONS))}
+            "books": [{"isbn": i, "title": titles.get(i, i), "status": st, "options": opts.get(i, list(RESOLVE_OPTIONS)),
+                       **({"rank": ranks.get(i)} if preference else {})}
                       for i, st in m.book_status.items()],
         }
+
+    @staticmethod
+    def _is_preference(m: MeaningOut) -> bool:
+        """好きな順に並べた、という並べ方（arrangement・reason_type = preference。3.1）。"""
+        return m.kind == "arrangement" and m.reason_type == "preference" and m.polarity == 1
 
     def _resolve_options(self, m: MeaningOut) -> dict[str, list[str]]:
         """外した本に示す選択肢（本ごと）。b（理由が違う）は1冊につき1回まで。取り出し直した意味づけをまた外したときは
@@ -333,10 +351,14 @@ class MeaningService:
 
     # ------------------------------------------------------------ 確認
     def confirm(self, meaning_id: str, *, checks: dict[str, bool] | None = None, applies: bool | None = None,
-                elapsed_ms: int | None = None) -> dict:
+                direction: str | None = None, elapsed_ms: int | None = None) -> dict:
         """本ごとのチェック。チェックした本は confirmed、外した本は確認待ちのまま（resolve で a〜d を選ぶ）。
-        本のない意味づけ（value）は applies（当てはまる／当てはまらない）で決める。"""
+        本のない意味づけ（value）は applies（当てはまる／当てはまらない）で決める。
+        好きな順（preference）は direction（left: 左の本ほど好き / right: 右の本ほど好き）も受け取り、確かめた本に、
+        今の並びからの順位（ABOUT_BOOK.rank。1 がいちばん好き）を付ける（3.3）。"""
         m = self.repo.get_meaning(meaning_id)
+        if direction is not None and direction not in DIRECTIONS:
+            raise ValueError(f"direction は {list(DIRECTIONS)} のどちらかです")
         concept_id = None
         if not m.book_status:            # value
             if applies is None:
@@ -363,6 +385,8 @@ class MeaningService:
                       elapsed_ms=elapsed_ms)
         if before != "confirmed" and m.status == "confirmed":
             concept_id = self._on_confirmed(m)
+        if self._is_preference(m) and m.status == "confirmed":
+            m = self._rank(m, direction or m.direction or "left", elapsed_ms=elapsed_ms)
         titles = self._titles(m.user_id)
         opts = self._resolve_options(m)
         unresolved = [{"isbn": i, "title": titles.get(i, i), "options": opts.get(i, list(RESOLVE_OPTIONS))}
@@ -525,6 +549,15 @@ class MeaningService:
         concept_id = self._on_confirmed(m) if m.status == "confirmed" and before != "confirmed" else None
         return {"meaning": self.confirmation(m.id, m), "unresolved": [], "concept_id": concept_id}
 
+    def _rank(self, m: MeaningOut, direction: str, *, elapsed_ms: int | None = None) -> MeaningOut:
+        """好きな順（preference）の本に、今の並び（段・位置）と向きから順位を付ける（ABOUT_BOOK.rank。1 がいちばん好き）。
+        順位はその時点の並びで決め、あとで本を動かしても変えない（並びは時刻つきで残っている）。"""
+        ranks = self.repo.set_preference_ranks(m.id, direction)
+        self._log("preference_rank", user_id=m.user_id, meaning_id=m.id, kind=m.kind, choice=direction,
+                  shown=len(ranks), detail=",".join(f"{i}:{r}" for i, r in sorted(ranks.items(), key=lambda x: x[1])),
+                  elapsed_ms=elapsed_ms)
+        return self.repo.get_meaning(m.id)
+
     # ------------------------------------------------------------ 確かめた直後: テーマの統合（3章）
     def _on_confirmed(self, m: MeaningOut) -> str | None:
         if m.theme_label and not m.theme_ids and not m.aligned_subjects and m.kind in ("evocation", "group", "value"):
@@ -608,12 +641,13 @@ class MeaningService:
         if group_id:
             return self.extension(group_id)
         ctx = self.repo.extension_context(meaning_id, self._model)
-        if (not ctx or ctx["kind"] not in EXTENSION_KINDS or ctx["status"] != "confirmed"
+        preference = bool(ctx) and ctx["kind"] == "arrangement" and self._is_preference(self.repo.get_meaning(meaning_id))
+        if (not ctx or (ctx["kind"] not in EXTENSION_KINDS and not preference) or ctx["status"] != "confirmed"
                 or ctx["invalid_at"] is not None):
             return None
         titles = {b["isbn"]: b["title"] for b in ctx["owned"]}
         label = _short(ctx["label"], 40)
-        prompt = EXTENSION_TEXT.format(label=label)
+        prompt = PREFERENCE_EXTENSION_TEXT if preference else EXTENSION_TEXT.format(label=label)
         open_items = [p for p in ctx["proposed"] if p["result"] in (None, "deferred")]
         if open_items:   # 答えていない提案は、提示したときと同じ順番・点数で出し直す
             rnd = max(p["round"] for p in open_items)
@@ -631,6 +665,18 @@ class MeaningService:
         excluded = set(m.book_status) | {p["isbn"] for p in ctx["proposed"]}
         tiers = {b["tier"] for b in ctx["books"] if b["tier"] is not None}
         neighbors = set(ctx["neighbors"])
+        if preference:
+            # 好きな順: 同じ段のほかの本をすべて示す（点数は使わない。きっかけが5冊ずつに分かれても、段全体を1つの順位にする）
+            same_row = sorted((b for b in ctx["owned"] if b["isbn"] not in excluded and b["tier"] in tiers),
+                              key=lambda b: b["isbn"])
+            if not same_row:
+                return None
+            rnd = done + 1
+            self.repo.record_extension_proposals(meaning_id, rnd, [{"isbn": b["isbn"], "score": 1.0} for b in same_row])
+            self._log("extension_round", user_id=ctx["user_id"], meaning_id=meaning_id, kind=ctx["kind"], round=rnd,
+                      shown=len(same_row), detail=",".join(f"{b['isbn']}:1.000:row" for b in same_row))
+            return {"meaning_id": meaning_id, "round": rnd, "prompt": prompt, "label": label,
+                    "books": [{"isbn": b["isbn"], "title": b["title"], "score": 1.0} for b in same_row]}
         base = (ctx["theme"] or {}).get("embedding") or (ctx["subject"] or {}).get("embedding")
         if not base:
             base = self._enc([ctx["label"] or ""])[0]
@@ -711,7 +757,9 @@ class MeaningService:
                 for isbn, utt in zip([i for i in open_isbns if i in acc], utts):
                     self.repo.add_book_to_meaning(meaning_id, isbn, utt.id)
                 m = self.repo.get_meaning(meaning_id)
-                if self.concept_writer and m.polarity == 1:
+                if self._is_preference(m):   # 好きな順に本が足されたら、今の並びから順位を付け直す
+                    self._rank(m, m.direction or "left", elapsed_ms=elapsed_ms)
+                elif self.concept_writer and m.polarity == 1 and m.kind in CONCEPT_KINDS:
                     try:
                         self.concept_writer(m.user_id, sorted(acc), self.label_of(m))
                     except Exception as e:  # noqa: BLE001

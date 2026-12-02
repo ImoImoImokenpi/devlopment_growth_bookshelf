@@ -102,7 +102,7 @@ MEANING_SHAPE: dict[str, tuple[int, int | None, int]] = {
 }
 
 # arrangement の並べ方の種類（本人の言葉から取り出す）
-REASON_TYPES = ("author", "genre", "design", "other")
+REASON_TYPES = ("author", "genre", "design", "preference", "other")
 
 # VIA で経由できる書誌ノードと、その一意キー
 VIA_KEYS: dict[str, str] = {"Subject": "ndl_auth_id", "Person": "ndl_auth_id", "NDC": "code", "Series": "id",
@@ -274,7 +274,8 @@ class MeaningIn(_Model):
     theme_label: str | None = None
     theme_kind: ThemeKind | None = None
     phase: Literal["even", "deep"] | None = None   # 第5部: even（第1段階）/ deep（第2段階）
-    reason_type: Literal["author", "genre", "design", "other"] | None = None   # arrangement の並べ方の種類
+    # arrangement の並べ方の種類。preference は好きな順（順位は確かめるときに ABOUT_BOOK.rank に残す。3.1）
+    reason_type: Literal["author", "genre", "design", "preference", "other"] | None = None
 
 
 class MeaningOut(_Model):
@@ -283,7 +284,8 @@ class MeaningOut(_Model):
     kind: MeaningKind
     basis: str = "experience"           # experience（読んだ本）/ expectation（読んでない本についての期待）
     phase: str | None = None            # even / deep（第5部）
-    reason_type: str | None = None      # arrangement の並べ方の種類（author / genre / design / other）
+    reason_type: str | None = None      # arrangement の並べ方の種類（author / genre / design / preference / other）
+    direction: str | None = None        # preference の向き: left（左の本ほど好き）/ right（右の本ほど好き）
     reason_text: str | None = None
     polarity: int
     confidence: float
@@ -399,6 +401,9 @@ class RecommendationIn(_Model):
     quote_id: str | None = None         # 引用した本人の言葉の文の ID（4.4.3）
     evidence_id: str | None = None      # 内容紹介の文の ID（link_type = content のとき）
     theme_key: str | None = None        # テーマの網羅（4.4.2）で数えたテーマ
+    favorite_note: str | None = None    # 起点の本が好きな順の本なら、理由のそばに出す一文（サーバーが作る。4.4.3）
+    favorite_rank: int | None = None    # その順位
+    favorite_of: int | None = None      # その好きな順の冊数
     condition: Condition | None = None  # なければ利用者の condition を写す
     created_at: UtcDatetime | None = None
 

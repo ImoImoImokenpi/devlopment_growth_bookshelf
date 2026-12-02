@@ -134,6 +134,7 @@ def confirmation(meaning_id: str, participant_id: str = Depends(resolve_particip
 class ConfirmRequest(BaseModel):
     checks: dict[str, bool] = {}   # 本ごと: true = 当てはまる。false の本は resolve で a〜d を選ぶ
     applies: bool | None = None    # 本のない意味づけ（value）: 当てはまる／当てはまらない
+    direction: str | None = None   # 好きな順（preference）: left（左の本ほど好き）/ right（右の本ほど好き）
     elapsed_ms: int | None = None
 
 
@@ -141,7 +142,7 @@ class ConfirmRequest(BaseModel):
 def confirm(meaning_id: str, body: ConfirmRequest, participant_id: str = Depends(resolve_participant_id)):
     _own_meaning(meaning_id, participant_id)
     return _call(get_service().confirm, meaning_id, checks=body.checks, applies=body.applies,
-                 elapsed_ms=body.elapsed_ms)
+                 direction=body.direction, elapsed_ms=body.elapsed_ms)
 
 
 class RelabelRequest(BaseModel):

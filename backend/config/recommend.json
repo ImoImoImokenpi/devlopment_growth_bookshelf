@@ -18,6 +18,7 @@
   "stage2_max_per_run": 60,
   "value_bonus": 0.2,
   "cherished_bonus": 0.2,
+  "preference_bonus": 0.2,
   "idf_corpus_size": 4000000,
   "flat_range": 0.05,
   "mmr_lambda": 0.7,

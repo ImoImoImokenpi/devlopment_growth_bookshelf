@@ -69,6 +69,14 @@ def _val(x) -> str:
     return x.value if hasattr(x, "value") else str(x)
 
 
+def favorite_note(fav: dict, anchor_title: str | None) -> str:
+    """理由のそばに出す一文（4.4.3）: 本人が確かめた好きな順の順位から、サーバーが決まった形で作る（LLM には書かせない）。"""
+    title = re.split(r"\s[:：]\s|[:：]", anchor_title or "")[0][:30] or "この本"
+    if fav["rank"] == 1:
+        return f"あなたがいちばん好きな本として並べている『{title}』をもとに選びました。"
+    return f"あなたが好きな順に並べている本の{fav['rank']}番目、『{title}』をもとに選びました。"
+
+
 def bib_rel_id(rel: str, isbn: str, key: str) -> str:
     return f"{rel}:{isbn}:{key}"
 
@@ -235,6 +243,7 @@ class SeedPath:
     theme_label: str | None = None
     theme_weight: float = 0.0      # そのテーマを確認済みの意味づけで支える本の冊数
     theme_cherished: bool = False  # そのテーマに思い入れの本（CHERISHES）が入っているか
+    anchor_favorite: dict | None = None   # 起点の本の好きな順（{rank, of, meaning_id}。4.4.1・4.4.3）
 
 
 @dataclass
@@ -254,6 +263,7 @@ class CandidatePath:
     theme_label: str | None = None
     theme_weight: float = 0.0      # そのテーマを確認済みの意味づけで支える本の冊数
     theme_cherished: bool = False  # そのテーマに思い入れの本（CHERISHES）が入っているか
+    anchor_favorite: dict | None = None   # 起点の本の好きな順（{rank, of, meaning_id}）
     factor: float = 1.0
     terms: dict = field(default_factory=dict)       # 各項の生の値
     normalized: dict = field(default_factory=dict)  # 各項の正規化した値（欠損の項は、その回の中央値で補った値）
@@ -667,6 +677,16 @@ class Recommender:
         facets_on = condition != "no_facets"
         rows = rows if rows is not None else self.seed_rows(user_id)
         cherished = set(self.repo.cherished_isbns(user_id))
+        # 好きな順（arrangement・preference）の本の順位。起点の本が上位ほど、その経路の強さに足す（4.4.1）
+        favorites = self.repo.favorite_ranks(user_id)
+
+        def favor(isbn: str, strength: float) -> tuple[float, dict | None]:
+            f = favorites.get(isbn)
+            if not f:
+                return strength, None
+            return (min(1.0, strength + self.settings.preference_bonus * f["score"]),
+                    {"rank": f["rank"], "of": f["of"], "meaning_id": f["meaning_id"]})
+
         by_theme: dict[str, dict[str, dict]] = {}
         theme_label: dict[str, str] = {}
         meaning_books: dict[str, set[str]] = {}
@@ -731,7 +751,8 @@ class Recommender:
                                + (self.settings.cherished_bonus if th["theme_cherished"] else 0.0))
                 prefix_nodes, prefix_rels, meaning_ids = [f"Book:{r['isbn']}"], [r["meaning_id"]], [r["meaning_id"]]
             common = dict(anchor_isbn=r["isbn"], anchor_title=r["title"] or "", meaning_ids=meaning_ids,
-                          strength=strength, seed_bib=bib, anchor_cherished=r["isbn"] in cherished, **th)
+                          seed_bib=bib, anchor_cherished=r["isbn"] in cherished, **th)
+            common["strength"], common["anchor_favorite"] = favor(r["isbn"], strength)
             for b in r["bib"]:
                 out.append(SeedPath(nodes=prefix_nodes + [f"{b['label']}:{b['key']}"],
                                     relations=prefix_rels + [bib_rel_id(b["rel"], r["isbn"], b["key"])],
@@ -746,7 +767,8 @@ class Recommender:
             for holder, other in ((b, a), (a, b)):
                 bib = {(y["rel"], y["label"], y["key"]) for y in holder["bib"]}
                 common = dict(anchor_isbn=holder["isbn"], anchor_title=holder["title"] or "", meaning_ids=[mid],
-                              strength=1.0, seed_bib=bib, anchor_cherished=holder["isbn"] in cherished,
+                              strength=favor(holder["isbn"], 1.0)[0], anchor_favorite=favor(holder["isbn"], 1.0)[1],
+                              seed_bib=bib, anchor_cherished=holder["isbn"] in cherished,
                               **theme_of(holder, None))
                 prefix_nodes = [f"Book:{other['isbn']}", f"Book:{holder['isbn']}"]
                 for x in holder["bib"]:
@@ -906,7 +928,7 @@ class Recommender:
                                   strength=sp.strength, via=(label, key), seed_bib=sp.seed_bib, kind=sp.kind,
                                   facet_id=sp.facet_id, anchor_cherished=sp.anchor_cherished,
                                   theme_key=sp.theme_key, theme_label=sp.theme_label, theme_weight=sp.theme_weight,
-                                  theme_cherished=sp.theme_cherished)
+                                  theme_cherished=sp.theme_cherished, anchor_favorite=sp.anchor_favorite)
                 if p.key in rejected_paths:
                     p.factor = s.rejected_path_penalty
                 cand.paths.append(p)
@@ -1767,6 +1789,10 @@ class Recommender:
             # 欠損を中央値で補った項は imputed: true で残す（4.4.1）
             term_values = json.dumps({"terms": c.best.terms, "normalized": c.best.normalized,
                                       "imputed": {n: True for n in c.best.imputed}}, ensure_ascii=False)
+            fav = c.best.anchor_favorite if condition != "baseline" else None
+            note = favorite_note(fav, c.best.anchor_title) if fav else None
+            if fav:   # 好きな順の意味づけも根拠につなぐ（理由のそばに出す一文の根拠。4.4.3）
+                meaning_ids = list(dict.fromkeys(meaning_ids + [fav["meaning_id"]]))
             rec = self.repo.save_recommendation(RecommendationIn(
                 user_id=user_id, isbn=c.isbn, rank=rank, score=round(c.relevance, 4), reason_text=r["assembled"],
                 quoted_text=r["quoted"] if condition != "baseline" else None, anchor_isbn=c.best.anchor_isbn,
@@ -1775,13 +1801,14 @@ class Recommender:
                 link_type=out.link_type, evidence_text=r["evidence_text"], condition=condition, shown=shown,
                 batch_id=batch_id, relevance=round(c.relevance, 4), term_values=term_values,
                 mmr_score=c.mmr, quote_id=out.quote_id or None, evidence_id=r["evidence_id"],
-                theme_key=c.best.theme_key))
+                theme_key=c.best.theme_key, favorite_note=note, favorite_rank=fav["rank"] if fav else None,
+                favorite_of=fav["of"] if fav else None))
             basis = [n.split(":", 1)[1] for n in c.best.nodes[:-1] if n.startswith("Book:")]
             saved.append({"id": rec.id, "isbn": c.isbn, "title": c.book.title, "reason_text": rec.reason_text,
                           "quoted_text": rec.quoted_text, "anchor_isbn": c.best.anchor_isbn, "rank": rank,
                           "score": rec.score, "grounding": out.grounding_relation_ids, "book": c.book,
                           "link_type": out.link_type, "evidence_text": r["evidence_text"],
                           "description": c.description, "quote_id": out.quote_id or None,
-                          "theme_key": c.best.theme_key,
+                          "theme_key": c.best.theme_key, "favorite_note": note,
                           "basis_isbns": list(dict.fromkeys([c.best.anchor_isbn] + basis))})
         return saved

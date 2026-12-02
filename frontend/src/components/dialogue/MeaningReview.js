@@ -53,8 +53,11 @@ export default function MeaningReview({ cards, onAddCards, onHover, onConfirmed,
   const [error, setError] = useState(null);
   const elapsed = useTimer(cards.length);
 
+  // 好きな順（preference）のカードは、どちらの端の本ほど好きか（direction）も送る。最初は左
   const choiceOf = (c) => choices[c.meaning_id]
-    ?? (c.books?.length ? { checks: Object.fromEntries(c.books.map(b => [b.isbn, true])) } : { applies: true });
+    ?? (c.books?.length
+      ? { checks: Object.fromEntries(c.books.map(b => [b.isbn, true])), ...(c.preference ? { direction: "left" } : {}) }
+      : { applies: true });
   const pending = cards.filter(c => !results[c.meaning_id]);
 
   const complete = async () => {
@@ -158,6 +161,23 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
       {card.quote && <div style={s.quote}>あなたの言葉：「{card.quote}」</div>}
       {canEdit && <EditWords meaning={meaning} onDone={(m) => setMeaning(m)} />}
 
+      {phase === "confirm" && card.preference && (
+        <div style={s.row}>
+          {[["left", "左の本ほど好き"], ["right", "右の本ほど好き"]].map(([v, l]) => (
+            <label key={v} style={s.check}>
+              <input type="radio" name={`dir-${card.meaning_id}`} checked={(choice.direction || "left") === v}
+                disabled={locked} onChange={() => onChoice({ ...choice, direction: v })} />
+              {l}
+            </label>
+          ))}
+        </div>
+      )}
+      {phase !== "confirm" && meaning.preference && meaning.status === "confirmed" && (
+        <div style={s.quote}>
+          好きな順：{(meaning.books || []).filter(b => b.rank).sort((a, b) => a.rank - b.rank)
+            .map(b => `${b.rank}. ${shortTitle(b.title)}`).join("　")}
+        </div>
+      )}
       {phase === "confirm" && (card.books?.length ? (
         <div style={s.checks}>
           {card.books.map(b => (
@@ -166,7 +186,7 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
                 type="checkbox"
                 checked={!!choice.checks?.[b.isbn]}
                 disabled={locked}
-                onChange={e => onChoice({ checks: { ...choice.checks, [b.isbn]: e.target.checked } })}
+                onChange={e => onChoice({ ...choice, checks: { ...choice.checks, [b.isbn]: e.target.checked } })}
               />
               {shortTitle(b.title)}
             </label>

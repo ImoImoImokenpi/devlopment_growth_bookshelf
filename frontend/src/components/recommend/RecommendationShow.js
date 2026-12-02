@@ -106,6 +106,7 @@ export default function RecommendationShow({ sessionId, onDone }) {
           {reasonShown && (
             <>
               <div style={s.head} ref={reasonRef}>理由</div>
+              {rec.favorite_note && <div style={s.favorite}>{rec.favorite_note}</div>}
               <div style={s.reason}>{rec.reason_text}</div>
               {rec.link_type === "content" && rec.evidence_text && (
                 <>
@@ -234,6 +235,8 @@ const s = {
   coverNone: { display: "flex", alignItems: "center", justifyContent: "center", padding: 6, fontSize: 11,
                background: "#e8e0cc", color: "#6b5a3e", textAlign: "center" },
   reason: { fontSize: 14, lineHeight: 1.7, marginTop: 4, padding: "10px 12px", borderRadius: 10, background: "#f4efe2" },
+  // 好きな順の本をもとにした推薦の一文（サーバーが本人の確かめた順位から作る）
+  favorite: { fontSize: 13, lineHeight: 1.6, marginTop: 4, color: "#8a6a20", fontWeight: 700 },
   evidence: {
     fontSize: 13, lineHeight: 1.7, marginTop: 4, padding: "8px 12px", borderLeft: "3px solid #c9b98a",
     color: "#5a4a32", background: "#faf6ea",

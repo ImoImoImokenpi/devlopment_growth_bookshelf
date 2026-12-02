@@ -103,6 +103,7 @@ export default function RecommendationCard({ book, rec, anchorTitle, onClose }) 
         {rec ? (
           <>
             <div style={s.reasonHead}>理由</div>
+            {rec.favorite_note && <div style={s.favorite}>{rec.favorite_note}</div>}
             <div style={s.reason}>{rec.reason_text}</div>
             {rec.link_type === "content" && rec.evidence_text && (
               <>
@@ -141,6 +142,7 @@ const s = {
   meta: { fontSize: 12, color: "#8a7a5a", marginTop: 4 },
   reasonHead: { fontSize: 11.5, fontWeight: 700, color: "#8a7a5a", marginTop: 14 },
   reason: { fontSize: 14, lineHeight: 1.7, marginTop: 4, padding: "10px 12px", borderRadius: 10, background: "#f4efe2" },
+  favorite: { fontSize: 13, lineHeight: 1.6, marginTop: 4, color: "#8a6a20", fontWeight: 700 },
   evidence: {
     fontSize: 13, lineHeight: 1.7, marginTop: 4, padding: "8px 12px", borderLeft: "3px solid #c9b98a",
     color: "#5a4a32", background: "#faf6ea",

@@ -174,6 +174,32 @@ class ScenarioTest(ScenarioBase):
             self.assertEqual((r2["meaning_id"], r2["round"]), (gid, 2))
             self.assertNotIn(B["7つの習慣"], [b["isbn"] for b in r2["books"]])
 
+    def test_preference_order_ranks_and_whole_row(self):
+        """3.3: 好きな順（arrangement・preference）は、確かめるときの向きと今の並びから順位を付ける。
+        同じ段のほかの本を拡張の提案で示し、足したら段全体で付け直す。"""
+        u = self.repo.add_utterance(self.sid, "user", "上の段は好きな順に並べています", utterance_id="UT-P")
+        row = [B["夜と霧"], B["嫌われる勇気"], B["君たちはどう生きるか"]]        # 1段目の2〜4冊目
+        m = self.repo.create_meaning(sc.USER, MeaningIn(kind="arrangement", book_isbns=row, utterance_ids=[u.id],
+                                                        reason_text="好きな順に並べている", reason_type="preference"))
+        card = self.svc.confirmation(m.id)
+        self.assertTrue(card["preference"])
+        self.assertIn("好きな順", card["text"])
+        self.svc.confirm(m.id, checks={i: True for i in row}, direction="right")   # 右の本ほど好き
+        self.assertEqual(self.repo.book_ranks(m.id),
+                         {B["君たちはどう生きるか"]: 1, B["嫌われる勇気"]: 2, B["夜と霧"]: 3})
+        self.assertEqual(self.repo.get_meaning(m.id).direction, "right")
+        # 同じ段のほかの本（広辞苑・深夜特急）をすべて示す。ほかの段の本は出さない
+        ext = self.svc.extension(m.id)
+        self.assertIn("好きな順", ext["prompt"])
+        self.assertEqual({b["isbn"] for b in ext["books"]}, {B["広辞苑"], B["深夜特急"]})
+        self.svc.decide_extension(m.id, accepted=[B["広辞苑"], B["深夜特急"]])
+        self.assertEqual(self.repo.book_ranks(m.id),
+                         {B["深夜特急"]: 1, B["君たちはどう生きるか"]: 2, B["嫌われる勇気"]: 3, B["夜と霧"]: 4,
+                          B["広辞苑"]: 5})
+        fav = self.repo.favorite_ranks(sc.USER)
+        self.assertEqual((fav[B["深夜特急"]]["rank"], fav[B["深夜特急"]]["of"]), (1, 5))
+        self.assertEqual(self.events("preference_rank")[-1]["choice"], "right")
+
     def test_connection_is_not_extended(self):
         u = self.repo.add_utterance(self.sid, "user", "この2冊は同じ頃に読んだ", utterance_id="UT-C")
         m = self.repo.create_meaning(sc.USER, MeaningIn(kind="connection", book_isbns=[B["夜と霧"], B["広辞苑"]],

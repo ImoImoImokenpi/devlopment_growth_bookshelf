@@ -115,6 +115,7 @@ class RecommendSettings:
     # 得点（4.4.1）
     value_bonus: float = 0.2           # 価値観（value）と同じテーマなら強さに足す
     cherished_bonus: float = 0.2       # 思い入れの本（CHERISHES）を含むテーマなら強さに足す
+    preference_bonus: float = 0.2      # 好きな順の本を起点にした経路の強さに足す（1位で満額、下位ほど小さい。仮。4.4.1）
     idf_corpus_size: float = 4_000_000 # idf の分子（NDL の ISBN つき書誌の概数。仮）
     flat_range: float = 0.05           # 最大と最小の差がこれ未満の項は全候補で 0.5 にする
     # 選択（4.4.2）

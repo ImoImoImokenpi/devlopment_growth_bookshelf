@@ -639,3 +639,43 @@ class BaselineTest(RecommenderTestBase):
         trace = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
         self.assertEqual(trace["theme_coverage"], "not_applicable")   # 意味づけがないので網羅は使わない
         self.assertNotIn("allocation", trace)
+
+
+class FavoriteOrderTest(RecommenderTestBase):
+    """好きな順（arrangement・preference）: 順位の高い本を起点にした経路の強さに足し、理由のそばに一文を出す（4.4.1・4.4.3）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.shelf([[1, 2, 3, 4]], 5)
+        self.evoc(1)                                    # テーマ TH1（本1）
+        self.evoc(4, utt="UT2", theme="TH2")            # テーマ TH2（本4）
+        fav = self.confirmed(MeaningIn(kind="arrangement", utterance_ids=["UT3"],
+                                       book_isbns=[isbn(n) for n in (1, 2, 3, 4)],
+                                       reason_text="好きな順に並べている", reason_type="preference"))
+        self.fav_id = fav.id
+        self.repo.set_preference_ranks(fav.id, "right")   # 右の本ほど好き: 本4 が1位、本1 が4位
+        self.search = FakeSearch({("Person", "作家A"): [nb(10, authors=[person("作家A", "pa")])],
+                                  ("Person", "作家C"): [nb(11, authors=[person("作家C", "pc")])]})
+
+    def test_strength_bonus_by_rank(self):
+        cands = self.rec(self.search).generate_candidates(USER)
+        by_anchor = {p.anchor_isbn: p for c in cands for p in c.paths}
+        b = SETTINGS.preference_bonus
+        self.assertAlmostEqual(by_anchor[isbn(4)].strength, 1 / 3 + b * 1.0)        # 1位: 満額
+        self.assertAlmostEqual(by_anchor[isbn(1)].strength, 1 / 3 + b * (1 / 4))    # 4位: 4分の1
+        self.assertEqual(by_anchor[isbn(4)].anchor_favorite, {"rank": 1, "of": 4, "meaning_id": self.fav_id})
+
+    def test_note_next_to_reason(self):
+        got = self.rec(self.search).recommend(USER, batch_id="B1")
+        notes = {g["anchor_isbn"]: g["favorite_note"] for g in got}
+        self.assertEqual(notes[isbn(4)], "あなたがいちばん好きな本として並べている『本4』をもとに選びました。")
+        self.assertEqual(notes[isbn(1)], "あなたが好きな順に並べている本の4番目、『本1』をもとに選びました。")
+        row = self.q("MATCH (r:Recommendation)-[:ANCHORED_AT]->(:Book {isbn: $i}) "
+                     "RETURN r.favorite_rank AS rank, r.favorite_of AS of, "
+                     "EXISTS { (r)-[:GROUNDED_IN]->(:Meaning {id: $m}) } AS grounded", i=isbn(4), m=self.fav_id)[0]
+        self.assertEqual((row["rank"], row["of"], row["grounded"]), (1, 4, True))
+
+    def test_no_note_after_the_order_is_withdrawn(self):
+        self.q("MATCH (m:Meaning {id: $id}) SET m.invalid_at = datetime()", id=self.fav_id)   # 改められた・取り下げた
+        got = self.rec(self.search).recommend(USER, batch_id="B1")
+        self.assertTrue(got and all(g["favorite_note"] is None for g in got))

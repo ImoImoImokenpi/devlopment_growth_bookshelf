@@ -679,3 +679,63 @@ class FavoriteOrderTest(RecommenderTestBase):
         self.q("MATCH (m:Meaning {id: $id}) SET m.invalid_at = datetime()", id=self.fav_id)   # 改められた・取り下げた
         got = self.rec(self.search).recommend(USER, batch_id="B1")
         self.assertTrue(got and all(g["favorite_note"] is None for g in got))
+
+
+class NotesBesideReasonTest(RecommenderTestBase):
+    """理由とは別の欄（4.4.6）: 探し方の説明と、本の位置づけ（入門・ステップアップ・続き）。どちらもサーバーが作る。"""
+
+    @staticmethod
+    def path(kind, via, value, anchor_title="本1"):
+        return CandidatePath(nodes=[], relations=[], anchor_isbn=isbn(1), anchor_title=anchor_title, meaning_ids=["M"],
+                             strength=0.5, via=via, kind=kind, via_value=value)
+
+    def test_search_note_forms(self):
+        from graph.kg.recommender import search_note
+        self.assertEqual(search_note(self.path("meaning", ("Term", "転職"), "転職"), "転職を考えていた時期"),
+                         "あなたの『転職を考えていた時期』という意味づけから、『転職』という言葉で探しました。")
+        self.assertEqual(search_note(self.path("meaning", ("Subject", "s-work"), "職業"), "転職を考えていた時期"),
+                         "あなたの『転職を考えていた時期』という意味づけから、件名『職業』で探しました。")
+        self.assertEqual(search_note(self.path("bib", ("Person", "pa"), "作家A"), "転職を考えていた時期"),
+                         "あなたの『転職を考えていた時期』という意味づけの本『本1』と、同じ著者（作家A）の本として探しました。")
+        self.assertEqual(search_note(self.path("bib", ("NDC", "913.6"), "913.6"), None),
+                         "読んだ本『本1』と、同じ分類（913.6）の本として探しました。")
+
+    def test_book_role_kinds(self):
+        from graph.kg.recommender import book_role
+        intro = Candidate(book=nb(20, title="Python超入門"), paths=[])
+        self.assertEqual(book_role(intro, [], [], []), {"type": "intro", "text": "書名に「超入門」とある、入門向けの本です。"})
+        intro2 = Candidate(book=nb(21, title="データの話"), paths=[],
+                           desc_units=[("DESCRIPTION:x#1", "統計を初めて学ぶ人のための一冊。")])
+        r = book_role(intro2, [], [], [])
+        self.assertEqual((r["type"], r["evidence_id"]), ("intro", "DESCRIPTION:x#1"))
+        self.assertIn("「統計を初めて学ぶ人のための一冊」", r["text"])
+        # ステップアップ: 読んだ入門の本と同じ件名で、内容紹介に「実践」
+        step = Candidate(book=nb(22, title="仕事の設計", subjects=[WORK]), paths=[],
+                         desc_units=[("DESCRIPTION:y#1", "現場で使える実践的な手法をまとめた。")])
+        owned = [{"isbn": isbn(1), "title": "はじめての職業論", "description": None,
+                  "subject_keys": [WORK.ndl_auth_id], "ndc": None}]
+        r = book_role(step, owned, [], [])
+        self.assertEqual((r["type"], r["evidence_id"]), ("step_up", "DESCRIPTION:y#1"))
+        self.assertEqual(r["text"], "読んだ入門の本『はじめての職業論』と同じ分野（件名『職業』）で、"
+                                    "内容紹介に「現場で使える実践的な手法をまとめた」とある本です。")
+        self.assertIsNone(book_role(step, [{**owned[0], "title": "職業論"}], [], []))   # 読んだ本が入門でなければ出さない
+        # 続き: 持っている巻の次の巻
+        seq = Candidate(book=nb(23, title="深夜特急 2"), paths=[])
+        self.assertEqual(book_role(seq, [], [], ["深夜特急 1"]),
+                         {"type": "sequel", "text": "持っている『深夜特急 1』の次の巻です。"})
+        self.assertIsNone(book_role(Candidate(book=nb(24, title="静かな話"), paths=[]), [], [], []))
+
+    def test_notes_are_saved_and_listed(self):
+        self.evoc(1)
+        search = FakeSearch({("Subject", "職業"): [nb(30, title="職業入門", authors=[person("作家X", "x")],
+                                                     subjects=[WORK])]})
+        got = self.rec(search).recommend(USER, batch_id="B1")
+        self.assertEqual(len(got), 1)
+        g = got[0]
+        self.assertEqual(g["search_note"], "あなたの『転職の時期を思い出す』という意味づけの本『本1』と、"
+                                           "同じ件名『職業』の本として探しました。")
+        self.assertEqual((g["role_type"], g["role_note"]), ("intro", "書名に「入門」とある、入門向けの本です。"))
+        row = self.q("MATCH (r:Recommendation) RETURN r.search_note AS s, r.role_type AS t, r.role_note AS n")[0]
+        self.assertEqual((row["s"], row["t"], row["n"]), (g["search_note"], "intro", g["role_note"]))
+        # LLM の書く理由の本文には入れない（別の欄）
+        self.assertNotIn("探しました", g["reason_text"])

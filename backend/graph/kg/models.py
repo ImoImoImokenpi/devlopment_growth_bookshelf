@@ -404,6 +404,11 @@ class RecommendationIn(_Model):
     favorite_note: str | None = None    # 起点の本が好きな順の本なら、理由のそばに出す一文（サーバーが作る。4.4.3）
     favorite_rank: int | None = None    # その順位
     favorite_of: int | None = None      # その好きな順の冊数
+    # 理由とは別の欄（4.4.6）。どちらもサーバーが記録と書誌から作る
+    search_note: str | None = None      # 探し方の説明（意味づけと、探した件名・検索語・書誌ノード）
+    role_type: Literal["intro", "step_up", "sequel"] | None = None   # 本の位置づけの型
+    role_note: str | None = None        # 本の位置づけの文
+    role_evidence_id: str | None = None # 位置づけの根拠にした内容紹介の文の ID（書名・シリーズのときは空）
     condition: Condition | None = None  # なければ利用者の condition を写す
     created_at: UtcDatetime | None = None
 

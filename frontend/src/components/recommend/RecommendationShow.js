@@ -114,6 +114,19 @@ export default function RecommendationShow({ sessionId, onDone }) {
                   <div style={s.evidence}>…{rec.evidence_text}…</div>
                 </>
               )}
+              {/* 理由とは別の欄（4.4.6）: どちらもサーバーが記録と書誌から作る */}
+              {rec.role_note && (
+                <>
+                  <div style={s.head}>この本の位置づけ</div>
+                  <div style={s.note}>{rec.role_note}</div>
+                </>
+              )}
+              {rec.search_note && (
+                <>
+                  <div style={s.head}>どうやって見つけたか</div>
+                  <div style={s.note}>{rec.search_note}</div>
+                </>
+              )}
               <div style={s.meta}>
                 『{titleOf(rec.anchor_isbn) || "起点の本"}』の右隣に置きました。「未読」の本として入っています。
               </div>
@@ -237,6 +250,7 @@ const s = {
   reason: { fontSize: 14, lineHeight: 1.7, marginTop: 4, padding: "10px 12px", borderRadius: 10, background: "#f4efe2" },
   // 好きな順の本をもとにした推薦の一文（サーバーが本人の確かめた順位から作る）
   favorite: { fontSize: 13, lineHeight: 1.6, marginTop: 4, color: "#8a6a20", fontWeight: 700 },
+  note: { fontSize: 13, lineHeight: 1.6, marginTop: 4, color: "#5a4a30" },
   evidence: {
     fontSize: 13, lineHeight: 1.7, marginTop: 4, padding: "8px 12px", borderLeft: "3px solid #c9b98a",
     color: "#5a4a32", background: "#faf6ea",

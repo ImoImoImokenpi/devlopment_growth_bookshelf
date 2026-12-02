@@ -1438,7 +1438,8 @@ class KnowledgeGraphRepository:
                    head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
                    coalesce(r.grounding_relation_ids, []) AS grounding,
                    r.link_type AS link_type, r.evidence_text AS evidence_text, b.description AS description,
-                   r.favorite_note AS favorite_note, r.moved_at AS moved_at
+                   r.favorite_note AS favorite_note, r.search_note AS search_note, r.role_type AS role_type,
+                   r.role_note AS role_note, r.moved_at AS moved_at
             ORDER BY created_at DESC, rank
             """,
             {"uid": user_id}, read=True,
@@ -1468,7 +1469,8 @@ class KnowledgeGraphRepository:
                    head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
                    coalesce(r.grounding_relation_ids, []) AS grounding,
                    r.link_type AS link_type, r.evidence_text AS evidence_text, b.description AS description,
-                   r.favorite_note AS favorite_note
+                   r.favorite_note AS favorite_note, r.search_note AS search_note, r.role_type AS role_type,
+                   r.role_note AS role_note
             ORDER BY created_at DESC, rank
             """,
             {"uid": user_id, "ids": list(ids)}, read=True,
@@ -1523,7 +1525,9 @@ class KnowledgeGraphRepository:
                     link_type: $link_type, evidence_text: $evidence_text, shown: $shown, batch_id: $batch_id,
                     relevance: $relevance, term_values: $term_values, mmr_score: $mmr_score,
                     quote_id: $quote_id, evidence_id: $evidence_id, theme_key: $theme_key,
-                    favorite_note: $favorite_note, favorite_rank: $favorite_rank, favorite_of: $favorite_of
+                    favorite_note: $favorite_note, favorite_rank: $favorite_rank, favorite_of: $favorite_of,
+                    search_note: $search_note, role_type: $role_type, role_note: $role_note,
+                    role_evidence_id: $role_evidence_id
                 })
                 CREATE (r)-[:FOR_USER]->(u)
                 CREATE (r)-[:RECOMMENDS]->(b)
@@ -1553,7 +1557,8 @@ class KnowledgeGraphRepository:
              "batch_id": rec.batch_id, "relevance": rec.relevance, "term_values": rec.term_values,
              "mmr_score": rec.mmr_score, "quote_id": rec.quote_id, "evidence_id": rec.evidence_id,
              "theme_key": rec.theme_key, "favorite_note": rec.favorite_note, "favorite_rank": rec.favorite_rank,
-             "favorite_of": rec.favorite_of},
+             "favorite_of": rec.favorite_of, "search_note": rec.search_note, "role_type": rec.role_type,
+             "role_note": rec.role_note, "role_evidence_id": rec.role_evidence_id},
         )
         if not rows:
             raise NotFoundError(f"利用者 {rec.user_id!r} または本 {rec.isbn!r} がありません")
@@ -1728,6 +1733,7 @@ class KnowledgeGraphRepository:
                    r.evidence_text AS evidence_text, b.description AS description,
                    r.display_order AS display_order, r.presented_at AS presented_at,
                    r.reason_shown_at AS reason_shown_at, r.favorite_note AS favorite_note,
+                   r.search_note AS search_note, r.role_type AS role_type, r.role_note AS role_note,
                    head(COLLECT { MATCH (r)-[:ANCHORED_AT]->(a:Book) RETURN a.isbn }) AS anchor_isbn,
                    coalesce(r.grounding_relation_ids, []) AS grounding
             ORDER BY r.rank
@@ -1827,6 +1833,23 @@ class KnowledgeGraphRepository:
             {"id": meaning_id, "dir": direction},
         )
         return {r["isbn"]: r["rank"] for r in rows}
+
+    def owned_profiles(self, user_id: str) -> list[dict]:
+        """本の位置づけ（4.4.6）の材料: 今も本棚にある読んだ本の書名・内容紹介・件名のキー・いちばん細かい NDC。"""
+        return self._run(
+            """
+            MATCH (u:User {id: $uid})-[o:OWNS]->(b:Book)
+            WHERE o.removed_at IS NULL AND coalesce(o.read_status, 'read') = 'read'
+            RETURN b.isbn AS isbn, b.title AS title,
+                   coalesce(b.description, head(COLLECT { MATCH (d:BookDescription {isbn: b.isbn}) RETURN d.text }))
+                       AS description,
+                   COLLECT { MATCH (b)-[:HAS_SUBJECT]->(s:Subject) RETURN s.ndl_auth_id } AS subject_keys,
+                   head(COLLECT { MATCH (b)-[:CLASSIFIED_AS]->(n:NDC) RETURN n.code ORDER BY size(n.code) DESC, n.code })
+                       AS ndc
+            ORDER BY isbn
+            """,
+            {"uid": user_id}, read=True,
+        )
 
     def book_ranks(self, meaning_id: str) -> dict[str, int]:
         """好きな順の意味づけの本ごとの順位（付いているものだけ）。"""

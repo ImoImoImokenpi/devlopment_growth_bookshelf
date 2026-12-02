@@ -111,6 +111,18 @@ export default function RecommendationCard({ book, rec, anchorTitle, onClose }) 
                 <div style={s.evidence}>…{rec.evidence_text}…</div>
               </>
             )}
+            {rec.role_note && (
+              <>
+                <div style={s.reasonHead}>この本の位置づけ</div>
+                <div style={s.note}>{rec.role_note}</div>
+              </>
+            )}
+            {rec.search_note && (
+              <>
+                <div style={s.reasonHead}>どうやって見つけたか</div>
+                <div style={s.note}>{rec.search_note}</div>
+              </>
+            )}
             {anchorTitle && <div style={s.meta}>『{anchorTitle}』の右隣に置きました。</div>}
             <div style={s.meta}>「未読」の本として入っています。読み終えたら、本のメニューで「読んだ」にしてください。</div>
           </>
@@ -143,6 +155,7 @@ const s = {
   reasonHead: { fontSize: 11.5, fontWeight: 700, color: "#8a7a5a", marginTop: 14 },
   reason: { fontSize: 14, lineHeight: 1.7, marginTop: 4, padding: "10px 12px", borderRadius: 10, background: "#f4efe2" },
   favorite: { fontSize: 13, lineHeight: 1.6, marginTop: 4, color: "#8a6a20", fontWeight: 700 },
+  note: { fontSize: 13, lineHeight: 1.6, marginTop: 4, color: "#5a4a30" },
   evidence: {
     fontSize: 13, lineHeight: 1.7, marginTop: 4, padding: "8px 12px", borderLeft: "3px solid #c9b98a",
     color: "#5a4a32", background: "#faf6ea",

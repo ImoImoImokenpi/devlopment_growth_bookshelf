@@ -77,6 +77,103 @@ def favorite_note(fav: dict, anchor_title: str | None) -> str:
     return f"あなたが好きな順に並べている本の{fav['rank']}番目、『{title}』をもとに選びました。"
 
 
+# ============================================================ 理由とは別の欄（4.4.6）
+# 本の位置づけを決める言葉（書名か内容紹介の文にそのまま含まれるときだけ使う）
+INTRO_WORDS = ("超入門", "入門", "はじめての", "はじめて", "初めて", "初心者", "ビギナー", "基礎から", "ゼロから",
+               "いちばんやさしい", "やさしく")
+STEP_WORDS = ("実践", "応用", "中級", "上級", "発展", "ステップアップ", "次の一歩", "さらに深", "本格")
+SNIPPET_CHARS = 40
+_BIB_SEARCH = {"Person": "同じ著者（{v}）", "Subject": "同じ件名『{v}』", "NDC": "同じ分類（{v}）",
+               "Series": "同じシリーズ『{v}』"}
+
+
+def _short_text(text: str | None, n: int = 30) -> str:
+    t = re.split(r"\s[:：]\s|[:：]", text or "")[0].strip()
+    return t[:n]
+
+
+def _snippet(text: str, word: str, n: int = SNIPPET_CHARS) -> str:
+    """word を含む部分を n 字まで（はみ出たところは「…」）。"""
+    t = (text or "").strip().rstrip("。")
+    if len(t) <= n:
+        return t
+    i = max(0, t.find(word) - (n - len(word)) // 2)
+    part = t[i:i + n]
+    return ("…" if i > 0 else "") + part + ("…" if i + n < len(t) else "")
+
+
+def search_note(path, meaning_label: str | None) -> str | None:
+    """探し方の説明（4.4.6）: 推薦の本を見つけた経路から、サーバーが決まった形で作る。観点・件名・検索語は本人が確かめて
+    いないので、理由の根拠ではなく「どう探したか」として出す。"""
+    v = (path.via_value or (path.via[1] if path.via else "") or "").strip()
+    m = _short_text(meaning_label) if meaning_label else None
+    label = path.via[0] if path.via else None
+    if path.kind == "meaning" and m and v:
+        how = f"『{v}』という言葉" if label == "Term" else f"件名『{v}』"
+        return f"あなたの『{m}』という意味づけから、{how}で探しました。"
+    rel = _BIB_SEARCH.get(label or "")
+    if not rel or not v:
+        return None
+    anchor = _short_text(path.anchor_title) or "この本"
+    if m:
+        return f"あなたの『{m}』という意味づけの本『{anchor}』と、{rel.format(v=v)}の本として探しました。"
+    return f"読んだ本『{anchor}』と、{rel.format(v=v)}の本として探しました。"
+
+
+def _word_in(text: str | None, words) -> str | None:
+    return next((w for w in words if w in (text or "")), None)
+
+
+def book_role(c, owned: list[dict], owned_series: list[dict], owned_titles: list[str]) -> dict | None:
+    """本の位置づけ（4.4.6）: 続き > ステップアップ > 入門 の順に、根拠を確かめられるものを1つ。なければ None。
+      続き           … 同じシリーズで、持っている巻の次の巻
+      ステップアップ … 本人が読んだ入門の本（書名か内容紹介に入門の言葉）と同じ件名・分類（NDC 上3桁）で、
+                       推薦の本の内容紹介に実践・応用などの言葉がある（推薦の本は入門の言葉を持たない）
+      入門           … 推薦の本の書名か内容紹介に入門の言葉がある
+    文はサーバーが作り、内容紹介の言葉はその文の原文から抜き出す（evidence_id はその文の ID）。"""
+    from graph.main_kg.book_features import series_name, volume_number
+    bk = c.book
+    # 続き
+    n = (bk.series.ordinal if bk.series else None) or volume_number(bk.title)
+    if n and n >= 2:
+        names = {x for x in (bk.series.key if bk.series else None, _series_norm(bk.series.title) if bk.series else None,
+                             _series_norm(series_name(bk.title))) if x}
+        for t in owned_titles:
+            k = _series_norm(series_name(t))
+            if k and k in names and (volume_number(t) or 0) == n - 1:
+                return {"type": "sequel", "text": f"持っている『{_short_text(t)}』の次の巻です。"}
+        for s in owned_series:
+            if (s.get("id") in names or _series_norm(s.get("title")) in names) and (s.get("ordinal") or 0) == n - 1:
+                return {"type": "sequel",
+                        "text": f"持っているシリーズ『{_short_text(s.get('title'))}』の{n - 1}巻の、次の巻です。"}
+    units = list(c.desc_units or [])
+    intro_title = _word_in(bk.title, INTRO_WORDS)
+    intro_unit = next(((uid, t, w) for uid, t in units if (w := _word_in(t, INTRO_WORDS))), None)
+    # ステップアップ
+    if not intro_title and not intro_unit:
+        step = next(((uid, t, w) for uid, t in units if (w := _word_in(t, STEP_WORDS))), None)
+        if step:
+            subj = {s.ndl_auth_id or fallback_key("label", s.label): s.label for s in bk.subjects}
+            ndc3 = (bk.ndc.code[:3] if bk.ndc and bk.ndc.code[:3].isdigit() else None)
+            for b in owned:
+                if not (_word_in(b.get("title"), INTRO_WORDS) or _word_in(b.get("description"), INTRO_WORDS)):
+                    continue
+                shared = next((subj[k] for k in (b.get("subject_keys") or []) if k in subj), None)
+                field = f"件名『{shared}』" if shared else (
+                    f"分類 {ndc3}" if ndc3 and (b.get("ndc") or "")[:3] == ndc3 else None)
+                if field:
+                    return {"type": "step_up", "evidence_id": step[0],
+                            "text": f"読んだ入門の本『{_short_text(b.get('title'))}』と同じ分野（{field}）で、"
+                                    f"内容紹介に「{_snippet(step[1], step[2])}」とある本です。"}
+    # 入門
+    if intro_title:
+        return {"type": "intro", "text": f"書名に「{intro_title}」とある、入門向けの本です。"}
+    if intro_unit:
+        return {"type": "intro", "evidence_id": intro_unit[0],
+                "text": f"内容紹介に「{_snippet(intro_unit[1], intro_unit[2])}」とある、入門向けの本です。"}
+    return None
+
+
 def bib_rel_id(rel: str, isbn: str, key: str) -> str:
     return f"{rel}:{isbn}:{key}"
 
@@ -264,6 +361,7 @@ class CandidatePath:
     theme_weight: float = 0.0      # そのテーマを確認済みの意味づけで支える本の冊数
     theme_cherished: bool = False  # そのテーマに思い入れの本（CHERISHES）が入っているか
     anchor_favorite: dict | None = None   # 起点の本の好きな順（{rank, of, meaning_id}）
+    via_value: str | None = None   # 探した値の表示名（件名・検索語・著者名・分類・シリーズ名。探し方の説明に使う）
     factor: float = 1.0
     terms: dict = field(default_factory=dict)       # 各項の生の値
     normalized: dict = field(default_factory=dict)  # 各項の正規化した値（欠損の項は、その回の中央値で補った値）
@@ -928,7 +1026,8 @@ class Recommender:
                                   strength=sp.strength, via=(label, key), seed_bib=sp.seed_bib, kind=sp.kind,
                                   facet_id=sp.facet_id, anchor_cherished=sp.anchor_cherished,
                                   theme_key=sp.theme_key, theme_label=sp.theme_label, theme_weight=sp.theme_weight,
-                                  theme_cherished=sp.theme_cherished, anchor_favorite=sp.anchor_favorite)
+                                  theme_cherished=sp.theme_cherished, anchor_favorite=sp.anchor_favorite,
+                                  via_value=sp.value)
                 if p.key in rejected_paths:
                     p.factor = s.rejected_path_penalty
                 cand.paths.append(p)
@@ -1736,7 +1835,7 @@ class Recommender:
                 trace["allocation"] = cov.summary([x for x, _ in chosen])
             lap("reason")
             self._progress(progress, 92, 96, "本棚に置く準備をしています")
-            saved = self._save(user_id, condition, chosen, shown=shown, batch_id=batch_id)
+            saved = self._save(user_id, condition, chosen, shown=shown, batch_id=batch_id, exclusions=ex)
             for r in saved:
                 r["cover"] = covers.get(r["isbn"])
             trace["chosen"] = [{k: v for k, v in r.items() if k != "book"} for r in saved]
@@ -1769,8 +1868,10 @@ class Recommender:
                 logger.warning("捨てた推薦の記録を残せませんでした: %s", e)
 
     def _save(self, user_id: str, condition: str, chosen: list[tuple[Candidate, dict]], *,
-              shown: bool = True, batch_id: str | None = None) -> list[dict]:
+              shown: bool = True, batch_id: str | None = None, exclusions: dict | None = None) -> list[dict]:
         saved = []
+        ex = exclusions or {}
+        owned = self.repo.owned_profiles(user_id) if chosen else []
         for rank, (c, r) in enumerate(chosen, start=1):
             out: ReasonOut = r["out"]
             self.repo.upsert_book(c.book)
@@ -1793,6 +1894,16 @@ class Recommender:
             note = favorite_note(fav, c.best.anchor_title) if fav else None
             if fav:   # 好きな順の意味づけも根拠につなぐ（理由のそばに出す一文の根拠。4.4.3）
                 meaning_ids = list(dict.fromkeys(meaning_ids + [fav["meaning_id"]]))
+            # 理由とは別の欄（4.4.6）: 探し方の説明と、本の位置づけ（入門・ステップアップ・続き）。どちらもサーバーが作る
+            mlabel = None
+            if c.best.meaning_id:
+                try:
+                    bm = self.repo.get_meaning(c.best.meaning_id)
+                    mlabel = bm.theme_label or bm.reason_text
+                except Exception:  # noqa: BLE001
+                    mlabel = None
+            snote = search_note(c.best, mlabel)
+            role = book_role(c, owned, ex.get("owned_series") or [], [t for t in ex.get("owned_titles") or [] if t])
             rec = self.repo.save_recommendation(RecommendationIn(
                 user_id=user_id, isbn=c.isbn, rank=rank, score=round(c.relevance, 4), reason_text=r["assembled"],
                 quoted_text=r["quoted"] if condition != "baseline" else None, anchor_isbn=c.best.anchor_isbn,
@@ -1802,13 +1913,16 @@ class Recommender:
                 batch_id=batch_id, relevance=round(c.relevance, 4), term_values=term_values,
                 mmr_score=c.mmr, quote_id=out.quote_id or None, evidence_id=r["evidence_id"],
                 theme_key=c.best.theme_key, favorite_note=note, favorite_rank=fav["rank"] if fav else None,
-                favorite_of=fav["of"] if fav else None))
+                favorite_of=fav["of"] if fav else None, search_note=snote,
+                role_type=role["type"] if role else None, role_note=role["text"] if role else None,
+                role_evidence_id=role.get("evidence_id") if role else None))
             basis = [n.split(":", 1)[1] for n in c.best.nodes[:-1] if n.startswith("Book:")]
             saved.append({"id": rec.id, "isbn": c.isbn, "title": c.book.title, "reason_text": rec.reason_text,
                           "quoted_text": rec.quoted_text, "anchor_isbn": c.best.anchor_isbn, "rank": rank,
                           "score": rec.score, "grounding": out.grounding_relation_ids, "book": c.book,
                           "link_type": out.link_type, "evidence_text": r["evidence_text"],
                           "description": c.description, "quote_id": out.quote_id or None,
-                          "theme_key": c.best.theme_key, "favorite_note": note,
+                          "theme_key": c.best.theme_key, "favorite_note": note, "search_note": snote,
+                          "role_type": role["type"] if role else None, "role_note": role["text"] if role else None,
                           "basis_isbns": list(dict.fromkeys([c.best.anchor_isbn] + basis))})
         return saved

@@ -34,6 +34,9 @@ class ClaudeClient:
     # 環境変数名は LLM_ を付けてこのアプリ専用にする（CLAUDE_* は他のツールが使うことがある）
     MODEL = os.environ.get("LLM_CLAUDE_MODEL", "claude-opus-5-5")
     EFFORT = os.environ.get("LLM_CLAUDE_EFFORT", "low")
+    # 思考が常に有効なモデルは温度を指定できない（照合の判定は既定の温度のまま。4.3）。指定できるモデルに変えたら
+    # LLM_CLAUDE_TEMPERATURE=1 にすると、chat に渡した温度を送る
+    supports_temperature = os.environ.get("LLM_CLAUDE_TEMPERATURE", "").strip() in ("1", "true", "True")
 
     _instance: "ClaudeClient | None" = None
 
@@ -68,7 +71,7 @@ class ClaudeClient:
 
     def chat(
         self, system_blocks: list[str], messages: list[dict], max_tokens: int = 1024,
-        json_schema: dict | None = None,
+        json_schema: dict | None = None, temperature: float | None = None,
     ) -> str:
         """システムプロンプト＋会話で呼ぶ（本棚対話用）。
 
@@ -84,6 +87,7 @@ class ClaudeClient:
         output_config: dict = {"effort": self.EFFORT}
         if json_schema:
             output_config["format"] = {"type": "json_schema", "schema": json_schema}
+        extra = {"temperature": temperature} if temperature is not None and self.supports_temperature else {}
 
         response = self._get_client().beta.messages.create(
             model=self.MODEL,
@@ -93,6 +97,7 @@ class ClaudeClient:
             output_config=output_config,
             betas=[FALLBACK_BETA],
             fallbacks="default",
+            **extra,
         )
         if response.stop_reason == "refusal":
             category = getattr(response.stop_details, "category", None) if response.stop_details else None

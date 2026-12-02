@@ -51,7 +51,7 @@ from typing import Callable
 from pydantic import BaseModel
 
 from .config import RecommendSettings, load_recommend_settings
-from .llm_json import LLMOutputError, call_json
+from .llm_json import LLMOutputError, call_json, usable_temperature
 from .models import BookIn, RecommendationIn, ViaNode, fallback_key
 
 logger = logging.getLogger(__name__)
@@ -1086,17 +1086,20 @@ class Recommender:
         emap = {f"E{i}": eid for i, (eid, _) in enumerate(c.desc_units, start=1)}
         content = ("# 持ち主の言葉\n" + "\n".join(f"[{k}] {t}" for k, (_, t) in zip(wmap, words))
                    + "\n\n# 本の内容紹介\n" + "\n".join(f"[{k}] {t}" for k, (_, t) in zip(emap, c.desc_units)))
+        temperature = usable_temperature(self.llm, 0.0)   # 指定できれば 0、できなければ既定（None で残す。4.3）
         try:
             out = call_json(self.llm, [FIT_RULES], [{"role": "user", "content": content}], FitOut,
-                            json_schema=FIT_SCHEMA, max_tokens=300, retries=1)
+                            json_schema=FIT_SCHEMA, max_tokens=300, retries=1, temperature=temperature)
             ok = out.relation.strip() == "あり" and out.utterance_id in wmap and out.evidence_id in emap
             j = {"meaning_id": meaning_id, "isbn": c.isbn, "relation": "あり" if ok else "なし",
                  "utterance_id": wmap.get(out.utterance_id) if ok else None,
                  "evidence_id": emap.get(out.evidence_id) if ok else None, "why": (out.why or "")[:200],
-                 "model": getattr(self.llm, "model", None) or type(self.llm).__name__}
+                 "model": getattr(self.llm, "MODEL", None) or getattr(self.llm, "model", None)
+                 or type(self.llm).__name__, "temperature": temperature}
         except LLMOutputError as e:
             j = {"meaning_id": meaning_id, "isbn": c.isbn, "relation": "なし", "utterance_id": None,
-                 "evidence_id": None, "why": f"判定できませんでした: {str(e)[:120]}", "model": None}
+                 "evidence_id": None, "why": f"判定できませんでした: {str(e)[:120]}", "model": None,
+                 "temperature": temperature}
         try:
             self.repo.save_fit_judgment(user_id, j, at=self.now())
         except Exception as e:  # noqa: BLE001

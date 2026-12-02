@@ -145,10 +145,12 @@ HIDDEN_CONDITIONS = ("baseline", "no_facets", "no_content_check")
 
 
 def _asked_isbns(session_id: str | None) -> set[str] | None:
-    """その対話で問いかけたまとまりの本（baseline の起点をそろえる。4.7）。対話がなければ None（限らない）。"""
+    """その対話で問いかけたきっかけ（Cue）の焦点に入った本（baseline の起点をそろえる。4.7）。対話がなければ None（限らない）。
+    読んだ本に限るのは recommender 側（baseline は読んだ本の書誌ノードだけを起点にする）。"""
     if not session_id:
         return None
-    return {i for c in _repo().cues(session_id) if c.status in ("asked", "closed", "answered") for i in c.isbns}
+    return {i for c in _repo().cues(session_id) if c.status in ("asked", "closed", "answered")
+            for i in (c.focal_isbns or c.isbns)}
 
 
 def _detail(isbn: str) -> dict:

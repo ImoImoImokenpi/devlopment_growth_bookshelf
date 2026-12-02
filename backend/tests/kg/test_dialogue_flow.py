@@ -21,7 +21,7 @@ class FirstQuestionTest(KgTestCase):
                          "『料理の本』『夜と霧』『料理の本2』と並んでいますね。この並びについて教えてください。")
         self.assertEqual(first_question("interest", [f"本{n}" for n in range(1, 6)]),
                          "『本1』から『本5』までの並びについて、教えてください。")
-        self.assertEqual(first_question("density", ["A", "B", "C", "D", "E"]), "『A』『B』『C』『D』などの本について、聞かせてください。")
+        self.assertEqual(first_question("density", ["A", "B", "C", "D", "E"]), "『A』『B』『C』など、5冊の本について、聞かせてください。")
         self.assertTrue(first_question("author", ["A", "B"], unread=["B"]).endswith(
             "まだ読んでいない『B』は、どんな期待から置きましたか？"))
         self.assertEqual(first_question("read_completed", ["A"], hopes=["旅に出たい"]),
@@ -38,6 +38,17 @@ class FirstQuestionTest(KgTestCase):
         self.assertIn("multiple_questions", check_text("なぜですか？いつですか？", **ok))
         self.assertIn("suggests_reason", check_text("好きだからですか？", **ok))
         self.assertIn("question_in_bridge", check_text("では次へ。どうですか？", **ok, allow_question=False))
+
+    def test_banned_words_exceptions(self):
+        """5.5: allowed_words を除いてから禁止語を調べる。深掘りでは直前の持ち主の発話の語は使ってよい。「多い」は禁止語でない。"""
+        ok = dict(allowed_titles=["本1"], banned=S.banned_words, max_chars=80, allowed_words=S.allowed_words)
+        self.assertEqual(check_text("色々なことがありましたか？", **ok), [])
+        self.assertEqual(check_text("どんな景色が浮かびますか？", **ok), [])   # 「景色」の「色」・「浮かび」は禁止語でない
+        self.assertTrue(check_text("色が近いですね。どうですか？", **ok)[0].startswith("banned_word:色"))
+        self.assertEqual(check_text("その作家のどんなところが好きですか？", **ok, user_text="同じ作家だから並べました"), [])
+        self.assertTrue(check_text("その作家のどんなところが好きですか？", **ok)[0].startswith("banned_word:作家"))
+        self.assertEqual(check_text("思い出が多いのですね。どんなことがありましたか？", **ok), [])
+        self.assertTrue(check_text("たくさん並べていますね。なぜですか？", **ok)[0].startswith("banned_word:たくさん並"))
 
 
 class DialogueFlowTest(KgTestCase):

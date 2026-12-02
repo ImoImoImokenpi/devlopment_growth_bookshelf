@@ -64,10 +64,11 @@ class DialogueSettings:
     density_ratio: float = 0.3           # 本の密度: 本棚全体に占める割合の下限（仮）
     max_cue_books: int = 5               # 1つのきっかけに出す本の上限
     max_turns_per_cue: int = 2           # 1つのきっかけで深掘りする往復の上限
-    phase1_time_limit_min: float | None = 25.0   # 第1段階の上限時間（分。仮）。None なら上限なし
+    phase1_time_limit_min: float | None = 20.0   # 第1段階の上限時間（分。対話の開始から、確認の時間を含む。仮）。None なら上限なし
     cherished_candidates: int = 3        # 第2段階で示す思い入れの本の候補の数
     banned_words: tuple[str, ...] = ("浮い", "変わり目", "ジャンル", "分野", "著者", "作家", "同じ作", "色", "デザイン",
-                                     "多い", "集め", "まとめ", "シリーズ", "分類")   # 問いに出さない言葉（5.5）
+                                     "集め", "まとめ", "シリーズ", "分類", "多く集め", "たくさん並")   # 問いに出さない言葉（5.5）
+    allowed_words: tuple[str, ...] = ("色々", "いろいろ", "景色", "特色")   # 禁止語の判定の前に除く語（5.5。予備実験で集める）
     bridge_max_chars: int = 40           # つなぎの一言の上限
     followup_max_chars: int = 80         # 深掘りの問いの上限
 
@@ -78,8 +79,9 @@ def load_dialogue_settings(path: str | os.PathLike | None = None) -> DialogueSet
         return DialogueSettings()
     data = json.loads(p.read_text(encoding="utf-8"))
     fields = DialogueSettings.__dataclass_fields__
-    if isinstance(data.get("banned_words"), list):
-        data["banned_words"] = tuple(data["banned_words"])
+    for key in ("banned_words", "allowed_words"):
+        if isinstance(data.get(key), list):
+            data[key] = tuple(data[key])
     return DialogueSettings(**{k: v for k, v in data.items() if k in fields})
 
 

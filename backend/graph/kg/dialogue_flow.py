@@ -72,6 +72,9 @@ TURN_RULES = """あなたは、本棚の持ち主の話を聞く聞き手です�
 - 『』で囲んでよい書名は「今聞いている本」だけ。ほかの本や、本棚の外の話題に移らない
 - 並びの理由を決めつけない。理由の候補や選択肢を示さない（「〜だからですか？」「〜ですか、それとも〜ですか？」と聞かない）
 - 本の分け方や並べ方を表す言葉を使わない。とくに次の言葉は使わない: {banned}
+  （ただし、持ち主が直前の答えで使った言葉は、そのまま受けて使ってよい）
+- 持ち主の答えが並べ方の説明だけ（「同じ作家だから」「色でそろえた」など）で、残りの往復が 1 以上なら、
+  move_on にせず、本そのものについての開いた問いを1つだけ聞く（例「その中で、特に印象に残っている本はありますか？」）
 - 1回の発言で問うのは1つだけ。答えを先回りしない
 - 読んでいない本（未読）については、内容の感想ではなく、どんな期待から置いたかを聞く
 - 持ち主が「特に意味はない」「理由はない」のように答えたら、それ以上聞かずに短くお礼を言い、move_on を true にする
@@ -117,8 +120,8 @@ def first_question(cue_type: str, titles: list[str], *, unread: list[str] | None
     if cue_type == "read_completed":
         before = f"読む前は「{'」「'.join(hopes[:2])}」とのことでしたが、" if hopes else ""
         return READ_COMPLETED_TEXT.format(title=_short(titles[0]), before=before)
-    if cue_type == "density":
-        text = f"{''.join(names[:4])}などの本について、聞かせてください。"
+    if cue_type == "density":   # 「〜から〜までの並び」は使わない（離れた本もまとめるため。5.5）
+        text = f"{''.join(names[:3])}など、{len(names)}冊の本について、聞かせてください。"
     elif len(names) > 4:
         text = f"{names[0]}から{names[-1]}までの並びについて、教えてください。"
     else:
@@ -129,15 +132,23 @@ def first_question(cue_type: str, titles: list[str], *, unread: list[str] | None
 
 
 def check_text(text: str, *, allowed_titles: list[str], banned: tuple[str, ...], max_chars: int,
-               allow_question: bool = True) -> list[str]:
-    """LLM の文の検証（5.5）。落ちた決まりの一覧（空なら通った）。"""
+               allow_question: bool = True, allowed_words: tuple[str, ...] = (),
+               user_text: str | None = None) -> list[str]:
+    """LLM の文の検証（5.5）。落ちた決まりの一覧（空なら通った）。
+    禁止語は、allowed_words（色々・景色 など）に一致する部分を除いてから調べる。user_text（深掘りのときの、直前の
+    持ち主の発話）に出てきた禁止語は使ってよい（本人の言葉を受けて聞くため。つなぎの一言では渡さない）。"""
     bad = []
     t = (text or "").strip()
     if not t:
         bad.append("empty")
     if len(t) > max_chars:
         bad.append("too_long")
-    hit = [w for w in banned if w in t]
+    scan = t
+    for w in sorted(allowed_words, key=len, reverse=True):
+        if w:
+            scan = scan.replace(w, "\x00")
+    said = user_text or ""
+    hit = [w for w in banned if w in scan and w not in said]
     if hit:
         bad.append("banned_word:" + ",".join(hit))
     for name in re.findall(r"『(.+?)』", t):
@@ -262,7 +273,7 @@ class DialogueFlow:
             if not out.bridge.strip():
                 return []
             return check_text(out.bridge, allowed_titles=[], banned=s.banned_words, max_chars=s.bridge_max_chars,
-                              allow_question=False)
+                              allow_question=False, allowed_words=s.allowed_words)
 
         out, fb = self._checked(call, check, "", user_id=user_id, session_id=session_id, cue=cue, what="bridge")
         return "" if out is None else out.bridge.strip()
@@ -278,8 +289,9 @@ class DialogueFlow:
             place = (f"{b['tier'] + 1}段目・{b['position'] + 1}番目" if b.get("tier") is not None else "")
             unread = "・未読" if b.get("read_status") == "unread" else ""
             lines.append(f"- B{i}『{_short(b.get('title'), 40)}』（{place}{unread}）")
-        history = [f"{'持ち主' if u['speaker'] == 'user' else '聞き手'}: {u['text']}"
-                   for u in self.repo.session_utterances(session_id) if u.get("cluster_id") == cue.id]
+        talk = [u for u in self.repo.session_utterances(session_id) if u.get("cluster_id") == cue.id]
+        history = [f"{'持ち主' if u['speaker'] == 'user' else '聞き手'}: {u['text']}" for u in talk]
+        last_user = next((u["text"] for u in reversed(talk) if u["speaker"] == "user"), None)
         rules = TURN_RULES.format(max_chars=s.followup_max_chars, banned="・".join(s.banned_words))
 
         def call(feedback):
@@ -291,7 +303,8 @@ class DialogueFlow:
 
         def check(out):
             return check_text(out.message, allowed_titles=titles, banned=s.banned_words,
-                              max_chars=s.followup_max_chars, allow_question=not (out.move_on or remaining <= 0))
+                              max_chars=s.followup_max_chars, allow_question=not (out.move_on or remaining <= 0),
+                              allowed_words=s.allowed_words, user_text=last_user)
 
         out, fb = self._checked(call, check, "", user_id=user_id, session_id=session_id, cue=cue, what="followup")
         if out is not None:

@@ -57,6 +57,30 @@ class FitJudgmentTest(RecommenderTestBase):
         self.assertEqual(self.llm.calls["fit"], [])
         self.assertTrue(all(j["reused"] for j in trace2["judgments"]))
 
+    def test_temperature_is_recorded(self):
+        """4.3: 温度は指定できる LLM なら 0 を送り、できない LLM なら送らずに null で残す。"""
+        self.matched()   # SchemaLLM は温度を指定できない（supports_temperature がない）
+        self.assertEqual({r["t"] for r in self.q("MATCH (x:FitJudgment) RETURN x.temperature AS t")}, {None})
+        self.q("MATCH (x:FitJudgment) DETACH DELETE x")
+        sent = []
+
+        class TempLLM(SchemaLLM):
+            supports_temperature = True
+
+            def chat(self, system_blocks, messages, max_tokens=1000, json_schema=None, temperature=None):
+                sent.append(temperature)
+                return super().chat(system_blocks, messages, max_tokens, json_schema)
+
+        self.llm = TempLLM(fit_by_word, good_reason)
+        r = self.rec(self.search, self.llm, settings=SETTINGS, describer=self.desc)
+        cands = r.generate_candidates(USER)
+        words = r.words({x["meaning_id"]: x for x in r.seed_rows(USER)})
+        r.describe(cands)
+        r.stage1(cands, words, "proposed")
+        r.match(USER, cands, words, "proposed", {})
+        self.assertTrue(sent and set(sent) == {0.0})
+        self.assertEqual({r["t"] for r in self.q("MATCH (x:FitJudgment) RETURN x.temperature AS t")}, {0.0})
+
     def test_ids_not_in_input_mean_no_relation(self):
         kept, _ = self.matched(fit=lambda c: {"relation": "あり", "utterance_id": "W9", "evidence_id": "E1", "why": "x"})
         self.assertEqual(kept, {})

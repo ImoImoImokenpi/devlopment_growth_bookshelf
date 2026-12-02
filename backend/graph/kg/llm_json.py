@@ -21,6 +21,12 @@ class LLMOutputError(RuntimeError):
     """出し直しても LLM の出力がスキーマに合わなかった。"""
 
 
+def usable_temperature(llm, wanted: float = 0.0) -> float | None:
+    """温度を指定できる LLM なら wanted、指定できない LLM（思考が常に有効なモデルなど）なら None（既定のまま）。
+    LLM クライアントの supports_temperature で決める（4.3。使った値は FitJudgment.temperature に残す）。"""
+    return wanted if getattr(llm, "supports_temperature", False) else None
+
+
 def _parse(raw: str) -> Any:
     try:
         return json.loads(raw)
@@ -33,13 +39,15 @@ def _parse(raw: str) -> Any:
 
 def call_json(llm, system_blocks: list[str], messages: list[dict], model: type[T], *,
               json_schema: dict, max_tokens: int = 1000, retries: int = 2,
-              check: Callable[[T], None] | None = None) -> T:
+              check: Callable[[T], None] | None = None, temperature: float | None = None) -> T:
     """JSON を出させて model（Pydantic）で検証する。check は内容の検証（不正なら ValueError を投げる）。
-    不正なら、何が違ったかを伝えて最大 retries 回出し直させる。"""
+    不正なら、何が違ったかを伝えて最大 retries 回出し直させる。
+    temperature は、渡したときだけ LLM に送る（指定できないモデルには usable_temperature で None にしておく）。"""
     msgs = list(messages)
     last_error = ""
+    extra = {} if temperature is None else {"temperature": temperature}
     for attempt in range(retries + 1):
-        raw = llm.chat(system_blocks, msgs, max_tokens=max_tokens, json_schema=json_schema)
+        raw = llm.chat(system_blocks, msgs, max_tokens=max_tokens, json_schema=json_schema, **extra)
         try:
             data = model.model_validate(_parse(raw))
             if check:

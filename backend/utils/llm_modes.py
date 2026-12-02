@@ -46,8 +46,10 @@ class MockClient:
         self._book_cursor = 0
 
     # ---- 本棚対話 ----
+    supports_temperature = True   # 決まった返事なので、温度 0 を指定したものとして記録する
+
     def chat(self, system_blocks: list[str], messages: list[dict], max_tokens: int = 1024,
-             json_schema: dict | None = None) -> str:
+             json_schema: dict | None = None, temperature: float | None = None) -> str:
         time.sleep(self.DELAY_SECONDS)
         props = (json_schema or {}).get("properties", {})
         if "pick" in props:

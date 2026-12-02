@@ -10,7 +10,7 @@
   "density_ratio": 0.3,
   "max_cue_books": 5,
   "max_turns_per_cue": 2,
-  "phase1_time_limit_min": 25,
+  "phase1_time_limit_min": 20,
   "cherished_candidates": 3,
   "banned_words": [
     "浮い",
@@ -22,11 +22,18 @@
     "同じ作",
     "色",
     "デザイン",
-    "多い",
     "集め",
     "まとめ",
     "シリーズ",
-    "分類"
+    "分類",
+    "多く集め",
+    "たくさん並"
+  ],
+  "allowed_words": [
+    "色々",
+    "いろいろ",
+    "景色",
+    "特色"
   ],
   "bridge_max_chars": 40,
   "followup_max_chars": 80

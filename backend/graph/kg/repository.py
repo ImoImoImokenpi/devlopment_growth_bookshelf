@@ -1941,16 +1941,17 @@ class KnowledgeGraphRepository:
 
     # ---------------------------------------------------------------- 照合の第2段（4.3）
     def save_fit_judgment(self, user_id: str, j: dict, *, at: datetime | None = None) -> None:
-        """j: {meaning_id, isbn, relation（あり / なし）, utterance_id, evidence_id, why, model}。"""
+        """j: {meaning_id, isbn, relation（あり / なし）, utterance_id, evidence_id, why, model, temperature}。
+        temperature は使った温度（指定できないモデルで既定のままなら None。4.3）。"""
         self._run(
             """
             MATCH (u:User {id: $uid})
             CREATE (x:FitJudgment {meaning_id: $j.meaning_id, isbn: $j.isbn, relation: $j.relation,
                                    utterance_id: $j.utterance_id, evidence_id: $j.evidence_id, why: $j.why,
-                                   model: $j.model, created_at: $at})
+                                   model: $j.model, temperature: $temperature, created_at: $at})
             CREATE (x)-[:FOR_USER]->(u)
             """,
-            {"uid": user_id, "j": j, "at": _utc(at)},
+            {"uid": user_id, "j": j, "temperature": j.get("temperature"), "at": _utc(at)},
         )
 
     def fit_judgments(self, user_id: str, pairs: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
@@ -1964,7 +1965,7 @@ class KnowledgeGraphRepository:
             WITH pr, x ORDER BY x.created_at DESC
             WITH pr, head(collect(x)) AS x
             RETURN pr[0] AS meaning_id, pr[1] AS isbn, x.relation AS relation, x.utterance_id AS utterance_id,
-                   x.evidence_id AS evidence_id, x.why AS why, x.model AS model
+                   x.evidence_id AS evidence_id, x.why AS why, x.model AS model, x.temperature AS temperature
             """,
             {"uid": user_id, "pairs": [list(p) for p in pairs]}, read=True,
         )

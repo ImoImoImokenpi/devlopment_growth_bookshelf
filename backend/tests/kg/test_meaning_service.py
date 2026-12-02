@@ -158,8 +158,9 @@ class ScenarioTest(ScenarioBase):
                                                         theme_kind="taste", reason_text="紀行"))
         themes_before = self.count("MATCH (t:Theme) RETURN count(t) AS c")
         self.svc.confirm(m.id, checks={B["旅をする木"]: True})
-        self.assertEqual(self.q("MATCH (:Meaning {id: $id})-[:ALIGNED_WITH]->(s:Subject) RETURN s.ndl_auth_id AS k",
-                                id=m.id), [{"k": "ndlsh-kikou"}])
+        self.assertEqual(self.q("MATCH (:Meaning {id: $id})-[a:ALIGNED_WITH]->(s:Subject) "
+                                "RETURN s.ndl_auth_id AS k, a.source AS src, a.score AS score", id=m.id),
+                         [{"k": "ndlsh-kikou", "src": "exact", "score": None}])   # 同じ文字なら exact（3.3）
         self.assertEqual(self.themes_of(m.id), [])
         self.assertEqual(self.count("MATCH (t:Theme) RETURN count(t) AS c"), themes_before)
         self.assertEqual(self.events("theme_integration")[-1]["result"], "subject_exact")

@@ -83,10 +83,11 @@ class FacetGenerator:
 
     @staticmethod
     def wanted(m) -> bool:
-        """観点を作る意味づけ: 肯定で、no_meaning・value でなく、読んだ本についてのもの（推薦の起点になりうるもの）。"""
+        """観点を作る意味づけ: 肯定で、no_meaning・value でなく、読んだ本を含むもの（推薦の起点になりうるもの。
+        basis が mixed でも、experience の本の部分が起点になる。4.0）。"""
         kind = m.kind.value if hasattr(m.kind, "value") else m.kind
         return m.polarity == 1 and kind in ("evocation", "group", "connection") \
-            and getattr(m, "basis", "experience") == "experience"
+            and (getattr(m, "basis", None) or "experience") != "expectation"
 
     def generate(self, meaning_id: str) -> list[dict]:
         """観点を作って意味づけにつなぐ（前の観点は無効にする）。つないだ観点を返す。"""

@@ -69,6 +69,16 @@ DATA_MIGRATIONS = [
     SET t:Cue, t.cue_type = coalesce(t.cue_type, CASE t.kind WHEN 'even' THEN 'interest' ELSE t.kind END),
         t.focal_isbns = coalesce(t.focal_isbns, t.isbns), t.reading_order = coalesce(t.reading_order, t.order)
     """,
+    # テーマの統合で件名につないだ関係のうち、source のないもの（以前の版）は類似度でつないだものとして扱う（3.3）
+    """
+    MATCH (:Meaning)-[a:ALIGNED_WITH]->(:Subject) WHERE a.source IS NULL
+    SET a.source = 'embedding'
+    """,
+    # 本ごとの basis（4.0）: 以前の版は意味づけ単位だったので、その値を本ごとに写す（本ごとの読了状態は分からないため）
+    """
+    MATCH (m:Meaning)-[ab:ABOUT_BOOK]->(:Book) WHERE ab.basis IS NULL
+    SET ab.basis = CASE coalesce(m.basis, 'experience') WHEN 'expectation' THEN 'expectation' ELSE 'experience' END
+    """,
 ]
 
 

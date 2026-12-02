@@ -122,15 +122,18 @@ _CREATE_MEANING = """
         confidence: $confidence, status: $status, valid_from: $valid_from, created_at: $at,
         quote_text: $quote_text, theme_label: $theme_label, theme_kind: $theme_kind, decided_at: $decided_at,
         phase: $phase, reason_type: $reason_type,
-        basis: CASE WHEN any(i IN $isbns WHERE EXISTS {
-                   MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL AND o.read_status = 'unread' })
-               THEN 'expectation' ELSE 'experience' END
+        basis: CASE size([i IN $isbns WHERE EXISTS {
+                   MATCH (u)-[o:OWNS]->(:Book {isbn: i}) WHERE o.removed_at IS NULL AND o.read_status = 'unread' }])
+               WHEN 0 THEN 'experience' WHEN size($isbns) THEN 'expectation' ELSE 'mixed' END
     })
     CREATE (m)-[:HELD_BY]->(u)
     WITH *
-    CALL (m) {
+    CALL (m, u) {
         UNWIND $isbns AS i MATCH (b:Book {isbn: i})
-        CREATE (m)-[:ABOUT_BOOK {status: $book_status, decided_at: $decided_at}]->(b)
+        CREATE (m)-[:ABOUT_BOOK {status: $book_status, decided_at: $decided_at,
+                                 basis: CASE WHEN EXISTS { MATCH (u)-[o:OWNS]->(b)
+                                                           WHERE o.removed_at IS NULL AND o.read_status = 'unread' }
+                                             THEN 'expectation' ELSE 'experience' END}]->(b)
     }
     CALL (m) {
         UNWIND $themes AS t
@@ -265,11 +268,12 @@ class KnowledgeGraphRepository:
         return rows[0]["n"] if rows else 0
 
     def expectation_meanings(self, user_id: str, isbn: str) -> list[dict]:
-        """その本についての、有効な期待の意味づけ（basis = expectation）: id・kind・text。読み終えたときの問いに使う。"""
+        """その本についての、有効な期待の意味づけ（その本の ABOUT_BOOK.basis = expectation）: id・kind・text。
+        読み終えたときの問いに使う。"""
         return self._run(
             """
             MATCH (:User {id: $uid})<-[:HELD_BY]-(m:Meaning)-[ab:ABOUT_BOOK]->(:Book {isbn: $isbn})
-            WHERE m.basis = 'expectation' AND m.invalid_at IS NULL AND m.status <> 'rejected'
+            WHERE coalesce(ab.basis, m.basis) = 'expectation' AND m.invalid_at IS NULL AND m.status <> 'rejected'
               AND coalesce(ab.status, 'proposed') <> 'rejected'
             RETURN m.id AS id, m.kind AS kind, coalesce(m.reason_text, m.theme_label) AS text
             ORDER BY m.created_at
@@ -803,11 +807,18 @@ class KnowledgeGraphRepository:
                  EXISTS {{ MATCH (:Utterance {{id: $uid, speaker: 'user'}})-[:SAID_IN]->(:Session)-[:HELD_BY]->(u) }}
                      AS utt_ok,
                  EXISTS {{ (m)-[:ABOUT_BOOK]->(:Book {{isbn: $isbn}}) }} AS already
-            CALL (m, open, owned, utt_ok, already) {{
+            CALL (m, u, open, owned, utt_ok, already) {{
                 WITH * WHERE open AND owned AND utt_ok AND NOT already
                 MATCH (b:Book {{isbn: $isbn}}), (x:Utterance {{id: $uid}})
-                CREATE (m)-[:ABOUT_BOOK {{status: 'confirmed', decided_at: $at}}]->(b)
+                CREATE (m)-[:ABOUT_BOOK {{status: 'confirmed', decided_at: $at,
+                    basis: CASE WHEN EXISTS {{ MATCH (u)-[o:OWNS]->(b)
+                                               WHERE o.removed_at IS NULL AND o.read_status = 'unread' }}
+                                THEN 'expectation' ELSE 'experience' END}}]->(b)
                 MERGE (m)-[:DERIVED_FROM]->(x)
+                WITH m
+                WITH m, COLLECT {{ MATCH (m)-[x:ABOUT_BOOK]->() RETURN coalesce(x.basis, 'experience') }} AS bs
+                SET m.basis = CASE WHEN all(v IN bs WHERE v = 'experience') THEN 'experience'
+                                   WHEN all(v IN bs WHERE v = 'expectation') THEN 'expectation' ELSE 'mixed' END
             }}
             RETURN open, owned, utt_ok, already, {_MEANING_FIELDS}
             """,
@@ -962,13 +973,17 @@ class KnowledgeGraphRepository:
 
     def attach_theme(self, meaning_id: str, mode: str, *, key: str, label: str | None = None,
                      kind: str | None = None, embedding: list[float] | None = None,
-                     model: str | None = None) -> MeaningOut:
+                     model: str | None = None, source: str = "embedding",
+                     score: float | None = None) -> MeaningOut:
         """テーマの統合判定の結果をつなぐ。mode:
-          subject  … 既存の Subject（key = ndl_auth_id）に ALIGNED_WITH（Theme は作らない）
+          subject  … 既存の Subject（key = ndl_auth_id）に ALIGNED_WITH（Theme は作らない）。
+                     source は exact（正規化して同じ文字）/ embedding（類似度。score つき）（3.3）
           existing … 同じ利用者の既存の Theme（key = id）に EXPRESSES
           new      … 新しい Theme（key = 新しい id、label・kind・embedding）を作って EXPRESSES"""
         if mode not in ("subject", "existing", "new"):
             raise ValueError(f"mode が不明: {mode}")
+        if source not in ("exact", "embedding"):
+            raise ValueError(f"source が不明: {source}")
         rows = self._run(
             f"""
             MATCH (m:Meaning {{id: $id}})-[:HELD_BY]->(u:User)
@@ -978,7 +993,7 @@ class KnowledgeGraphRepository:
             CALL (m, foreign) {{
                 WITH m WHERE $mode = 'subject'
                 MATCH (sj:Subject {{ndl_auth_id: $key}}) MERGE (m)-[a:ALIGNED_WITH]->(sj)
-                    ON CREATE SET a.source = 'embedding', a.confirmed = true
+                    ON CREATE SET a.source = $source, a.score = $score, a.confirmed = true
             }}
             CALL (m, foreign) {{
                 WITH m WHERE $mode = 'existing' AND NOT foreign
@@ -992,7 +1007,8 @@ class KnowledgeGraphRepository:
             }}
             RETURN foreign, {_MEANING_FIELDS}
             """,
-            {"id": meaning_id, "mode": mode, "key": key, "label": label, "kind": kind, "embedding": embedding},
+            {"id": meaning_id, "mode": mode, "key": key, "label": label, "kind": kind, "embedding": embedding,
+             "source": source, "score": score},
         )
         if not rows:
             raise NotFoundError(f"Meaning {meaning_id!r} がありません")
@@ -1276,9 +1292,12 @@ class KnowledgeGraphRepository:
             """
             MATCH (u:User {id: $uid})<-[:HELD_BY]-(m:Meaning {status: 'confirmed'})
             WHERE m.invalid_at IS NULL AND m.polarity = 1 AND m.kind IN ['evocation', 'group', 'connection']
-              AND coalesce(m.basis, 'experience') = 'experience'
-            MATCH (m)-[:ABOUT_BOOK {status: 'confirmed'}]->(b:Book)
-            WHERE EXISTS { MATCH (u)-[o:OWNS]->(b) WHERE o.removed_at IS NULL AND coalesce(o.read_status, 'read') = 'read' }
+            MATCH (m)-[ab:ABOUT_BOOK {status: 'confirmed'}]->(b:Book)
+            WHERE coalesce(ab.basis, m.basis, 'experience') = 'experience'   // 本ごとの basis（4.0。mixed は experience の本だけ）
+              AND EXISTS { MATCH (u)-[o:OWNS]->(b) WHERE o.removed_at IS NULL AND coalesce(o.read_status, 'read') = 'read' }
+              // connection は2冊とも experience のときだけ起点にする（4.1）
+              AND (m.kind <> 'connection' OR NOT EXISTS {
+                    MATCH (m)-[x:ABOUT_BOOK {status: 'confirmed'}]->() WHERE coalesce(x.basis, m.basis, 'experience') <> 'experience' })
             RETURN m.id AS meaning_id, m.kind AS kind, m.confidence AS confidence,
                    m.reason_text AS reason_text, m.theme_label AS theme_label,
                    head(COLLECT { MATCH (m)-[:DERIVED_FROM]->(x:Utterance)
@@ -1286,10 +1305,11 @@ class KnowledgeGraphRepository:
                    COLLECT { MATCH (m)-[:EXPRESSES]->(t:Theme) RETURN {id: t.id, label: t.label} } AS themes,
                    COLLECT { MATCH (m)-[:EXPRESSES]->(t:Theme)
                              MATCH (t)<-[:EXPRESSES]-(o:Meaning {status: 'confirmed'})-[:HELD_BY]->(u)
-                             WHERE o.invalid_at IS NULL AND o.polarity = 1 AND coalesce(o.basis, 'experience') = 'experience'
+                             WHERE o.invalid_at IS NULL AND o.polarity = 1 AND coalesce(o.basis, 'experience') <> 'expectation'
                              RETURN DISTINCT {id: o.id, kind: o.kind, theme_id: t.id, confidence: o.confidence,
-                                     books: COLLECT { MATCH (o)-[:ABOUT_BOOK {status: 'confirmed'}]->(ob:Book)
-                                                      WHERE EXISTS { MATCH (u)-[oo:OWNS]->(ob) WHERE oo.removed_at IS NULL }
+                                     books: COLLECT { MATCH (o)-[ob_ab:ABOUT_BOOK {status: 'confirmed'}]->(ob:Book)
+                                                      WHERE coalesce(ob_ab.basis, o.basis, 'experience') = 'experience'
+                                                        AND EXISTS { MATCH (u)-[oo:OWNS]->(ob) WHERE oo.removed_at IS NULL }
                                                       RETURN ob.isbn },
                                      last_said: head(COLLECT { MATCH (o)-[:DERIVED_FROM]->(y:Utterance)
                                                                RETURN y.created_at ORDER BY y.created_at DESC })}
@@ -1896,7 +1916,7 @@ class KnowledgeGraphRepository:
             """
             MATCH (m:Meaning {status: 'confirmed'})-[:HELD_BY]->(u:User)
             WHERE ($uid IS NULL OR u.id = $uid) AND m.invalid_at IS NULL AND m.polarity = 1
-              AND m.kind IN ['evocation', 'group', 'connection'] AND coalesce(m.basis, 'experience') = 'experience'
+              AND m.kind IN ['evocation', 'group', 'connection'] AND coalesce(m.basis, 'experience') <> 'expectation'
               AND NOT EXISTS { MATCH (m)-[:HAS_FACET]->(f:Facet) WHERE f.invalid_at IS NULL }
             RETURN m.id AS id ORDER BY m.created_at
             """,

@@ -58,6 +58,8 @@ logger = logging.getLogger(__name__)
 
 BIB_RELS = ("WRITTEN_BY", "HAS_SUBJECT", "CLASSIFIED_AS", "PART_OF_SERIES")
 SEM_RELS = ("HAS_FACET", "ALIGNED_WITH", "HAS_TERM", "MATCHES")   # システムが推し量った関係（confirmed = false）
+# テーマの統合で件名につないだ関係の source のうち、テーマ（subject:件名）として数えるもの（llm は使わない。4.4.2）
+THEME_SUBJECT_SOURCES = ("exact", "embedding")
 MEANING_REL = {"value": "VALUES", "evocation": "EVOKES", "group": "GROUPED_AS", "connection": "CONNECTED_BECAUSE"}
 PUSHY = ("きっと", "気に入", "間違いな", "必ず", "ぜひ", "絶対")
 LINK_TYPES = ("bibliographic", "content")
@@ -668,14 +670,16 @@ class Recommender:
             for m in r["theme_meanings"]:
                 by_theme.setdefault(m["theme_id"], {})[m["id"]] = m
         theme_info = {tid: self._theme_strength(list(ms.values()), cherished) for tid, ms in by_theme.items()}
-        # テーマの網羅（4.4.2）の重み: そのテーマを支える本の冊数（÷3・上限なし）。テーマの統合で件名につないだ
-        # 意味づけ（ALIGNED_WITH・source = embedding）は「subject:件名」を1つのテーマとして数える
+        # テーマの冊数 theme_books（4.4.1）: その theme_key に属する、確認済み・experience の意味づけの本を重複なく数えた冊数。
+        # 意味づけの強さ（min(1, 冊数 ÷ 3)＋ボーナス）とテーマの網羅の重み（4.4.2。冊数そのもの）は、どちらもこの冊数から出す。
+        # テーマの統合で件名につないだ意味づけ（ALIGNED_WITH の source が exact か embedding。llm は使わない）は
+        # 「subject:件名」を1つのテーマとして数える
         theme_books = {tid: {i for m in ms.values() for i in (m.get("books") or [])} for tid, ms in by_theme.items()}
         subject_books: dict[str, set[str]] = {}
         subject_label: dict[str, str] = {}
         for r in rows:
             for a in r.get("aligned") or []:
-                if a.get("source") == "embedding" and a.get("key"):
+                if a.get("source") in THEME_SUBJECT_SOURCES and a.get("key"):
                     subject_books.setdefault(a["key"], set()).add(r["isbn"])
                     subject_label[a["key"]] = a.get("label") or a["key"]
 
@@ -684,7 +688,8 @@ class Recommender:
                 books = theme_books.get(theme["id"], set())
                 return dict(theme_key=theme["id"], theme_label=theme.get("label"), theme_weight=float(len(books)),
                             theme_cherished=bool(books & cherished))
-            subs = sorted((a["key"] for a in r.get("aligned") or [] if a.get("source") == "embedding" and a.get("key")),
+            subs = sorted((a["key"] for a in r.get("aligned") or []
+                           if a.get("source") in THEME_SUBJECT_SOURCES and a.get("key")),
                           key=lambda k: (-len(subject_books[k]), k))
             if subs:
                 books = subject_books[subs[0]]
@@ -712,13 +717,14 @@ class Recommender:
                     prefix_nodes = [f"User:{user_id}"] + prefix_nodes
                     prefix_rels = [value["id"]] + prefix_rels
                     meaning_ids = [value["id"]] + meaning_ids
-            else:
-                books = meaning_books[r["meaning_id"]]
-                strength = min(1.0, len(books) / 3 + (self.settings.cherished_bonus if books & cherished else 0.0))
+            th = theme_of(r, best[1] if best and best[0][0] > 0 else None)
+            if not (best and best[0][0] > 0):
+                # Theme のない意味づけ: 件名のテーマか、その意味づけだけのテーマの冊数から（4.4.1。value はない）
+                strength = min(1.0, th["theme_weight"] / 3
+                               + (self.settings.cherished_bonus if th["theme_cherished"] else 0.0))
                 prefix_nodes, prefix_rels, meaning_ids = [f"Book:{r['isbn']}"], [r["meaning_id"]], [r["meaning_id"]]
             common = dict(anchor_isbn=r["isbn"], anchor_title=r["title"] or "", meaning_ids=meaning_ids,
-                          strength=strength, seed_bib=bib, anchor_cherished=r["isbn"] in cherished,
-                          **theme_of(r, best[1] if best and best[0][0] > 0 else None))
+                          strength=strength, seed_bib=bib, anchor_cherished=r["isbn"] in cherished, **th)
             for b in r["bib"]:
                 out.append(SeedPath(nodes=prefix_nodes + [f"{b['label']}:{b['key']}"],
                                     relations=prefix_rels + [bib_rel_id(b["rel"], r["isbn"], b["key"])],
@@ -1273,7 +1279,9 @@ class Recommender:
             out[mid] = {
                 "id": mid, "kind": _val(m.kind), "type": MEANING_REL.get(_val(m.kind), "MEANING"),
                 "reason": m.reason_text or m.theme_label, "theme_label": m.theme_label,
-                "basis": getattr(m, "basis", None) or "experience",
+                # 根拠にできるのは experience の本を持つ意味づけ（mixed も、その本の部分は experience。4.0）。
+                # 経路は experience の本からしか作らないので、ここでは mixed を experience として扱う
+                "basis": "expectation" if (getattr(m, "basis", None) or "experience") == "expectation" else "experience",
                 "confirmed": _val(m.status) == "confirmed" and m.invalid_at is None,
                 "utterances": [{"id": u["id"], "text": u["text"]} for u in self.repo.meaning_utterances(mid)]}
         return out

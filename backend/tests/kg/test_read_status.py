@@ -82,9 +82,26 @@ class ReadStatusTest(RecommenderTestBase):
     def test_read_book_with_unread_book_in_connection(self):
         rs.set_status(self.db, USER, self.rows(3), rs.UNREAD)
         m = self.confirmed(MeaningIn(kind="connection", utterance_ids=["UT3"], book_isbns=[isbn(2), isbn(3)]))
-        self.assertEqual(m.basis, "expectation")   # 対象の本のどれかが読んでない
+        self.assertEqual(m.basis, "mixed")   # 読んだ本と読んでない本が混ざっている（本ごとの basis。4.0）
         rs.set_status(self.db, USER, self.rows(3), rs.READ)
-        self.assertEqual(self.repo.recommend_meaning_seeds(USER), [])
+        self.assertEqual(self.repo.recommend_meaning_seeds(USER), [])   # connection は2冊とも experience のときだけ
+
+    def test_mixed_group_uses_only_experience_books(self):
+        """4.0: basis は本ごと。読んだ本と読んでない本が混ざった group は、読んだ本の部分だけを起点にする。"""
+        rs.set_status(self.db, USER, self.rows(3), rs.UNREAD)
+        m = self.confirmed(MeaningIn(kind="group", utterance_ids=["UT1"], book_isbns=[isbn(1), isbn(2), isbn(3)],
+                                     themes=[ThemeIn(id="TH1", label="転職")]))
+        self.assertEqual(m.basis, "mixed")
+        basis = {r["i"]: r["b"] for r in self.q(
+            "MATCH (:Meaning {id: $id})-[ab:ABOUT_BOOK]->(b:Book) RETURN b.isbn AS i, ab.basis AS b", id=m.id)}
+        self.assertEqual(basis, {isbn(1): "experience", isbn(2): "experience", isbn(3): "expectation"})
+        rows = self.repo.recommend_meaning_seeds(USER)
+        self.assertEqual(sorted(r["isbn"] for r in rows), [isbn(1), isbn(2)])
+        # テーマの冊数にも、読んでない本は数えない
+        self.assertEqual(sorted(rows[0]["theme_meanings"][0]["books"]), [isbn(1), isbn(2)])
+        # 期待の意味づけとしては、読んでない本の分だけが読み終えたときの問いに出る
+        self.assertEqual([x["id"] for x in self.repo.expectation_meanings(USER, isbn(3))], [m.id])
+        self.assertEqual(self.repo.expectation_meanings(USER, isbn(1)), [])
 
     def test_unread_books_are_not_a_seed_for_existing_experience(self):
         """経験の意味づけでも、本を読んでないに戻したら、その本を起点にしない。"""

@@ -378,6 +378,34 @@ class ThemeCoverageTest(RecommenderTestBase):
         keys = {p.theme_key for c in cands for p in c.paths if p.anchor_isbn == isbn(3)}
         self.assertEqual(keys, {f"subject:{WORK.ndl_auth_id}"})
 
+    def test_subject_theme_sources_and_books(self):
+        """B1・B5: 件名のテーマは source が exact か embedding のものだけ（llm は数えない）。強さと網羅の重みは、
+        どちらもそのテーマの冊数（theme_books）から出す。"""
+        ms = []
+        for n, src in ((1, "exact"), (3, "embedding")):
+            m = self.confirmed(MeaningIn(kind="evocation", utterance_ids=["UT2"], book_isbns=[isbn(n)],
+                                         theme_label="仕事", reason_text="仕事のこと"))
+            self.repo.attach_theme(m.id, "subject", key=WORK.ndl_auth_id, source=src)
+            ms.append(m)
+        m3 = self.confirmed(MeaningIn(kind="evocation", utterance_ids=["UT3"], book_isbns=[isbn(4)],
+                                      theme_label="職業", reason_text="職業のこと"))
+        self.repo.attach_inferred_links(m3.id, [{"id": WORK.ndl_auth_id, "label": "職業"}], [])   # source = llm
+        self.assertEqual({r["s"] for r in self.q("MATCH (:Meaning)-[a:ALIGNED_WITH]->(:Subject) RETURN a.source AS s")},
+                         {"exact", "embedding", "llm"})
+        search = FakeSearch({("Person", "作家A"): [nb(5, authors=[A])], ("Person", "作家B"): [nb(6, authors=[B])],
+                             ("Person", "作家C"): [nb(7, authors=[C])]})
+        cands = self.rec(search).generate_candidates(USER)
+        by_anchor = {p.anchor_isbn: p for c in cands for p in c.paths}
+        for n in (1, 3):   # exact と embedding は同じ件名のテーマ（2冊）
+            p = by_anchor[isbn(n)]
+            self.assertEqual((p.theme_key, p.theme_weight), (f"subject:{WORK.ndl_auth_id}", 2.0))
+            self.assertAlmostEqual(p.strength, 2 / 3)
+        p4 = by_anchor[isbn(4)]   # llm の件名はテーマに数えず、その意味づけだけのテーマ
+        self.assertEqual((p4.theme_key, p4.theme_weight), (f"meaning:{m3.id}", 1.0))
+        self.assertAlmostEqual(p4.strength, 1 / 3)
+        with self.assertRaises(ValueError):
+            self.repo.attach_theme(ms[0].id, "subject", key=WORK.ndl_auth_id, source="llm")
+
     def test_off_matches_mmr_and_records(self):
         self.evoc(1)
         search = FakeSearch({("Subject", "職業"): [nb(i, authors=[person(f"作家{i}", f"a{i}")], subjects=[WORK])

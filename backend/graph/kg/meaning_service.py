@@ -553,8 +553,11 @@ class MeaningService:
             result["best_theme"] = best_t[0]
         mode = {"subject_exact": "subject", "subject_embedding": "subject", "existing_theme": "existing"}.get(
             result["mode"], "new")
+        # 件名とのつなぎ方を source に残す: 同じ文字なら exact、類似度なら embedding（score つき）（3.3）
+        source = "exact" if result["mode"] == "subject_exact" else "embedding"
         self.repo.attach_theme(m.id, mode, key=result["target"], label=label, kind=m.theme_kind,
-                               embedding=result.get("embedding"), model=model)
+                               embedding=result.get("embedding"), model=model, source=source,
+                               score=round(result["similarity"], 4) if result["mode"] == "subject_embedding" else None)
         self._log("theme_integration", user_id=m.user_id, meaning_id=m.id, kind=m.kind, result=result["mode"],
                   similarity=result["similarity"], detail=f"{label} → {result['target']}")
         logger.info("テーマの統合: %s → %s（%s, 類似度 %s）", label, result["target"], result["mode"], result["similarity"])

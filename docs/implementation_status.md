@@ -1,6 +1,6 @@
 # 育つ本棚 実装状況
 
-2026-11-20 時点。仕様は `docs/育つ本棚_実装定義_2026-11-19.md`。
+2026-11-20 時点。仕様は `docs/育つ本棚_実装定義.md`。
 
 凡例: ✅ 動いている / 🟡 一部・制限あり / ⏸ コードはあるが画面から外している / ❌ まだない
 
@@ -77,7 +77,7 @@
 
 ### 2.5 本棚との対話（2段階。実験では1回だけ）
 
-仕様は `docs/育つ本棚_実装定義_2026-11-19.md` 第5部。進行は `graph/kg/dialogue_flow.py`、まとまりの決め方は `graph/kg/dialogue_plan.py`、API は `routers/dialogue.py`、画面は `DialoguePanel.js`。
+仕様は `docs/育つ本棚_実装定義.md` 第5部。進行は `graph/kg/dialogue_flow.py`、まとまりの決め方は `graph/kg/dialogue_plan.py`、API は `routers/dialogue.py`、画面は `DialoguePanel.js`。
 
 | 機能 | 状況 | メモ |
 |---|---|---|

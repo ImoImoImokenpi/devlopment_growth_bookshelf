@@ -1,4 +1,4 @@
-"""問いのきっかけの型ごとの集計（docs/育つ本棚_実装定義_2026-11-19.md 第5部 5.6）。
+"""問いのきっかけの型ごとの集計（docs/育つ本棚_実装定義.md 第5部 5.6）。
 
 型（outlier・transition・interest・density・design・genre・author・read_completed）ごとに:
   cues          きっかけの数

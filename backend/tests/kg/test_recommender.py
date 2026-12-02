@@ -1,4 +1,4 @@
-"""推薦（graph/kg/recommender.py。docs/育つ本棚_実装定義_2026-11-19.md 第4部）の段階A〜C。
+"""推薦（graph/kg/recommender.py。docs/育つ本棚_実装定義.md 第4部）の段階A〜C。
 NDL の検索・内容紹介・埋め込み・LLM は偽物を使う。"""
 import json
 from dataclasses import replace

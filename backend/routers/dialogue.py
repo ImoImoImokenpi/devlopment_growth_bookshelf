@@ -658,7 +658,7 @@ def _neo4j_guard(fn, *args, **kwargs):
 
 
 # ============================================================
-# エンドポイント（2段階の対話。graph/kg/dialogue_flow.py・docs/育つ本棚_実装定義_2026-11-19.md 第5部）
+# エンドポイント（2段階の対話。graph/kg/dialogue_flow.py・docs/育つ本棚_実装定義.md 第5部）
 #
 #   POST /dialogue/start                 まとまりを作り、最初のまとまりについて問う
 #   POST /dialogue/{id}/message          持ち主の答え。まとまりを閉じたら cluster_done（画面が意味づけを確かめる）

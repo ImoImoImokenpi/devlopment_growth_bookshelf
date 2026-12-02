@@ -1,5 +1,5 @@
 {
-  "_comment": "2段階の対話の設定（graph/kg/dialogue_flow.py・dialogue_plan.py。docs/育つ本棚_実装定義_2026-11-19.md 第5部 5.7）。（仮）の値は予備実験で決める",
+  "_comment": "2段階の対話の設定（graph/kg/dialogue_flow.py・dialogue_plan.py。docs/育つ本棚_実装定義.md 第5部 5.7）。（仮）の値は予備実験で決める",
   "explainable_threshold": 3,
   "color_delta_e": 20,
   "transition_min_run": 2,

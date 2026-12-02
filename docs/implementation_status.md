@@ -110,7 +110,8 @@
 | 候補から外す本 | ✅ | 本棚にある・あった本、「いらない」と答えた本、手持ちと同じ書名の本、続きの巻（下巻・中巻・2巻目以降で、同じシリーズのそれより前の巻を持っていない本。巻は NDL の巻、なければ書名から） |
 | 照合（本人の言葉 × 内容紹介） | ✅ | 意味の道だけで来た候補に、第1段（埋め込みの最大値）→ 第2段（LLM の「あり／なし」を ID つきで）。判定は FitJudgment に残して使い回す |
 | 内容紹介 | ✅ | openBD → Google Books（`graph/kg/description.py`）。BookDescription に残す |
-| 点数 | ✅ | 意味づけの強さ（テーマの冊数 ÷ 3）・書誌の近さ（共有ノードの idf の合計。NDL の総件数から）・内容の合い方を正規化して同じ重みで平均。内容紹介のない本の合い方は、その回の中央値で補う（imputed） |
+| 好きな順 | ✅ | 本人が「好きな順に並べた」と語ると arrangement（preference）として取り出し、確かめるときに向き（左／右の本ほど好き）を選んでもらって順位を残す。同じ段のほかの本も拡張の提案で示し、段全体を1つの順位にする。推薦では順位の高い本を起点にした経路の強さに足し（preference_bonus 0.2。1位で満額）、理由の見出しの下に「好きな順の○番目の『A』をもとに選びました」を出す（サーバーが順位から作る） |
+| 点数 | ✅ | 意味づけの強さ（テーマの冊数 ÷ 3。好きな順の上位の本を起点にした経路は加算）・書誌の近さ（共有ノードの idf の合計。NDL の総件数から）・内容の合い方を正規化して同じ重みで平均。内容紹介のない本の合い方は、その回の中央値で補う（imputed） |
 | 選び方 | ✅ | MMR（似かたは同じ NDC 0.5＋共有する件名 0.5）と制約（著者の重なり・同じ起点2冊まで・思い入れの起点1冊まで）で機械的に3冊。LLM には選ばせない |
 | テーマの網羅 | ✅ | 3冊の枠を上位のテーマに1冊ずつ配る（最も強いテーマから3冊とも出ないように）。テーマが3つ未満ならサント・ラグ式で配る。テーマは選んだ経路の意味づけから（Theme・件名に統合したテーマ（source が exact か embedding）・connection・それ以外は意味づけ1つ）、重みは支える本の冊数（読んだ本だけ。強さと同じ定義）。制約で選べなくなったテーマの枠は配り直す。baseline は使わない。`theme_coverage: false` で MMR だけに戻せる |
 | 理由 | ✅ | LLM は理由の文と引用の ID だけを書き、引用・内容紹介の文はサーバーが原文を差し込む。言葉の検証（売り込み・書名・人名）は LLM が書いた部分だけにかける（本人の引用の言葉では落とさない）。検証で落ちたら次の本に入れ替える（網羅のときは同じテーマの次の本、なければ配り直し）。80字はプロンプトで頼む目安で、超えても捨てない（空なら捨てる） |
@@ -175,6 +176,7 @@
 | 照合の第2段の温度 | 🟡 指定できる LLM なら 0 を送る口を作った。今の Claude（思考が常に有効）は指定できないので既定のままで、FitJudgment.temperature は null |
 | 2026-12-02 の移行 | ❌ 本番の知識グラフ（`bookshelf`）に `scripts/kg_migrate.py --database bookshelf` をまだ流していない（テーマの統合の件名の source・本ごとの basis を写す） |
 | 対話の設定の仮の値 | 🟡 explainable_threshold・color_delta_e・本の密度のしきい値・20分・allowed_words（禁止語の例外）は予備実験で決める |
+| 好きな順の重み | 🟡 preference_bonus（0.2）は仮の値。好きな順の一文が納得感に与える影響は、一文の有無で分けて見る（`Recommendation.favorite_note`） |
 | 拡張の提案のしきい値 | 🟡 点数に「ラベルと本の文の類似度」を足したので、extension_threshold は予備実験で測り直す |
 | 推薦の仮の値 | 🟡 stage1_floor・stage1_keep・mmr_lambda・flat_range・idf_corpus_size と、同時に動かす数（parallel_search 3・parallel_llm 4）は予備実験で決める |
 | 表紙の色 | 🟡 2026-11-20 に計算済み（57冊のうち56冊。1冊は書影がない）。本を加えたら `scripts/compute_cover_lab.py --apply` をもう一度 |
@@ -186,7 +188,7 @@
 
 ## 4. テストとスクリプト
 
-テスト: `backend/tests/`（unittest。238件）。`cd backend && ./venv/Scripts/python.exe -m unittest discover -s tests -t .`。
+テスト: `backend/tests/`（unittest。242件）。`cd backend && ./venv/Scripts/python.exe -m unittest discover -s tests -t .`。
 知識グラフのテストは Neo4j の `bookshelftest` を使い、LLM と外部 API は偽物。
 
 | スクリプト（`backend/scripts/`） | 用途 |

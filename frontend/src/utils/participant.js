@@ -44,6 +44,18 @@ export function switchShelf(scopeId) {
   window.location.reload();
 }
 
+// 利用者を切り替える（研究者が実験の前に、被験者の本棚を開くため。画面は見出しの本棚メニューの「利用者」）。
+// 本棚と同じく、状態を全部取り直すため画面を読み込み直す。開く本棚は、その利用者が前に開いていた本棚。
+export function switchParticipant(participantId) {
+  try {
+    localStorage.setItem(STORAGE_KEY, participantId);
+  } catch {
+    // 覚えておけないと切り替えられない（読み込み直すと元の利用者に戻る）
+    throw new Error("このブラウザでは利用者を覚えておけないため、切り替えられません");
+  }
+  window.location.reload();
+}
+
 export function getParticipantId() {
   try {
     return localStorage.getItem(STORAGE_KEY) || DEFAULT_PARTICIPANT_ID;

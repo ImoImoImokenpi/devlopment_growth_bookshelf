@@ -52,14 +52,16 @@ const DROPPED = {
 };
 
 // 研究者用の API は合言葉（ヘッダ X-Research-Key。backend/researcher.py）が要る。
-// 最初に一度だけ入力してもらい、このブラウザに覚えておく。違っていたら（403）入力し直してもらう
+// 最初に一度だけ入力してもらい、このタブの間だけ覚えておく（sessionStorage）。違っていたら（403）入力し直してもらう。
+// ブラウザに残すと、同じブラウザを使う参加者が研究者用ページやほかの人の本棚を開けてしまうので、localStorage には置かない
 const KEY_STORE = "researchKey";
+try { localStorage.removeItem(KEY_STORE); } catch { /* 前の版が localStorage に残した合言葉を消す */ }
 function researchKey(ask) {
   let k = null;
-  try { k = localStorage.getItem(KEY_STORE); } catch { /* 覚えられなくても、その場で入力してもらう */ }
+  try { k = sessionStorage.getItem(KEY_STORE); } catch { /* 覚えられなくても、その場で入力してもらう */ }
   if (!k || ask) {
     k = window.prompt("研究者用の合言葉を入力してください") || "";
-    try { localStorage.setItem(KEY_STORE, k); } catch { /* 同上 */ }
+    try { sessionStorage.setItem(KEY_STORE, k); } catch { /* 同上 */ }
   }
   return k;
 }

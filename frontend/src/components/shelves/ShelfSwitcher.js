@@ -5,14 +5,35 @@
 //   - 「試し用」の本棚は名前の横に印を出す。試し用の本棚での対話は評価の書き出しから外す
 //   - 「本棚の管理」で名前の変更・試し用の切り替え・削除ができる（削除できるのは本が1冊もない本棚だけ。
 //     最初の本棚は中身を残して一覧から外す。本棚が1つだけのときは消せない）
+//   - 「利用者」で、ほかの利用者（被験者）の本棚へ切り替える・利用者を加える。研究者の合言葉
+//     （RESEARCH_KEY）を毎回入れたときだけ使える（被験者が触ってもほかの人の本棚は開けない）
+//
+// 切り替えると画面を読み込み直すので、その前に保存待ちの並びを保存する。
 import { useState } from "react";
 import { useShelves } from "../../context/ShelvesContext";
+import { useShelfWorkspace } from "../../context/ShelfWorkspaceContext";
+import { getParticipantId, switchParticipant } from "../../utils/participant";
+
+const API = "http://localhost:8000";
+
+// 画面を読み込み直す前に、保存待ちの並びを保存する（10秒待ってまとめて保存しているため）
+function useSaveThen() {
+  const { flushLayoutSync } = useShelfWorkspace();
+  return async (go) => {
+    try { await flushLayoutSync(); } catch (err) { console.error("並びを保存できませんでした", err); }
+    go();
+  };
+}
 
 export default function ShelfSwitcher() {
-  const { shelves, activeShelf, activeScopeId, createShelf, openShelf } = useShelves();
+  const { shelves, activeShelf, activeScopeId, createShelf, openShelf: openNow } = useShelves();
+  const saveThen = useSaveThen();
+  const openShelf = (scopeId) => saveThen(() => openNow(scopeId));
+  const participantId = getParticipantId();
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [managing, setManaging] = useState(false);
+  const [switchingUser, setSwitchingUser] = useState(false);
   const [draft, setDraft] = useState("");
   const [draftTrial, setDraftTrial] = useState(false);
   const [error, setError] = useState(null);
@@ -40,6 +61,7 @@ export default function ShelfSwitcher() {
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <rect x="3" y="3" width="18" height="18" rx="2" /><line x1="3" y1="9" x2="21" y2="9" /><line x1="3" y1="15" x2="21" y2="15" />
         </svg>
+        <span style={s.userTag} title="今の利用者">{participantId}</span>
         <span style={s.currentName}>{activeShelf?.name || "本棚"}</span>
         {activeShelf?.is_trial && <span style={s.trialTag} title="試し用の本棚。ここでの対話は評価の記録から外します">試し用</span>}
         <span style={s.caret}>▾</span>
@@ -92,17 +114,26 @@ export default function ShelfSwitcher() {
             <button style={s.action} onClick={() => setCreating(true)}>＋ 新しい本棚</button>
           )}
           <button style={s.action} onClick={() => { close(); setManaging(true); }}>本棚の管理…</button>
+
+          <div style={s.divider} />
+          <div style={s.sectionTitle}>利用者</div>
+          <button style={s.action} onClick={() => { close(); setSwitchingUser(true); }} title="研究者用（合言葉が要ります）">
+            {participantId} ・ 利用者を切り替える…
+          </button>
         </div>
       )}
 
       {managing && <ShelfManager onClose={() => setManaging(false)} />}
+      {switchingUser && <ParticipantSwitcher onClose={() => setSwitchingUser(false)} />}
     </div>
   );
 }
 
 // 本棚の管理（名前の変更・削除・開く）
 function ShelfManager({ onClose }) {
-  const { shelves, activeScopeId, renameShelf, setShelfTrial, deleteShelf, openShelf } = useShelves();
+  const { shelves, activeScopeId, renameShelf, setShelfTrial, deleteShelf, openShelf: openNow } = useShelves();
+  const saveThen = useSaveThen();
+  const openShelf = (scopeId) => saveThen(() => openNow(scopeId));
   const [editingId, setEditingId] = useState(null);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState(null);
@@ -223,7 +254,125 @@ function ShelfManager({ onClose }) {
   );
 }
 
+// 利用者の切り替え（研究者用）。合言葉はこのブラウザに覚えない（被験者が続けて切り替えられないように）。
+async function researchCall(key, path, init = {}) {
+  const res = await fetch(`${API}${path}`, {
+    ...init,
+    // ヘッダには ISO-8859-1 の文字しか入らないので、日本語の合言葉も通るように URL エンコードして送る
+    headers: { "Content-Type": "application/json", "X-Research-Key": encodeURIComponent(key) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : `うまくいきませんでした (${res.status})`);
+  return data;
+}
+
+function ParticipantSwitcher({ onClose }) {
+  const saveThen = useSaveThen();
+  const current = getParticipantId();
+  const [key, setKey] = useState("");
+  const [people, setPeople] = useState(null);   // 合言葉が通るまでは null
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const run = async (fn) => {
+    setBusy(true);
+    setError(null);
+    try { await fn(); } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  const unlock = (e) => {
+    e.preventDefault();
+    if (!key || busy) return;
+    run(async () => setPeople((await researchCall(key, "/research/participants")).participants || []));
+  };
+
+  const go = (pid) => {
+    if (pid === current) return onClose();
+    saveThen(() => {
+      try { switchParticipant(pid); } catch (err) { setError(err.message); }
+    });
+  };
+
+  const add = (e) => {
+    e.preventDefault();
+    if (!draft.trim() || busy) return;
+    run(async () => {
+      const p = await researchCall(key, "/research/participants", {
+        method: "POST", body: JSON.stringify({ participant_id: draft }),
+      });
+      go(p.participant_id);   // 加えた利用者の本棚をそのまま開く
+    });
+  };
+
+  return (
+    <div style={s.overlay} onClick={onClose}>
+      <div style={s.modal} onClick={e => e.stopPropagation()} role="dialog" aria-label="利用者の切り替え">
+        <div style={s.modalHead}>
+          <div style={s.modalTitle}>利用者の切り替え（研究者用）</div>
+          <button style={s.closeBtn} onClick={onClose} aria-label="閉じる">×</button>
+        </div>
+        <p style={s.note}>
+          今の利用者は <b>{current}</b> です。利用者ごとに、本棚・意味づけ・対話・おすすめが分かれています。
+          切り替えると、その利用者が前に開いていた本棚を開きます。
+        </p>
+
+        {people === null ? (
+          <form onSubmit={unlock} style={s.rowForm}>
+            <input
+              autoFocus type="password" value={key} onChange={e => setKey(e.target.value)}
+              placeholder="研究者用の合言葉" style={s.input} autoComplete="off"
+            />
+            <button type="submit" style={{ ...s.primaryBtn, ...(!key || busy ? s.btnOff : {}) }} disabled={!key || busy}>
+              {busy ? "確かめています…" : "確かめる"}
+            </button>
+          </form>
+        ) : (
+          <>
+            <div style={s.list}>
+              {people.map(p => {
+                const active = p.participant_id === current;
+                return (
+                  <div key={p.participant_id} style={{ ...s.row, ...(active ? s.rowActive : {}) }}>
+                    <div style={s.rowMain}>
+                      <div style={s.rowName}>
+                        {p.participant_id}
+                        {active && <span style={s.tag}>今の利用者</span>}
+                      </div>
+                      <div style={s.rowMeta}>
+                        本棚 {p.shelves.length || 1}つ ・ {p.book_count}冊
+                        {p.shelves.length > 0 && ` ・ ${p.shelves.map(sh => sh.name + (sh.is_trial ? "（試し用）" : "")).join("、")}`}
+                      </div>
+                    </div>
+                    <div style={s.rowActions}>
+                      {!active && <button style={s.smallBtn} onClick={() => go(p.participant_id)}>開く</button>}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <form onSubmit={add} style={{ ...s.rowForm, marginTop: 14 }}>
+              <input
+                value={draft} onChange={e => setDraft(e.target.value)} maxLength={32}
+                placeholder="新しい利用者のID（例: P05）" style={s.input}
+              />
+              <button type="submit" style={{ ...s.primaryBtn, ...(!draft.trim() || busy ? s.btnOff : {}) }} disabled={!draft.trim() || busy}>
+                加えて開く
+              </button>
+            </form>
+          </>
+        )}
+        {error && <div style={s.error}>{error}</div>}
+      </div>
+    </div>
+  );
+}
+
 const s = {
+  userTag: {
+    flexShrink: 0, padding: "1px 8px", borderRadius: 999, background: "#f5efdd", color: "#8a7030",
+    fontSize: 11, fontWeight: 700, whiteSpace: "nowrap",
+  },
   trialTag: {
     flexShrink: 0, padding: "1px 8px", borderRadius: 999, background: "#e8f0fb", color: "#3b6fb6",
     fontSize: 11, fontWeight: 700, whiteSpace: "nowrap",

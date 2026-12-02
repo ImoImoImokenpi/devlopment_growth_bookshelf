@@ -1,8 +1,15 @@
 // 「使い方」の案内。育つ本棚の見出しの「？ 使い方」で開く。初めて開いたときは自動で1回出す。
 // 覚えることを少なくするため、できることを「入れる・並べる・話す・見る」の4つにまとめ、短い言葉で1画面に収める。
 import { useEffect, useState } from "react";
+import { getParticipantId } from "../utils/participant";
 
-const SEEN_KEY = "growth_bookshelf_help_seen_v1";
+// 利用者ごとに覚える（同じブラウザで利用者を切り替えても、新しい被験者には初回に案内が出る）。
+// P00 はこれまでのキーのまま（もう見た案内をまた出さない）
+const SEEN_KEY_BASE = "growth_bookshelf_help_seen_v1";
+const seenKey = () => {
+  const pid = getParticipantId();
+  return pid === "P00" ? SEEN_KEY_BASE : `${SEEN_KEY_BASE}.${pid}`;
+};
 
 const SECTIONS = [
   {
@@ -46,12 +53,12 @@ export function useFirstVisitHelp() {
   const [open, setOpen] = useState(false);
   useEffect(() => {
     try {
-      if (!localStorage.getItem(SEEN_KEY)) setOpen(true);
+      if (!localStorage.getItem(seenKey())) setOpen(true);
     } catch { /* 保存できない環境では自動では出さない */ }
   }, []);
   const close = () => {
     setOpen(false);
-    try { localStorage.setItem(SEEN_KEY, "1"); } catch { /* 保存できなくても閉じる */ }
+    try { localStorage.setItem(seenKey(), "1"); } catch { /* 保存できなくても閉じる */ }
   };
   return [open, () => setOpen(true), close];
 }

@@ -277,12 +277,13 @@ export default function DialoguePanel({ onClose }) {
   };
 
   // 思い入れ: 本を選ぶ／外す、本ごとに書く
-  const togglePick = (isbn) => setPicked(p => {
-    const next = { ...p };
+  // 本棚の強調（ShelfWorkspace の state）は、setPicked の更新関数の中では変えない（描画中に別の部品を更新する警告になる）
+  const togglePick = (isbn) => {
+    const next = { ...picked };
     if (isbn in next) delete next[isbn]; else next[isbn] = "";
+    setPicked(next);
     setHighlightIsbns(Object.keys(next));
-    return next;
-  });
+  };
   const pickedIsbns = Object.keys(picked);
   const canFinish = pickedIsbns.length > 0 && pickedIsbns.every(i => picked[i].trim());
   const submitCherish = (none) => {

@@ -896,19 +896,21 @@ class KnowledgeGraphRepository:
                          {"sid": session_id}, read=True)
         return rows[0]["uid"] if rows else None
 
-    def shelf_books(self, user_id: str) -> list[dict]:
+    def shelf_books(self, user_id: str, *, include_dormant: bool = False) -> list[dict]:
         """所持中の本と今の段・位置（並んでいなければ空）: isbn・title・tier・position・read_status。
         推薦で入ってまだ読んでいない本（眠っている本）は含めない。読み終えるまでは、対話・意味づけの
-        材料にしない（docs/system_definition.md 第4部 改訂版 4.5）。"""
+        材料にしない（docs/system_definition.md 第4部 改訂版 4.5）。
+        include_dormant: 眠っている本も含める。持ち主が「本棚で選んで話す」で自分で選んだときだけ使う（2026-12-03）。"""
         return self._run(
             """
-            MATCH (u:User {id: $uid})-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL AND NOT (o.acquired_via = 'recommendation' AND coalesce(o.read_status, 'read') = 'unread')
+            MATCH (u:User {id: $uid})-[o:OWNS]->(b:Book) WHERE o.removed_at IS NULL
+              AND ($dormant OR NOT (o.acquired_via = 'recommendation' AND coalesce(o.read_status, 'read') = 'unread'))
             OPTIONAL MATCH (b)-[p:PLACED_IN]->(:Shelf)<-[:HAS_SHELF]-(u) WHERE p.valid_to IS NULL
             RETURN DISTINCT b.isbn AS isbn, b.title AS title, p.tier AS tier, p.position AS position,
                    coalesce(o.read_status, 'read') AS read_status
             ORDER BY tier, position, isbn
             """,
-            {"uid": user_id}, read=True,
+            {"uid": user_id, "dormant": include_dormant}, read=True,
         )
 
     def shelf_adjacency(self, user_id: str) -> list[list[str]]:

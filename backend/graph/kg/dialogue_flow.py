@@ -241,7 +241,8 @@ class DialogueFlow:
 
     def _books(self, user_id: str) -> dict[str, dict]:
         """対話の材料にする本（眠っている本は含まない。repository.shelf_books）。"""
-        return {b["isbn"]: b for b in self.repo.shelf_books(user_id)}
+        # 書名・未読の参照用。選んで話すきっかけには眠っている本（推薦で入った未読の本）も入りうるので含める
+        return {b["isbn"]: b for b in self.repo.shelf_books(user_id, include_dormant=True)}
 
     def _progress(self, session_id: str) -> dict:
         """画面に出す進み具合: 聞いた（または聞いている）きっかけの数と、きっかけの数（飛ばしたものを除く）。
@@ -468,7 +469,9 @@ class DialogueFlow:
             raise DialogueFlowError("今は本を選んで話す時間ではありません")
         if self._current(session_id) is not None:
             raise DialogueFlowError("まだ話している本があります")
-        books = {b["isbn"]: b for b in self.repo.shelf_books(sess.user_id) if b["tier"] is not None}
+        # 持ち主が自分で選んだ本なら、推薦で入ってまだ読んでいない本でも話せる（2026-12-03）
+        books = {b["isbn"]: b for b in self.repo.shelf_books(sess.user_id, include_dormant=True)
+                 if b["tier"] is not None}
         picked = list(dict.fromkeys(i for i in isbns or [] if i))
         if not picked:
             raise DialogueFlowError("本棚で本を選んでください")

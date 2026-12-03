@@ -236,7 +236,7 @@ class MeaningService:
             logger.warning("意味づけの操作のログを残せませんでした（%s）: %s", action, e)
 
     def _titles(self, user_id: str) -> dict[str, str]:
-        return {b["isbn"]: b["title"] for b in self.repo.shelf_books(user_id)}
+        return {b["isbn"]: b["title"] for b in self.repo.shelf_books(user_id, include_dormant=True)}
 
     @staticmethod
     def label_of(m: MeaningOut) -> str:
@@ -293,7 +293,8 @@ class MeaningService:
         if not user_id:
             raise ValueError(f"対話 {session_id!r} がありません")
         utts = self.repo.session_utterances(session_id)
-        books = [b for b in self.repo.shelf_books(user_id) if b["tier"] is not None]
+        # まとまりを指定したときは、そのまとまりの本だけに絞るので、眠っている本も含めてよい（選んで話す本。2026-12-03）
+        books = [b for b in self.repo.shelf_books(user_id, include_dormant=bool(cluster_id)) if b["tier"] is not None]
         phase = None
         if cluster_id:
             cluster = next((c for c in self.repo.cues(session_id) if c.id == cluster_id), None)

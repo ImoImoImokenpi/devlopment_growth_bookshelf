@@ -194,6 +194,22 @@ class DialogueFlowTest(KgTestCase):
         q = self.flow.select("S1", [isbn(1), isbn(2)])
         self.assertEqual(q["message"], "選んだ『本1』『本2』は、どんなまとまりですか？")
 
+    def test_select_dormant_book(self):
+        """推薦で入ってまだ読んでいない本（眠っている本）も、持ち主が本棚で選べば話せる（2026-12-03）。
+        システムのきっかけ・思い入れの候補には今までどおり入れない。"""
+        self.repo.set_ownership_states(USER, [{"isbn": isbn(3), "read_status": "unread", "read_status_at": at(9),
+                                               "acquired_via": "recommendation"}])
+        self.assertNotIn(isbn(3), {b["isbn"] for b in self.repo.shelf_books(USER)})
+        self.flow.s = replace(S, system_cues=False)
+        self.flow.start(USER, "S1")
+        q = self.flow.select("S1", [isbn(3), isbn(1)])
+        self.assertEqual((q["type"], q["focus_isbns"]), ("question", [isbn(1), isbn(3)]))
+        self.assertIn("『本3』", q["message"])
+        self.say(NEXT)
+        self.assertTrue(self.flow.reply("S1", "気になって置いた本です")["cluster_done"])
+        cands, others = self.flow._cherish_candidates(USER)
+        self.assertNotIn(isbn(3), {b["isbn"] for b in cands + others})
+
     def test_reselect(self):
         """選んだ本について話している途中で「選び直す」と、そのきっかけを飛ばして選べる状態に戻る。"""
         self.flow.s = replace(S, system_cues=False)

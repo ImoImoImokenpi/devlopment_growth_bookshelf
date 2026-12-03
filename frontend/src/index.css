@@ -3,10 +3,12 @@ html {
   scrollbar-gutter: stable;
 }
 
+/* 地の色と文字の色は Claude のサイトに近い温かいグレーにそろえる（2026-12-02） */
 body {
   margin: 0;
-  background: #fdfcf8;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
+  background: #faf9f5;
+  color: #1f1e1d;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Hiragino Sans', 'Yu Gothic UI', 'Roboto', 'Oxygen',
     'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
     sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -18,3 +20,37 @@ code {
     monospace;
 }
 
+::selection { background: rgba(217, 119, 87, 0.22); }
+
+/* 細いスクロールバー */
+* { scrollbar-width: thin; scrollbar-color: #d4d1c7 transparent; }
+
+/* ボタン: 乗せたとき・押したときに少し暗くする（どのボタンでも同じ反応） */
+button { transition: background-color 0.15s, border-color 0.15s, box-shadow 0.15s, filter 0.15s; }
+button:not(:disabled):hover { filter: brightness(0.96); }
+button:not(:disabled):active { filter: brightness(0.9); }
+button:disabled { cursor: not-allowed; }
+
+/* キーボードで動かしたときだけ、粘土色の枠を出す */
+:focus { outline: none; }
+:focus-visible { outline: 2px solid #d97757; outline-offset: 2px; }
+input:not([type=checkbox]):not([type=radio]):not([type=range]):focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: none;
+  border-color: #d97757 !important;
+  box-shadow: 0 0 0 3px rgba(217, 119, 87, 0.16);
+}
+input:not([type=checkbox]):not([type=radio]):not([type=range]):focus,
+textarea:focus,
+select:focus { border-color: #c9c5ba; }
+
+/* 対話の入力欄: 箱の中の入力は枠を出さず、箱の線を濃くする */
+[data-bare]:focus, [data-bare]:focus-visible { border-color: transparent !important; box-shadow: none !important; }
+.dlg-composer:focus-within { border-color: #c9c5ba !important; box-shadow: 0 1px 2px rgba(0,0,0,0.04), 0 6px 20px rgba(0,0,0,0.07) !important; }
+
+/* キー操作の案内（kbd） */
+kbd {
+  font-family: inherit; font-size: 10.5px; padding: 1px 5px; border-radius: 4px;
+  border: 1px solid #dedbd1; border-bottom-width: 2px; background: #fff; color: #5e5d59;
+}

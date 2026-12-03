@@ -21,7 +21,7 @@ const Layout = ({ children, fill = false }) => {
 const pageStyle = {
   position: "relative",
   minHeight: "100vh",
-  background: "#fdfcf8",
+  background: "#faf9f5",
 };
 
 const fillStyle = {

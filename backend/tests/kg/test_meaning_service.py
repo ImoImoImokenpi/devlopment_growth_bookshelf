@@ -242,6 +242,92 @@ class ScenarioTest(ScenarioBase):
         self.assertEqual(self.events("theme_integration")[-1]["result"], "subject_exact")
 
 
+class RegroupTest(ScenarioBase):
+    """確かめたあとの分け直し（3.3）: 本を足す・もっと細かく分ける（入れ子）。"""
+
+    def _confirm_m1(self):
+        x = self.extract()
+        mid = x["group"]["meaning_id"]
+        self.svc.confirm(mid, checks={b["isbn"]: True for b in x["group"]["books"]})
+        return x, mid
+
+    def test_add_any_shelf_book_to_group(self):
+        _, mid = self._confirm_m1()
+        addable = [b["isbn"] for b in self.svc.addable_books(mid)["books"]]
+        self.assertIn(B["広辞苑"], addable)                       # 提案に出ない本も選べる
+        self.assertNotIn(B["夜と霧"], addable)                     # もう入っている本は出ない
+        r = self.svc.add_books(mid, [B["広辞苑"]])
+        m = self.repo.get_meaning(mid)
+        self.assertEqual(m.book_status[B["広辞苑"]], "confirmed")
+        self.assertEqual(r["added"], [B["広辞苑"]])
+        self.assertEqual(self.events("add_books")[-1]["detail"], B["広辞苑"])
+        # 選んだ操作は持ち主の発話として残る
+        self.assertTrue(self.q("MATCH (:Meaning {id: $id})-[:DERIVED_FROM]->(u:Utterance {type: 'selection'}) "
+                               "WHERE u.text STARTS WITH '『広辞苑』も' RETURN u.id AS i", id=mid))
+        with self.assertRaises(ValueError):
+            self.svc.add_books(mid, [B["夜と霧"]])                 # もう入っている
+
+    def test_add_to_evocation_makes_group(self):
+        x = self.extract()
+        eid = x["evocation"]["meaning_id"]
+        self.svc.confirm(eid, checks={B["深夜特急"]: True})
+        r = self.svc.add_books(eid, [B["旅をする木"]])
+        self.assertEqual(r["extended_from"], eid)
+        g = self.repo.get_meaning(r["meaning"]["meaning_id"])
+        self.assertEqual((g.kind, set(g.book_isbns)), ("group", {B["深夜特急"], B["旅をする木"]}))
+        # 以後は group に足す
+        self.svc.add_books(eid, [B["広辞苑"]])
+        self.assertIn(B["広辞苑"], self.repo.get_meaning(g.id).book_isbns)
+
+    def test_refine_keeps_parent(self):
+        _, mid = self._confirm_m1()
+        r = self.svc.refine(mid, [B["夜と霧"], B["嫌われる勇気"]], "心理学の本")
+        cid = r["new_meaning"]["meaning_id"]
+        child, parent = self.repo.get_meaning(cid), self.repo.get_meaning(mid)
+        self.assertEqual((child.kind, child.status, child.theme_label), ("group", "confirmed", "心理学の本"))
+        self.assertEqual(set(child.book_isbns), {B["夜と霧"], B["嫌われる勇気"]})
+        self.assertEqual(len([i for i, st in parent.book_status.items() if st == "confirmed"]), 3)   # もとは残る
+        self.assertEqual(self.q("MATCH (:Meaning {id: $c})-[:REFINES]->(p:Meaning) RETURN p.id AS p", c=cid),
+                         [{"p": mid}])
+        # 名前は持ち主の入力（edit の発話）が根拠
+        self.assertTrue(self.q("MATCH (:Meaning {id: $c})-[:DERIVED_FROM]->(u:Utterance {type: 'edit', text: '心理学の本'}) "
+                               "RETURN u.id AS i", c=cid))
+        self.assertEqual(self.themes_of(cid), [{"l": "心理学の本"}])
+        # 1冊なら evocation
+        one = self.svc.refine(mid, [B["夜と霧"]], "収容所の記録")
+        self.assertEqual(self.repo.get_meaning(one["new_meaning"]["meaning_id"]).kind, "evocation")
+
+    def test_rest_after_refine(self):
+        """残りの本: 「なんとなく並べている」は arrangement（other）を作ってもとにつなぐ。「このままでよい」は何も作らない。"""
+        _, mid = self._confirm_m1()
+        self.svc.refine(mid, [B["夜と霧"]], "収容所の記録")
+        rest = [B["嫌われる勇気"], B["君たちはどう生きるか"]]
+        with self.assertRaises(ValueError):                         # 1冊では選べない
+            self.svc.answer_rest(mid, rest[1:], "vague")
+        r = self.svc.answer_rest(mid, rest, "vague")
+        a = self.repo.get_meaning(r["new_meaning"]["meaning_id"])
+        self.assertEqual((a.kind, a.reason_type, a.status, set(a.book_isbns)), ("arrangement", "other", "confirmed", set(rest)))
+        self.assertEqual(self.q("MATCH (:Meaning {id: $a})-[:REFINES]->(p) RETURN p.id AS p", a=a.id), [{"p": mid}])
+        self.assertIn(B["君たちはどう生きるか"], self.repo.get_meaning(mid).book_isbns)   # もとには入ったまま
+        before = self.count("MATCH (m:Meaning) RETURN count(m) AS c")
+        self.assertNotIn("new_meaning", self.svc.answer_rest(mid, rest, "keep"))
+        self.assertEqual(self.count("MATCH (m:Meaning) RETURN count(m) AS c"), before)
+        self.assertEqual([e["result"] for e in self.events("refine_rest")], ["vague", "keep"])
+        with self.assertRaises(ValueError):
+            self.svc.answer_rest(mid, [B["広辞苑"]], "vague")
+
+    def test_refine_rules(self):
+        x, mid = self._confirm_m1()
+        all3 = [b["isbn"] for b in x["group"]["books"]]
+        for isbns, label in ((all3, "全部"), ([B["広辞苑"]], "外の本"), ([], "空"), ([B["夜と霧"]], " ")):
+            with self.assertRaises(ValueError):
+                self.svc.refine(mid, isbns, label)
+        with self.assertRaises(ValueError):            # 確かめる前は変えられない
+            self.svc.refine(x["evocation"]["meaning_id"], [B["深夜特急"]], "旅")
+        with self.assertRaises(ValueError):            # value は本がない
+            self.svc.add_books(x["value"]["meaning_id"], [B["広辞苑"]])
+
+
 class ResolveAndRulesTest(ScenarioBase):
     def test_value_confirm_and_reject(self):
         x = self.extract()

@@ -1,11 +1,10 @@
 // アプリ共通の上部ナビバー。メインの2画面を行き来する。
 //   育つ本棚   (/)          : 自分の本棚（背表紙を自由に並べ替えられる）
 //   本を探す   (/Search)    : 書名・著者・ISBNで本を探して、手元に加える
-// 右端の「手元の本」から、手元に集めた本を育つ本棚へ加える(HandPanel)。
-import { useContext, useState } from "react";
-import { NavLink } from "react-router-dom";
-import { MyHandContext } from "../context/MyHandContext";
-import HandPanel from "./HandPanel";
+// 「研究者用」から、育ちを見る・推薦のロジックを開く（ResearchMenu）。「手元の本」はなくした（2026-12-02）。
+import { NavLink, useNavigate } from "react-router-dom";
+import ResearchMenu from "./ResearchMenu";
+import { NAV_RIGHT_SLOT_ID } from "./NavRightPortal";
 
 export const NAV_H = 56;
 
@@ -29,8 +28,7 @@ const LINKS = [
 ];
 
 export default function AppNavbar() {
-  const { myHand } = useContext(MyHandContext);
-  const [isHandOpen, setIsHandOpen] = useState(false);
+  const navigate = useNavigate();
 
   return (
     <>
@@ -55,15 +53,11 @@ export default function AppNavbar() {
               {link.label}
             </NavLink>
           ))}
+          <ResearchMenu variant="nav" onOpenGrowth={() => navigate("/?growth=1")} />
         </nav>
-        <div style={s.right}>
-        <button style={s.handBtn} onClick={() => setIsHandOpen(true)} title="手元の本を本棚に加える">
-          手元の本
-          <span style={{ ...s.badge, ...(myHand.length === 0 ? s.badgeEmpty : {}) }}>{myHand.length}</span>
-        </button>
-        </div>
+        {/* 右上: 本棚の切り替え（各画面が NavRightPortal で出す） */}
+        <div id={NAV_RIGHT_SLOT_ID} style={s.right} />
       </header>
-      <HandPanel isOpen={isHandOpen} onClose={() => setIsHandOpen(false)} />
     </>
   );
 }
@@ -74,15 +68,15 @@ const s = {
     height: NAV_H, boxSizing: "border-box",
     display: "grid", gridTemplateColumns: "1fr auto 1fr", alignItems: "center", gap: 16,
     padding: "0 32px",
-    background: "rgba(253,252,248,0.95)",
+    background: "rgba(250,249,245,0.92)",
     backdropFilter: "blur(6px)", WebkitBackdropFilter: "blur(6px)",
-    borderBottom: "1px solid #ede8da",
+    borderBottom: "1px solid #e6e3da",
   },
   brand: {
     justifySelf: "start",
     display: "inline-flex", alignItems: "center", gap: 8,
     fontFamily: "serif", fontSize: 17, fontWeight: 700,
-    color: "#2a1f0e", letterSpacing: "0.06em", whiteSpace: "nowrap",
+    color: "#1f1e1d", letterSpacing: "0.06em", whiteSpace: "nowrap",
   },
   brandMark: {
     width: 28, height: 28, borderRadius: 8, background: "#c9a84c", color: "#fff",
@@ -91,29 +85,29 @@ const s = {
   // 3画面の切り替えは中央にまとめた1つのスイッチにする
   links: {
     display: "flex", alignItems: "center", gap: 2, padding: 4,
-    borderRadius: 999, background: "#f2ecdf",
+    borderRadius: 999, background: "#f0eee6",
   },
   right: { justifySelf: "end", display: "flex", alignItems: "center" },
   link: {
     display: "inline-flex", alignItems: "center", gap: 6,
     padding: "7px 18px", borderRadius: 999,
-    color: "#8a7960", fontSize: 13, fontWeight: 600,
+    color: "#73726c", fontSize: 13, fontWeight: 600,
     textDecoration: "none", whiteSpace: "nowrap",
     transition: "background 0.15s, color 0.15s",
   },
-  linkActive: { background: "#fff", color: "#2a1f0e", boxShadow: "0 1px 4px rgba(80,60,20,0.15)" },
+  linkActive: { background: "#fff", color: "#1f1e1d", boxShadow: "0 1px 4px rgba(80,60,20,0.15)" },
   handBtn: {
     display: "inline-flex", alignItems: "center", gap: 8,
     padding: "6px 8px 6px 14px", borderRadius: 999,
-    border: "1px solid #e0d8c0", background: "#fff",
-    color: "#6b5a3e", fontSize: 12.5, fontWeight: 600,
+    border: "1px solid #dedbd1", background: "#fff",
+    color: "#5e5d59", fontSize: 12.5, fontWeight: 600,
     cursor: "pointer", whiteSpace: "nowrap", fontFamily: "inherit",
   },
   badge: {
     minWidth: 20, height: 20, padding: "0 6px", boxSizing: "border-box",
-    borderRadius: 999, background: "#c9a84c", color: "#fff",
+    borderRadius: 10, background: "#d97757", color: "#fff",
     fontSize: 11, fontWeight: 700,
     display: "inline-flex", alignItems: "center", justifyContent: "center",
   },
-  badgeEmpty: { background: "#e5ded0", color: "#9a8b76" },
+  badgeEmpty: { background: "#e6e3da", color: "#8f8d86" },
 };

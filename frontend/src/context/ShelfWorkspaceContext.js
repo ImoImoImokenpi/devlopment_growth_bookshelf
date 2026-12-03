@@ -59,6 +59,14 @@ export function ShelfWorkspaceProvider({ children }) {
   // 対話で話題にした本（オレンジの破線で光らせる）
   const [highlightIsbns, setHighlightIsbns] = useState([]);
 
+  // 対話の「本棚で選んで話す」: active のあいだ、本を押すと選ぶ（詳細は開かない）。isbns は選んだ順
+  const [talkPick, setTalkPick] = useState({ active: false, isbns: [] });
+  const setTalkPickActive = useCallback((active) => setTalkPick(p => (
+    p.active === active ? p : { active, isbns: active ? p.isbns : [] })), []);
+  const toggleTalkPick = useCallback((isbn) => setTalkPick(p => (
+    { ...p, isbns: p.isbns.includes(isbn) ? p.isbns.filter(i => i !== isbn) : [...p.isbns, isbn] })), []);
+  const clearTalkPick = useCallback(() => setTalkPick(p => ({ ...p, isbns: [] })), []);
+
   // 意味づけ単位の強調（対話の「本棚に反映しますか？」で項目にマウスを乗せたとき）。
   // { [key]: { color, isbns } }。今はキー "hover" だけを使う。
   const [conceptHighlights, setConceptHighlights] = useState({});
@@ -153,6 +161,7 @@ export function ShelfWorkspaceProvider({ children }) {
   const value = useMemo(() => ({
     focusIsbn, setFocusIsbn,
     highlightIsbns, setHighlightIsbns,
+    talkPick, setTalkPickActive, toggleTalkPick, clearTalkPick,
     conceptHighlights, setConceptHighlight,
     connections, showConnections, clearConnections, toggleConnectionKind,
     recFx, setRecFx,
@@ -162,6 +171,7 @@ export function ShelfWorkspaceProvider({ children }) {
     flushLayoutSyncRef, flushLayoutSync, dialogueSessionIdRef,
   }), [
     focusIsbn, highlightIsbns, conceptHighlights, setConceptHighlight,
+    talkPick, setTalkPickActive, toggleTalkPick, clearTalkPick,
     connections, showConnections, clearConnections, toggleConnectionKind, recFx,
     growth, refreshGrowth, shelfWidthPct, gridSizePct, setGridSizePct, flushLayoutSync,
   ]);

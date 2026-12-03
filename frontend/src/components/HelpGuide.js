@@ -17,7 +17,6 @@ const SECTIONS = [
     title: "本を入れる",
     items: [
       "「本を探す」で本の名前を入れて、「本棚に加える」を押す",
-      "あとで入れたい本は「手元に置く」",
     ],
   },
   {
@@ -34,9 +33,10 @@ const SECTIONS = [
     icon: "💬",
     title: "話す",
     items: [
-      "「対話する」を押すと、本棚が話しかけてくる",
-      "思ったことを、そのまま書けばOK",
-      "話すほど本棚が育って、おすすめの本も届く",
+      "「対話する」を押して、意味づけしたい本を本棚で選ぶ（何冊でも、段をまたいでも）",
+      "「この本について話す」を押して、思ったことをそのまま書けばOK",
+      "「これでいい」で確かめたら、また好きな本を選んで話せる",
+      "「対話を終える」を押すと、おすすめの本が届く",
     ],
   },
   {
@@ -107,26 +107,26 @@ const s = {
   },
   box: {
     width: "min(760px, 100%)", maxHeight: "calc(100vh - 32px)", overflowY: "auto", boxSizing: "border-box",
-    background: "#fdfcf8", borderRadius: 18, padding: "22px 24px 18px",
+    background: "#faf9f5", borderRadius: 18, padding: "22px 24px 18px",
     boxShadow: "0 20px 60px rgba(0,0,0,0.3)",
   },
   head: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, marginBottom: 16 },
-  title: { fontFamily: "serif", fontSize: 20, fontWeight: 700, color: "#2a1f0e" },
-  sub: { fontSize: 13, color: "#8a7a5a", marginTop: 4 },
+  title: { fontFamily: "serif", fontSize: 20, fontWeight: 700, color: "#1f1e1d" },
+  sub: { fontSize: 13, color: "#73726c", marginTop: 4 },
   close: {
-    width: 32, height: 32, flexShrink: 0, borderRadius: "50%", border: "1px solid #e0d8c0",
+    width: 32, height: 32, flexShrink: 0, borderRadius: "50%", border: "1px solid #dedbd1",
     background: "#fff", color: "#888", cursor: "pointer", fontSize: 14,
   },
   grid: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 12 },
-  card: { background: "#fff", border: "1px solid #ede8da", borderRadius: 12, padding: "12px 14px" },
-  cardTitle: { display: "flex", alignItems: "center", gap: 8, fontSize: 14.5, fontWeight: 700, color: "#2a1f0e", marginBottom: 6 },
+  card: { background: "#fff", border: "1px solid #e6e3da", borderRadius: 12, padding: "12px 14px" },
+  cardTitle: { display: "flex", alignItems: "center", gap: 8, fontSize: 14.5, fontWeight: 700, color: "#1f1e1d", marginBottom: 6 },
   icon: { fontSize: 16 },
   list: { margin: 0, paddingLeft: 18 },
-  item: { fontSize: 13.5, color: "#4a3c28", lineHeight: 1.7, marginBottom: 2 },
+  item: { fontSize: 13.5, color: "#3d3d3a", lineHeight: 1.7, marginBottom: 2 },
   foot: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginTop: 16, flexWrap: "wrap" },
-  footNote: { fontSize: 12, color: "#9a8b76" },
+  footNote: { fontSize: 12, color: "#8f8d86" },
   ok: {
-    padding: "9px 26px", borderRadius: 999, border: "none", background: "#c9a84c", color: "#fff",
+    padding: "9px 26px", borderRadius: 10, border: "none", background: "#d97757", color: "#fff",
     fontSize: 14, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
   },
 };

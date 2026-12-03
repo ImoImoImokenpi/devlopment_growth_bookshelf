@@ -117,27 +117,53 @@ class DialogueApiTest(KgTestCase):
             self.post(f"/meanings/{card['meaning_id']}/confirm", body)
         return self.post(f"/dialogue/{sid}/next"), cards
 
+    def test_starts_with_selection(self):
+        """標準の設定: 「対話する」で、最初から本棚で選んで話す。"""
+        first = self.post("/dialogue/start")
+        self.assertEqual(first["type"], "free")
+        self.assertIn("意味づけをしたい本を選んでください", first["message"])
+        q = self.post(f"/dialogue/{first['session_id']}/select", {"isbns": [isbn(3)]})
+        self.assertEqual(q["message"], "選んだ『本3』は、あなたにとってどんな本ですか？")
+
     def test_whole_flow(self):
+        # システムがまとまりを順に聞く第1段階を入れた設定（system_cues = True）で、通しの流れを見る
+        from dataclasses import replace
+        from graph.kg.config import load_dialogue_settings
+        p = mock.patch("graph.kg.dialogue_flow.load_dialogue_settings",
+                       lambda: replace(load_dialogue_settings(), system_cues=True))
+        p.start()
+        self.addCleanup(p.stop)
         first = self.post("/dialogue/start")
         sid = first["session_id"]
         self.assertEqual((first["type"], first["progress"]), ("question", {"asked": 1, "total": 2, "answered_books": 0, "total_books": 8}))
         self.assertEqual(first["focus_isbns"], [isbn(n) for n in (1, 2, 3, 4)])
 
         self.assertEqual(first["message"], "『本1』『本2』『本3』『本4』と並んでいますね。この並びについて教えてください。")
-        # 1つ目のきっかけ: 2往復で閉じる。並べ方そのものの答え（同じ作家）は arrangement として取り出す
+        # 1つ目のきっかけ: 2往復で閉じる。作家でまとめた答えは明確な分類なので group（テーマの種類 category）
         step = self.post(f"/dialogue/{sid}/message", {"text": "好きな作家の本を並べています"})
         self.assertFalse(step["cluster_done"])
         step = self.post(f"/dialogue/{sid}/message", {"text": "就職した年に続けて読みました"})
         nxt, cards = self.review_and_next(sid, step)
         self.assertTrue(cards)                                         # きっかけの発話と本から取り出した
-        self.assertIn(("arrangement", "author"), [(c["kind"], c["reason_type"]) for c in cards])
+        self.assertIn(("group", None), [(c["kind"], c["reason_type"]) for c in cards])
+        self.assertNotIn("arrangement", [c["kind"] for c in cards])
+        self.assertIn("category", [r["k"] for r in self.q("MATCH (m:Meaning {kind: 'group'}) RETURN m.theme_kind AS k")])
         self.assertTrue(all(set(b["isbn"] for b in c["books"]) <= {isbn(n) for n in (1, 2, 3, 4)} for c in cards))
         self.assertEqual((nxt["type"], nxt["focus_isbns"]), ("question", [isbn(n) for n in (5, 6, 7, 8)]))
         self.assertEqual((nxt["progress"]["asked"], nxt["progress"]["total"]), (2, 2))
 
-        # 2つ目のまとまり: 「特に意味はない」で次へ
+        # 2つ目のまとまり: 「特に意味はない」で次へ → 本棚で選んで話す段階
         step = self.post(f"/dialogue/{sid}/message", {"text": "特に意味はないです"})
-        cherish, _ = self.review_and_next(sid, step)
+        free, _ = self.review_and_next(sid, step)
+        self.assertEqual(free["type"], "free")
+        q = self.post(f"/dialogue/{sid}/select", {"isbns": [isbn(1), isbn(5)]})
+        self.assertEqual((q["type"], q["focus_isbns"]), ("question", [isbn(1), isbn(5)]))
+        self.post(f"/dialogue/{sid}/free-end", status=409)                      # 話している途中は終われない
+        step = self.post(f"/dialogue/{sid}/message", {"text": "特に意味はないです"})
+        step = step if step["cluster_done"] else self.post(f"/dialogue/{sid}/message", {"text": "ないです"})
+        again, _ = self.review_and_next(sid, step)
+        self.assertEqual(again["type"], "free")
+        cherish = self.post(f"/dialogue/{sid}/free-end")
         self.assertEqual(cherish["type"], "cherish")
         self.assertEqual([c["isbn"] for c in cherish["candidates"]][:1], [isbn(1)])
 

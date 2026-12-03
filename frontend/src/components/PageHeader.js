@@ -23,7 +23,7 @@ const s = {
     gap: 16, flexWrap: "wrap", marginBottom: 16,
   },
   text: { minWidth: 0 },
-  title: { fontSize: 22, fontWeight: 700, color: "#2a1f0e", fontFamily: "serif", letterSpacing: "0.04em" },
+  title: { fontSize: 22, fontWeight: 700, color: "#1f1e1d", fontFamily: "serif", letterSpacing: "0.04em" },
   right: { display: "flex", alignItems: "center", gap: 14 },
-  sub: { fontSize: 12.5, color: "#9a8b76", margin: "4px 0 0", lineHeight: 1.6 },
+  sub: { fontSize: 12.5, color: "#8f8d86", margin: "4px 0 0", lineHeight: 1.6 },
 };

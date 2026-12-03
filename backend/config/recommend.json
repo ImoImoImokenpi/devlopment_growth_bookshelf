@@ -32,11 +32,40 @@
   "reason_max_chars": 80,
   "min_quote_chars": 6,
   "quote_max_chars": 40,
+  "evidence_max_chars": 40,
+  "connector_max_chars": 40,
+  "frame_tail_max_chars": 10,
   "description_retry_days": 7,
   "trace_top_n": 20,
   "rejected_path_penalty": 0.5,
   "w1": 1.0,
   "w2": 0.6,
   "w3": 0.3,
-  "w4": 0.8
+  "w4": 0.8,
+  "pattern_route_bonus": {
+    "author": {
+      "WRITTEN_BY": 0.2,
+      "PART_OF_SERIES": 0.2
+    },
+    "genre": {
+      "HAS_SUBJECT": 0.2,
+      "CLASSIFIED_AS": 0.2
+    },
+    "density": {
+      "HAS_SUBJECT": 0.1,
+      "CLASSIFIED_AS": 0.1
+    },
+    "design": {
+      "meaning": 0.2
+    },
+    "interest": {
+      "meaning": 0.2
+    },
+    "outlier": {
+      "meaning": 0.2
+    },
+    "transition": {
+      "meaning": 0.2
+    }
+  }
 }

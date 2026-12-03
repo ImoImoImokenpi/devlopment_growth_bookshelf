@@ -32,8 +32,8 @@ const s = {
   },
   btn: {
     padding: "5px 12px", borderRadius: 999, border: "none",
-    background: "transparent", color: "#8a7a63", fontSize: 11.5, fontWeight: 600,
+    background: "transparent", color: "#73726c", fontSize: 11.5, fontWeight: 600,
     cursor: "pointer", transition: "background 0.15s, color 0.15s",
   },
-  btnActive: { background: "#c9a84c", color: "#fff" },
+  btnActive: { background: "#1f1e1d", color: "#fff" },
 };

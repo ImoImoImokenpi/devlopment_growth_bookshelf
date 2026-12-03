@@ -213,8 +213,8 @@ class RecommendationsApiTest(KgTestCase):
         self.assertIsNone(self.repo.take_question_cue(USER, "S3"))
 
     def test_errors(self):
-        # 根拠のある推薦がひとつもなければ、何も置かない
-        self.reason = lambda p, n: {**good_reason(p), "grounding_relation_ids": ["x"]}
+        # 理由の部品（引用できる本人の言葉）が作れる推薦がひとつもなければ、何も置かない
+        self.repo._run("MATCH (u:Utterance {id: 'UT1'}) SET u.text = '支え'")
         self.assertEqual(self.post("/recommendations/generate")["recommendations"], [])
         self.assertEqual(len(self.rows()), 4)
 
@@ -253,14 +253,14 @@ class RecommendationsApiTest(KgTestCase):
         self.assertEqual([u["user_id"] for u in self.get("/recommendations/runs/users")["users"]], [USER])
 
     def test_failed_runs_are_recorded(self):
-        self.reason = lambda p, n: {**good_reason(p), "quote_id": "ないID"}
+        self.repo._run("MATCH (u:Utterance {id: 'UT1'}) SET u.text = '支え'")   # 引用できる単位がない
         self.post("/recommendations/generate")
         rid = next(r["id"] for r in self.get("/recommendations/runs")["runs"] if r["condition"] == "proposed")
         run = self.get(f"/recommendations/runs/{rid}")
         self.assertEqual(run["status"], "none_valid")
         p = run["trace"]["rounds"][0]
-        self.assertEqual((p["result"], p["check"]), ("discarded", "quote_id_invalid"))
-        self.assertIn("quote_id_invalid", [x["check"] for x in self.repo.recommendation_rejections(USER)])
+        self.assertEqual((p["result"], p["check"]), ("discarded", "no_quote"))
+        self.assertIn("no_quote", [x["check"] for x in self.repo.recommendation_rejections(USER)])
 
         self.repo.upsert_user("U2", "proposed")
         self.repo.add_ownership("U2", isbn(1))

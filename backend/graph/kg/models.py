@@ -74,6 +74,7 @@ class ThemeKind(str, Enum):
     EMOTION = "emotion"
     VALUE = "value"
     TASTE = "taste"
+    CATEGORY = "category"   # ジャンル・作家など、分類の名前そのもの（2026-12-02。分析で分けて見るため）
 
 
 class RecommendationResponse(str, Enum):
@@ -286,6 +287,7 @@ class MeaningOut(_Model):
     phase: str | None = None            # even / deep（第5部）
     reason_type: str | None = None      # arrangement の並べ方の種類（author / genre / design / preference / other）
     direction: str | None = None        # preference の向き: left（左の本ほど好き）/ right（右の本ほど好き）
+    patterns: list[str] = []            # 当たる並び方の型（解釈用。推薦のたびに付け直す。4.4.1 の型による探し方）
     reason_text: str | None = None
     polarity: int
     confidence: float
@@ -318,9 +320,11 @@ class SessionOut(_Model):
     end_reason: str | None = None                  # all_answered / time_limit
 
 
-# 問いのきっかけの型（第5部 5.2）。優先の順。deep は第2段階、read_completed は読み終えた本
-CUE_TYPES = ("outlier", "transition", "interest", "density", "design", "genre", "author")
-CUE_PRIORITY = {t: n for n, t in enumerate(CUE_TYPES, start=1)}
+# 問いのきっかけは cluster（空きで区切ったまとまり）だけ。deep は第2段階、read_completed は読み終えた本。
+# 7つの並び方の型（PATTERN_TYPES）は問いに使わず、解釈（推薦の探し方）に使う【変更：2026-12-02 まとまりで聞く】
+PATTERN_TYPES = ("outlier", "transition", "interest", "density", "design", "genre", "author")
+CUE_TYPES = ("cluster",) + PATTERN_TYPES
+CUE_PRIORITY = {"cluster": 1, **{t: n for n, t in enumerate(PATTERN_TYPES, start=1)}}
 
 
 class CueOut(_Model):
@@ -399,7 +403,9 @@ class RecommendationIn(_Model):
     term_values: str | None = None      # 各項の生の値と正規化した値（JSON）
     mmr_score: float | None = None      # 選んだときの MMR の値（4.4.2）
     quote_id: str | None = None         # 引用した本人の言葉の文の ID（4.4.3）
-    evidence_id: str | None = None      # 内容紹介の文の ID（link_type = content のとき）
+    evidence_id: str | None = None      # 内容紹介の単位の ID（link_type = content のとき）
+    reason_source: Literal["llm", "template"] | None = None   # 理由のつなぎを LLM が書いたか、テンプレートか（4.4.5）
+    reason_frame: str | None = None     # 位置の印つきの理由（LLM のつなぎ、またはテンプレート）
     theme_key: str | None = None        # テーマの網羅（4.4.2）で数えたテーマ
     favorite_note: str | None = None    # 起点の本が好きな順の本なら、理由のそばに出す一文（サーバーが作る。4.4.3）
     favorite_rank: int | None = None    # その順位

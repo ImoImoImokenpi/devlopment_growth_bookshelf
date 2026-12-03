@@ -18,7 +18,8 @@
 // 背表紙の本棚（SpineShelfView）と棚の設定メニューは画面から外している（コードは残してある）。
 // 背表紙に戻すときは、ここを "spine" にし、backend/utils/shelf_geometry.py の
 // SHELF_MODE も "spine" にする。
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import SpineShelfView from "../components/SpineShelfView";
 import GridShelfView from "../components/GridShelfView";
 import OwnBookGrid from "../components/OwnBookGrid";
@@ -27,6 +28,7 @@ import PageHeader from "../components/PageHeader";
 import { PAGE_PAD_X, PAGE_PAD_TOP } from "../components/Layout";
 import CompanionPanel from "../components/companion/CompanionPanel";
 import ShelfSwitcher from "../components/shelves/ShelfSwitcher";
+import NavRightPortal from "../components/NavRightPortal";
 import { ShelvesProvider, useShelves } from "../context/ShelvesContext";
 import DialoguePanel from "../components/dialogue/DialoguePanel";
 import HelpGuide, { useFirstVisitHelp } from "../components/HelpGuide";
@@ -54,6 +56,15 @@ function HomeWorkspace() {
   const [helpOpen, openHelp, closeHelp] = useFirstVisitHelp();
   // 本棚の育ちの振り返り
   const [growthOpen, setGrowthOpen] = useState(false);
+  // ナビバーの「研究者用 → 育ちを見る」は /?growth=1 で来る。開いたら印を消す
+  const [searchParams, setSearchParams] = useSearchParams();
+  useEffect(() => {
+    if (searchParams.get("growth") !== "1") return;
+    setGrowthOpen(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete("growth");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
   // 対話を終えたあとに、本棚の上で推薦を見せる対話の id（RecommendationShow）
   const [recSession, setRecSession] = useState(null);
 
@@ -74,12 +85,15 @@ function HomeWorkspace() {
   return (
     <div style={s.page}>
       <style>{`
-        .shelf-stage { scrollbar-width: thin; scrollbar-color: #d8ccb0 transparent; }
+        .shelf-stage { scrollbar-width: thin; scrollbar-color: #d4d1c7 transparent; }
         .shelf-stage::-webkit-scrollbar { width: 8px; height: 8px; }
         .shelf-stage::-webkit-scrollbar-button { display: none; }
-        .shelf-stage::-webkit-scrollbar-thumb { background: #d8ccb0; border-radius: 4px; }
-        .talk-btn:hover:not(:disabled) { background: #b8963a !important; }
+        .shelf-stage::-webkit-scrollbar-thumb { background: #d4d1c7; border-radius: 4px; }
+        .talk-btn:hover:not(:disabled) { background: #c6613f !important; }
       `}</style>
+
+      {/* 本棚の一覧と切り替え・管理は、ナビバーの右上に出す */}
+      <NavRightPortal><ShelfSwitcher compact /></NavRightPortal>
 
       <div style={s.header}>
         <PageHeader
@@ -87,8 +101,6 @@ function HomeWorkspace() {
           sub={[activeShelf?.name, growth?.books != null ? `${growth.books}冊` : null, "本棚と対話しよう！"].filter(Boolean).join(" ・ ")}
           right={
             <div style={s.actions}>
-              <ShelfSwitcher />
-              <button style={s.helpBtn} onClick={() => setGrowthOpen(true)} title="本棚がどう育ってきたかを見る">🌱 育ちを見る</button>
               <button style={s.helpBtn} onClick={openHelp} title="使い方を見る">？ 使い方</button>
               {SHELF_VIEW === "spine" && (
                 <ShelfSettingsMenu viewMode={viewMode} onViewModeChange={setViewMode} />
@@ -180,23 +192,23 @@ export default function Home() {
 const s = {
   page: {
     flex: 1, minHeight: 0, display: "flex", flexDirection: "column",
-    background: "#fdfcf8",
+    background: "#faf9f5",
   },
   header: { flexShrink: 0, padding: `${PAGE_PAD_TOP}px ${PAGE_PAD_X}px 0` },
   actions: { display: "flex", alignItems: "center", gap: 10 },
   talkBtn: {
     display: "inline-flex", alignItems: "center", gap: 8,
-    height: 40, padding: "0 20px", borderRadius: 999, border: "none",
-    background: "#c9a84c", color: "#fff", fontSize: 13.5, fontWeight: 700,
+    height: 40, padding: "0 20px", borderRadius: 10, border: "none",
+    background: "#d97757", color: "#fff", fontSize: 13.5, fontWeight: 700,
     cursor: "pointer", fontFamily: "inherit",
-    boxShadow: "0 2px 8px rgba(160,120,30,0.25)", transition: "background 0.15s",
+    boxShadow: "0 1px 2px rgba(0,0,0,0.08)", transition: "background 0.15s",
   },
   helpBtn: {
-    height: 40, padding: "0 16px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff",
-    color: "#6b5a3e", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
+    height: 40, padding: "0 16px", borderRadius: 10, border: "1px solid #dedbd1", background: "#fff",
+    color: "#3d3d3a", fontSize: 13, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
   },
   talkBtnActive: {
-    background: "#f5efdd", color: "#8a7030", boxShadow: "none", cursor: "default",
+    background: "#f0eee6", color: "#5e5d59", boxShadow: "none", cursor: "default",
   },
   body: {
     flex: 1, minHeight: 0, display: "flex",
@@ -204,7 +216,7 @@ const s = {
   },
   stage: {
     flex: 1, minWidth: 0, minHeight: 0,
-    borderRadius: 16, background: "#f3eee2",
+    borderRadius: 16, background: "#f0eee6",
     display: "flex", justifyContent: "center",
     padding: "24px",
     boxSizing: "border-box", overflow: "hidden",
@@ -224,7 +236,7 @@ const s = {
   gridCol: { flex: 1, minWidth: 0, height: "100%", overflowY: "auto", boxSizing: "border-box" },
   side: {
     flexShrink: 0, height: "100%", overflow: "hidden",
-    borderRadius: 16, borderStyle: "solid", borderColor: "#ede8da", background: "#fff",
+    borderRadius: 16, borderStyle: "solid", borderColor: "#e6e3da", background: "#fff",
     boxShadow: "0 8px 24px rgba(60,40,10,0.08)",
     boxSizing: "border-box",
     transition: "width 240ms ease, margin-left 240ms ease",

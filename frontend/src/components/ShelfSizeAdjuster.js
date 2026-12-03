@@ -39,7 +39,7 @@ const s = {
   sizeBtn: {
     width: "28px", height: "28px", borderRadius: "8px",
     border: "1px solid #e0d5b8", background: "#fff",
-    color: "#4a3728", fontSize: "15px", fontWeight: "700",
+    color: "#3d3d3a", fontSize: "15px", fontWeight: "700",
     cursor: "pointer", lineHeight: 1,
     display: "flex", alignItems: "center", justifyContent: "center",
   },
@@ -47,7 +47,7 @@ const s = {
     opacity: 0.4, cursor: "not-allowed",
   },
   sizeValue: {
-    fontSize: "13px", fontWeight: "700", color: "#2a1f0e",
+    fontSize: "13px", fontWeight: "700", color: "#1f1e1d",
     minWidth: "36px", textAlign: "center",
   },
 };

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_WEIGHTS_PATH = Path(__file__).resolve().parents[2] / "config" / "question_weights.json"
@@ -64,6 +64,8 @@ class DialogueSettings:
     density_ratio: float = 0.3           # 本の密度: 本棚全体に占める割合の下限（仮）
     max_cue_books: int = 5               # 1つのきっかけに出す本の上限
     max_turns_per_cue: int = 2           # 1つのきっかけで深掘りする往復の上限
+    free_selection: bool = True          # 第1段階のあとに、持ち主が本棚で本を選んで話す段階を入れる（2026-12-02）
+    system_cues: bool = False            # システムがまとまりを順に聞く第1段階を行うか。False なら最初から本棚で選んで話す（2026-12-02）
     phase1_time_limit_min: float | None = 20.0   # 第1段階の上限時間（分。対話の開始から、確認の時間を含む。仮）。None なら上限なし
     cherished_candidates: int = 3        # 第2段階で示す思い入れの本の候補の数
     banned_words: tuple[str, ...] = ("浮い", "変わり目", "ジャンル", "分野", "著者", "作家", "同じ作", "色", "デザイン",
@@ -105,6 +107,7 @@ class RecommendSettings:
     ndc_only_when_fewer_than: int = 20 # 候補がこの冊数より少ないときだけ分類（NDC）でも探す
     max_per_author: int = 3            # 1人の著者から残す候補の数の上限
     candidate_cache_hours: float = 24  # 段階A の検索結果を使い回す時間
+    background_wait_seconds: float = 300  # 推薦の前に、裏の観点の生成と先回りの検索が終わるのを待つ最大の秒数
     # 並行（結果は変えない。順番に処理したときと同じ結果になる）。既定の1は順番に（テスト）。config/recommend.json で増やす
     parallel_search: int = 1           # NDL の検索を同時に投げる数（投げる間隔は ndl.MIN_INTERVAL のまま）
     parallel_llm: int = 1              # 照合の判定・理由を同時に書かせる数
@@ -116,6 +119,17 @@ class RecommendSettings:
     value_bonus: float = 0.2           # 価値観（value）と同じテーマなら強さに足す
     cherished_bonus: float = 0.2       # 思い入れの本（CHERISHES）を含むテーマなら強さに足す
     preference_bonus: float = 0.2      # 好きな順の本を起点にした経路の強さに足す（1位で満額、下位ほど小さい。仮。4.4.1）
+    # 型による探し方（4.4.1）: 意味づけの本が当たる並び方の型（dialogue_plan.detect_patterns）ごとに、どの道の経路の強さに
+    # いくつ足すか。道は書誌の関係（WRITTEN_BY など）か meaning（意味の道）。複数の型に当たれば、道ごとに大きいほう。仮の値
+    pattern_route_bonus: dict = field(default_factory=lambda: {
+        "author": {"WRITTEN_BY": 0.2, "PART_OF_SERIES": 0.2},
+        "genre": {"HAS_SUBJECT": 0.2, "CLASSIFIED_AS": 0.2},
+        "density": {"HAS_SUBJECT": 0.1, "CLASSIFIED_AS": 0.1},
+        "design": {"meaning": 0.2},
+        "interest": {"meaning": 0.2},
+        "outlier": {"meaning": 0.2},
+        "transition": {"meaning": 0.2},
+    })
     meaning_path_priority: float = 1.0  # 意味の道（観点から探した経路）の候補を先に選ぶ優先。0 で優先しない（4.4.2）
     idf_corpus_size: float = 4_000_000 # idf の分子（NDL の ISBN つき書誌の概数。仮）
     flat_range: float = 0.05           # 最大と最小の差がこれ未満の項は全候補で 0.5 にする
@@ -131,6 +145,9 @@ class RecommendSettings:
     reason_max_chars: int = 80         # 組み立てたあとの字数の目安（プロンプトで頼むだけ。超えても捨てない）
     min_quote_chars: int = 6
     quote_max_chars: int = 40          # 引用の候補にする本人の言葉の単位の最大字数（長い文は読点で区切る）
+    evidence_max_chars: int = 40       # ②にする内容紹介の単位の最大字数（内容紹介も読点で区切る。4.3）
+    connector_max_chars: int = 40      # LLM が書くつなぎの言葉（位置の印を除く）の最大字数（4.4.4）
+    frame_tail_max_chars: int = 10     # ②の印のあとに書いてよい結びの字数（理由は②の根拠で終える。4.4.4）
     # そのほか
     description_retry_days: float = 7
     trace_top_n: int = 20

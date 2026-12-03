@@ -9,6 +9,7 @@
   落ちた理由の内訳 段階C の検証で捨てた推薦の、落ちた検証ごとの数（RecommendationRejection）
   経路の種類       通った推薦のうち、意味の経路（件名・検索語）を含むものの割合（Recommendation.paths）
   link_type の内訳 content と bibliographic の数
+  理由の出どころ   reason_source（llm: LLM のつなぎ / template: テンプレート）の数。link_type との組み合わせも
   読了             推薦から入れた本（acquired_via = recommendation）のうち、実験期間中に read になったもの（read_status_log）
 条件をまたいで:
   書誌的な距離     推薦本が起点の本と同じ著者・同じ NDC である割合
@@ -58,7 +59,7 @@ def summarize(runs: list[dict], recs: list[dict], rejections: list[dict], acquir
     out: dict[str, dict] = defaultdict(lambda: {
         "runs": 0, "recommendations": 0, "recommendations_per_run": None, "runs_with_zero": 0,
         "rejections": Counter(), "with_meaning_path": 0, "meaning_path_ratio": None,
-        "link_type": Counter(), "acquired": 0, "read_in_period": 0, "read_ratio": None})
+        "link_type": Counter(), "reason_source": Counter(), "source_by_link": Counter(), "acquired": 0, "read_in_period": 0, "read_ratio": None})
     cond_of: dict[str, str] = {}
     for r in runs:
         if not in_period(r["user_id"], r["created_at"]):
@@ -87,6 +88,9 @@ def summarize(runs: list[dict], recs: list[dict], rejections: list[dict], acquir
         if any(p.get("kind") == "meaning" for p in paths):
             c["with_meaning_path"] += 1
         c["link_type"][r.get("link_type") or "unknown"] += 1
+        src = r.get("reason_source") or "unknown"   # 2026-12-02 より前の推薦は unknown（すべて LLM が書いた）
+        c["reason_source"][src] += 1
+        c["source_by_link"][f"{r.get('link_type') or 'unknown'}/{src}"] += 1
     read = {(x["user_id"], x["isbn"]) for x in read_logs
             if x["after"] == "read" and in_period(x["user_id"], x["at"])}
     for a in acquired:
@@ -102,6 +106,8 @@ def summarize(runs: list[dict], recs: list[dict], rejections: list[dict], acquir
             c["read_ratio"] = round(c["read_in_period"] / c["acquired"], 3)
         c["rejections"] = dict(c["rejections"].most_common())
         c["link_type"] = dict(c["link_type"])
+        c["reason_source"] = dict(c["reason_source"])
+        c["source_by_link"] = dict(c["source_by_link"])
     return dict(out)
 
 
@@ -236,7 +242,8 @@ def collect(include_practice: bool = False) -> tuple:
         MATCH (u:User)<-[:FOR_USER]-(r:Recommendation)-[:RECOMMENDS]->(b:Book)
         OPTIONAL MATCH (r)-[:ANCHORED_AT]->(a:Book)
         RETURN u.id AS user_id, r.condition AS condition, r.created_at AS created_at,
-               r.link_type AS link_type, r.paths AS paths, coalesce(r.shown, true) AS shown,
+               r.link_type AS link_type, r.reason_source AS reason_source, r.paths AS paths,
+               coalesce(r.shown, true) AS shown,
                r.batch_id AS batch_id, b.isbn AS isbn,
                a IS NOT NULL AND EXISTS { (a)-[:WRITTEN_BY]->(:Person)<-[:WRITTEN_BY]-(b) } AS same_author,
                a IS NOT NULL AND EXISTS { (a)-[:CLASSIFIED_AS]->(:NDC)<-[:CLASSIFIED_AS]-(b) } AS same_ndc
@@ -296,6 +303,7 @@ def main() -> None:
         print(f"  落ちた理由: {c['rejections'] or 'なし'}")
         print(f"  意味の経路を含む推薦: {c['with_meaning_path']}冊（割合 {c['meaning_path_ratio']}）")
         print(f"  link_type: {c['link_type'] or 'なし'}")
+        print(f"  理由の出どころ: {c['reason_source'] or 'なし'}（link_type/出どころ: {c['source_by_link'] or 'なし'}）")
         print(f"  読了: 推薦から入れた {c['acquired']}冊のうち {c['read_in_period']}冊（割合 {c['read_ratio']}）")
     print(f"== 書誌的な距離（同じ著者・同じ NDC の割合）: {extra['bibliographic_distance']}")
     print(f"== 条件間の重なり（proposed と同じ本の割合）: {extra['condition_overlap']}")

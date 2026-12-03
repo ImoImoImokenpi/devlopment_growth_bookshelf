@@ -56,3 +56,47 @@ class FacetTest(RecommenderTestBase):
         self.assertEqual(g.generate(neg.id), [])
         self.assertEqual(self.llm.calls, [])
         self.assertEqual(self.repo.meanings_without_facets(USER), [])     # 観点を作る対象でもない
+
+
+class BackgroundJobsTest(__import__("unittest").TestCase):
+    """観点の生成と先回りは別々の裏の処理で動き、先回りは利用者ごとに観点を作り終えてから1回だけ動く。
+    推薦の前に wait_idle で両方を待てる（4.9）。"""
+
+    def test_facets_are_not_blocked_by_prefetch_and_prefetch_is_coalesced(self):
+        import threading
+        import time
+        from graph.kg import facets as jobs
+
+        log, release = [], threading.Event()
+
+        class Gen:
+            def generate(self, mid):
+                log.append(("facet", mid))
+
+        def prefetch():
+            log.append(("prefetch_start",))
+            release.wait(5)
+            log.append(("prefetch_end",))
+
+        jobs.generate_in_background(Gen(), "m1", after=prefetch, user_id="UX")
+        for _ in range(100):                      # 1回目の先回りが動き出すまで
+            if ("prefetch_start",) in log:
+                break
+            time.sleep(0.02)
+        self.assertTrue(jobs.busy("UX"))
+        jobs.generate_in_background(Gen(), "m2", after=prefetch, user_id="UX")
+        jobs.generate_in_background(Gen(), "m3", after=prefetch, user_id="UX")
+        for _ in range(100):                      # 先回りが動いていても、次の観点はすぐ作られる
+            if ("facet", "m3") in log:
+                break
+            time.sleep(0.02)
+        self.assertIn(("facet", "m3"), log)
+        self.assertEqual(log.count(("prefetch_start",)), 1)
+        self.assertTrue(jobs.wait_idle("UX", 0.05)["timed_out"])
+        release.set()
+        got = jobs.wait_idle("UX", 5)
+        self.assertFalse(got["timed_out"])
+        # 動いている間にできた観点の分は、終わったあとにもう1回だけ（m2・m3 で2回ではない）
+        self.assertEqual(log.count(("prefetch_start",)), 2)
+        self.assertFalse(jobs.busy("UX"))
+        self.assertEqual(jobs.wait_idle("NOBODY", 1)["timed_out"], False)

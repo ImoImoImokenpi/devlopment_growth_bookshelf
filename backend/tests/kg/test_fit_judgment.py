@@ -50,7 +50,7 @@ class FitJudgmentTest(FitJudgmentBase):
         j = kept[nb(31).isbn].judgment[self.m.id]
         # 本人の言葉は、理由の文（R:意味づけ）と発話の文（UT1#1）。どちらも「転職」を含み、先に並ぶ理由の文が対応した
         self.assertEqual((j["relation"], j["utterance_id"], j["evidence_id"]),
-                         ("あり", f"R:{self.m.id}", f"DESCRIPTION:{nb(31).isbn}#1"))
+                         ("あり", f"R:{self.m.id}", f"DESCRIPTION:{nb(31).isbn}#1-1"))
         self.assertEqual(trace["match"]["stage2_pass"], 1)
         # 判定は残して、次からは使い回す（LLM を呼ばない）
         saved = self.q("MATCH (x:FitJudgment) RETURN x.isbn AS i, x.relation AS r ORDER BY i")
@@ -103,12 +103,7 @@ class MeaningPathPriorityTest(FitJudgmentBase):
 
     @staticmethod
     def reason(p, n=1):
-        rels = p["relations"]
-        if any(r["type"] in ("WRITTEN_BY", "HAS_SUBJECT", "CLASSIFIED_AS") for r in rels):
-            return good_reason(p, n)
-        meaning = next(r["relation_id"] for r in rels if r["confirmed"] is True)
-        return {"link_type": "content", "grounding_relation_ids": [meaning], "quote_id": p["quotes"][0]["id"],
-                "reason": f"『{p['anchor']['title']}』について{{quote}}と話していました。{{evidence}}"}
+        return good_reason(p, n)
 
     def run_rec(self, settings):
         # 作家C の本（本4 と同じ著者。書誌的な近さは高いが、意味の道ではない）も候補にする

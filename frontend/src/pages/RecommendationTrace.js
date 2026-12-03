@@ -37,6 +37,7 @@ const SKIP_SELECT = {
 const RESULT = {
   accepted: { label: "採用", color: "#3d7a2a" }, discarded: { label: "捨てた", color: "#b3261e" },
   duplicate: { label: "重複", color: "#8a7a5a" }, not_evaluated: { label: "数が足りたので見ていない", color: "#8a7a5a" },
+  template: { label: "テンプレートで出した", color: "#6b5aa6" },
 };
 const SKIPPED = {
   max_seed_nodes: "探していない（数の上限）",
@@ -391,7 +392,7 @@ function RunView({ run, focusRec }) {
           </section>
 
           <section style={s.card}>
-            <h2 style={s.h2}>段階C 理由（LLM が書き、サーバーが組み立てて検証）</h2>
+            <h2 style={s.h2}>段階C 理由（部品はサーバーが決め、LLM はつなぎだけを書く。落ちたらテンプレート）</h2>
             {rounds.length === 0 && <div style={s.muted}>理由を書かせていません</div>}
             {rounds.map((r, i) => {
               if (r.result === "replaced") return <div key={i} style={s.muted}>『{titleOf(r.isbn)}』は理由が通らなかったので、MMR の順で次の本に入れ替えた</div>;
@@ -400,9 +401,15 @@ function RunView({ run, focusRec }) {
                 <div key={i} style={s.proposal}>
                   <span style={{ ...s.badge, background: res.color }}>{res.label}</span>
                   <span style={s.propTitle}>『{titleOf(r.isbn)}』</span>
-                  <span style={s.muted}>{r.attempt}回目</span>
+                  <span style={s.muted}>{r.attempt === "template" ? "テンプレート" : r.attempt === 0 ? "部品" : `${r.attempt}回目`}</span>
                   {r.assembled && <div style={s.propReason}>{r.assembled}</div>}
-                  {r.output && <div style={s.muted}>link_type {r.output.link_type}・quote_id <code style={s.code}>{r.output.quote_id || "—"}</code>・根拠の関係: {r.output.grounding_relation_ids.map(g => <code key={g} style={s.code}>{shortRel(g, meanings)}</code>)}</div>}
+                  {r.output && r.output.reason_frame && <div style={s.muted}>LLM のつなぎ: <code style={s.code}>{r.output.reason_frame}</code></div>}
+                  {(r.link_type || r.output) && (() => {
+                    // 2026-12-02 から部品はサーバーが決める（r.link_type・r.grounding）。前の版は LLM の出力（r.output）にある
+                    const link = r.link_type || (r.output && r.output.link_type);
+                    const grounding = r.grounding || (r.output && r.output.grounding_relation_ids) || [];
+                    return <div style={s.muted}>link_type {link || "—"}{r.output && r.output.quote_id !== undefined ? <>・quote_id <code style={s.code}>{r.output.quote_id || "—"}</code></> : null}{r.quote_source ? `・引用の決め方 ${{ judgment: "判定の utterance_id", facet: "観点の言葉を含む単位", meaning_quote: "意味づけの抜き出しと重なる単位" }[r.quote_source] || "起点の意味づけの最初の単位"}` : ""}・根拠の関係: {grounding.map(g => <code key={g} style={s.code}>{shortRel(g, meanings)}</code>)}</div>;
+                  })()}
                   {r.problem && <div style={s.err}>検証で落ちた理由（{r.check}）: {r.problem}</div>}
                 </div>
               );

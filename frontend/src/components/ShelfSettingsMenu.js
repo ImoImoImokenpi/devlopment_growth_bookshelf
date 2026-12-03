@@ -45,7 +45,7 @@ export default function ShelfSettingsMenu({ viewMode, onViewModeChange }) {
           <button
             onClick={addShelfRow}
             style={s.panelBtn}
-            onMouseEnter={e => e.currentTarget.style.background = "#f5f0e8"}
+            onMouseEnter={e => e.currentTarget.style.background = "#f0eee6"}
             onMouseLeave={e => e.currentTarget.style.background = "transparent"}
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
@@ -79,16 +79,16 @@ const s = {
   wrap: { position: "relative" },
   fab: {
     width: "40px", height: "40px", borderRadius: "50%",
-    border: "1px solid #e0d8c0", backgroundColor: "#fff", color: "#6b5a3e",
+    border: "1px solid #dedbd1", backgroundColor: "#fff", color: "#5e5d59",
     display: "flex", justifyContent: "center", alignItems: "center",
     cursor: "pointer", transition: "background 0.15s, color 0.15s",
   },
-  fabOpen: { backgroundColor: "#f5efdd", color: "#8a7030" },
+  fabOpen: { backgroundColor: "#f0eee6", color: "#5e5d59" },
   backdrop: { position: "fixed", inset: 0, zIndex: 999 },
   floatingPanel: {
     position: "absolute", top: "48px", right: 0,
-    backgroundColor: "#fdfcf8",
-    border: "1px solid #ede8da",
+    backgroundColor: "#faf9f5",
+    border: "1px solid #e6e3da",
     padding: "14px 16px",
     borderRadius: "14px",
     boxShadow: "0 8px 32px rgba(0,0,0,0.12)",
@@ -98,18 +98,18 @@ const s = {
     zIndex: 1000,
   },
   panelSectionTitle: {
-    fontSize: "10px", fontWeight: "700", color: "#c9a84c",
+    fontSize: "10px", fontWeight: "700", color: "#8f8d86",
     letterSpacing: "0.1em", textTransform: "uppercase",
     marginBottom: "4px",
   },
   panelDivider: {
-    height: "1px", background: "#ede8da", margin: "10px 0",
+    height: "1px", background: "#e6e3da", margin: "10px 0",
   },
   panelBtn: {
     display: "flex", alignItems: "center", gap: "8px",
     padding: "8px 10px", borderRadius: "8px",
     border: "none", background: "transparent",
-    color: "#4a3728", fontSize: "13px", fontWeight: "600",
+    color: "#3d3d3a", fontSize: "13px", fontWeight: "600",
     cursor: "pointer", textAlign: "left", width: "100%",
     transition: "background 0.15s",
   },

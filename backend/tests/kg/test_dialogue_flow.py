@@ -9,7 +9,9 @@ from graph.kg.models import MeaningIn
 from .base import USER, KgTestCase, at, book, isbn, person
 from .test_recommender import FakeLLM
 
-S = DialogueSettings(max_turns_per_cue=2, phase1_time_limit_min=25, cherished_candidates=3)
+# 第1段階と第2段階の流れを見るテストは、自由に選ぶ段階を切る（その段階は FreeSelectionTest で見る）
+S = DialogueSettings(max_turns_per_cue=2, phase1_time_limit_min=25, cherished_candidates=3, free_selection=False,
+                     system_cues=True)
 MORE = {"message": "もう少し教えてください", "move_on": False}
 NEXT = {"message": "ありがとうございます", "move_on": True}
 FIRST = "『本1』『本2』『本3』『本4』と並んでいますね。この並びについて教えてください。"
@@ -100,7 +102,7 @@ class DialogueFlowTest(KgTestCase):
         self.say(MORE)   # LLM がまだ聞こうとしても、2往復で閉じる
         self.assertTrue(self.flow.reply("S1", "同じ頃に読みました")["cluster_done"])
         c1 = next(c for c in self.cues() if c.isbns[0] == isbn(1))
-        self.assertEqual((c1.status, c1.turns, c1.cue_type), ("closed", 2, "interest"))
+        self.assertEqual((c1.status, c1.turns, c1.cue_type), ("closed", 2, "cluster"))
         with self.assertRaises(DialogueFlowError):
             self.flow.reply("S1", "まだ話す")             # 閉じたきっかけには答えられない
         self.say({"bridge": "お話ありがとうございます。"})
@@ -112,7 +114,7 @@ class DialogueFlowTest(KgTestCase):
         utts = self.repo.session_utterances("S1")
         self.assertEqual([u["cluster_id"] for u in utts[:5]], [c1.id] * 5)
         self.assertEqual([a[1] for a in self.seen], [u["id"] for u in utts])
-        self.assertEqual([e["kind"] for e in self.events("cue_start")], ["interest", "interest"])
+        self.assertEqual([e["kind"] for e in self.events("cue_start")], ["cluster", "cluster"])
         self.assertEqual(self.events("cue_end")[0]["turns"], 2)
         # LLM には今のきっかけの本と残りの往復数だけ（型は渡さない）
         self.assertIn("本1", self.llm.calls[0])
@@ -147,7 +149,7 @@ class DialogueFlowTest(KgTestCase):
         # 型ごとの集計の材料（scripts/cue_metrics.py）
         rows = sorted(self.repo.cue_outcomes([USER]), key=lambda r: r["focal_isbns"])
         self.assertEqual([(r["cue_type"], r["status"], r["turns"], len(r["meanings"])) for r in rows],
-                         [("interest", "answered", 1, 8), ("interest", "skipped", 0, 0)])
+                         [("cluster", "answered", 1, 8), ("cluster", "skipped", 0, 0)])
 
     def test_arrangement_counts_as_answered_but_is_not_a_seed(self):
         self.flow.start(USER, "S1")
@@ -180,6 +182,65 @@ class DialogueFlowTest(KgTestCase):
         self.flow.reply("S1", "うーん")
         self.assertEqual(self.flow.advance("S1")["type"], "cherish")
         self.assertEqual(self.repo.get_session("S1").end_reason, "all_asked")
+
+    def test_starts_with_selection(self):
+        """system_cues = False: 「対話する」で、最初から本棚で選んで話す（システムのきっかけは作らない）。"""
+        from graph.kg.dialogue_flow import FREE_TEXT_START
+        self.flow.s = replace(S, system_cues=False)
+        out = self.flow.start(USER, "S1")
+        self.assertEqual((out["type"], out["message"], self.repo.get_session("S1").phase), ("free", FREE_TEXT_START, 3))
+        self.assertEqual(self.cues(), [])
+        self.assertEqual(self.llm.calls, [])
+        q = self.flow.select("S1", [isbn(1), isbn(2)])
+        self.assertEqual(q["message"], "選んだ『本1』『本2』は、どんなまとまりですか？")
+
+    def test_reselect(self):
+        """選んだ本について話している途中で「選び直す」と、そのきっかけを飛ばして選べる状態に戻る。"""
+        self.flow.s = replace(S, system_cues=False)
+        self.flow.start(USER, "S1")
+        with self.assertRaises(DialogueFlowError):
+            self.flow.reselect("S1")                                  # まだ選んでいない
+        self.flow.select("S1", [isbn(1), isbn(2)])
+        out = self.flow.reselect("S1")
+        self.assertEqual((out["type"], out["message"]), ("free", None))
+        self.assertEqual([c.status for c in self.repo.cues("S1") if c.cue_type == "selected"], ["skipped"])
+        self.assertEqual(self.events("free_reselect")[0]["shown"], 2)
+        q = self.flow.select("S1", [isbn(1)])                         # すぐ選び直せる
+        self.assertEqual(q["message"], "選んだ『本1』は、あなたにとってどんな本ですか？")
+
+    def test_free_selection_after_phase1(self):
+        """第1段階のあと、持ち主が本棚で選んだ本（段をまたいでよい）について問い、何度でも選べる。「次へ」で第2段階。"""
+        self.flow.s = replace(S, free_selection=True)
+        self.flow.start(USER, "S1")
+        self.say(NEXT)
+        self.flow.reply("S1", "全部まとめて旅の本です")
+        self.confirm_all([isbn(n) for n in range(1, 9)])
+        free = self.flow.advance("S1")
+        self.assertEqual((free["type"], self.repo.get_session("S1").phase), ("free", 3))
+        with self.assertRaises(DialogueFlowError):
+            self.flow.select("S1", [])
+        with self.assertRaises(DialogueFlowError):
+            self.flow.select("S1", ["9999999999999"])               # 本棚にない本
+        q = self.flow.select("S1", [isbn(6), isbn(2)])               # 段をまたぐ。読み順に並べる
+        self.assertEqual((q["type"], q["focus_isbns"], q["phase"]), ("question", [isbn(2), isbn(6)], 3))
+        self.assertEqual(q["message"], "選んだ『本2』『本6』は、どんなまとまりですか？")
+        with self.assertRaises(DialogueFlowError):
+            self.flow.select("S1", [isbn(3)])                        # 話している途中は選べない
+        self.say(NEXT)
+        self.assertTrue(self.flow.reply("S1", "旅先で買った本です")["cluster_done"])
+        again = self.flow.advance("S1")
+        self.assertEqual((again["type"], again["message"]), ("free", None))   # 「ほかにもありますか」とは聞かない
+        one = self.flow.select("S1", [isbn(3)])
+        self.assertEqual(one["message"], "選んだ『本3』は、あなたにとってどんな本ですか？")
+        self.say(NEXT)
+        self.flow.reply("S1", "特にないです")
+        out = self.flow.end_free("S1")
+        self.assertEqual((out["type"], self.repo.get_session("S1").phase), ("cherish", 2))
+        self.assertEqual([e["detail"] for e in sorted(self.events("free_select"), key=lambda e: e["round"])],
+                         [f"{isbn(2)},{isbn(6)}", isbn(3)])
+        self.assertEqual(self.events("free_end")[0]["shown"], 2)
+        # 進み具合（第1段階のきっかけ）には、選んだきっかけを数えない
+        self.assertEqual(again["progress"]["total"], 1)   # 2つ目のまとまりは答えありで飛ばした
 
     def to_phase2(self):
         self.flow.start(USER, "S1")

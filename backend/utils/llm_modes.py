@@ -77,7 +77,7 @@ class MockClient:
             return self._facets(messages)
         if "relation" in props and "evidence_id" in props:
             return self._fit(messages)
-        if "quote_id" in props:
+        if "reason_frame" in props:
             return self._reason(messages)
         books = re.findall(r"- (B\d+)「(.+?)」", "\n".join(system_blocks))
         note = messages[-1]["content"] if messages and messages[-1]["role"] == "system" else ""
@@ -166,11 +166,16 @@ class MockClient:
         out = []
         for k, (uid, text) in enumerate(utts[-3:]):
             label = re.sub(r"[。、！？!?\s]+$", "", text)[:20] or "モックの意味づけ"
-            way = ("author" if re.search(r"作家|著者|作者", text) else "design" if re.search(r"色|表紙|大きさ", text)
-                   else "genre" if re.search(r"ジャンル|分野", text) else None)
-            if way and not target and len(books) >= 2:   # 並べ方そのものを答えた → arrangement（本人の言葉のまま）
+            way = "design" if re.search(r"色|表紙|大きさ", text) else None
+            if way and not target and len(books) >= 2:   # アバウトな並べ方を答えた → arrangement（本人の言葉のまま）
                 out.append({"kind": "arrangement", "books": books, "polarity": 1, "theme": None, "reason": label,
                             "utterances": [uid], "quote": text[:40], "confidence": 0.9, "reason_type": way})
+                continue
+            if re.search(r"作家|著者|作者|ジャンル|分野", text) and not target and len(books) >= 2:
+                # 作家・ジャンルでまとめた → 明確な分類なので group（テーマの種類は category）
+                out.append({"kind": "group", "books": books, "polarity": 1, "theme": {"label": label, "kind": "category"},
+                            "reason": label, "utterances": [uid], "quote": text[:40], "confidence": 0.9,
+                            "reason_type": None})
                 continue
             if target:
                 out.append({"kind": "evocation", "books": [target.group(1)]})
@@ -231,24 +236,16 @@ class MockClient:
 
     @staticmethod
     def _reason(messages: list[dict]) -> str:
-        """理由のモック（graph/kg/recommender.py の 4.4.3）。最初の引用の候補と、書誌の関係か内容紹介の文で書く。"""
+        """理由のつなぎのモック（graph/kg/recommender.py の 4.4.3）。部品はサーバーが入れるので、位置の印だけで書く。"""
         data = json.loads(messages[0]["content"]) if messages else {}
-        anchor = re.split(r"\s[:：]\s|[:：]", data.get("anchor", {}).get("title", ""))[0][:14]
-        rels = data.get("relations", [])
-        meaning = next((r["relation_id"] for r in rels if r.get("confirmed") is True), None)
-        bib = next((r["relation_id"] for r in rels
-                    if r.get("type") in ("WRITTEN_BY", "HAS_SUBJECT", "CLASSIFIED_AS", "PART_OF_SERIES")), None)
-        quotes = data.get("quotes") or []
-        evidence = data.get("evidence")
-        content = bool(evidence)
-        grounding = [x for x in (meaning, bib) if x]
-        if quotes:
-            reason = f"『{anchor}』について{{quote}}と話していました。" + \
-                ("この本には{evidence}とあります。" if content else "（モック）この本も近い流れです。")
+        second = (data.get("second") or {}).get("kind") or "bib"
+        if "quote" not in data:          # baseline（本人の言葉がない）
+            frame = "（モック）{book}は、{anchor}と{bib}です。"
+        elif second == "evidence":
+            frame = "{anchor}について{quote}と話していましたね。（モック）{book}は、{evidence}。"
         else:
-            reason = f"『{anchor}』と書誌でつながる本です。（モック）"
-        return json.dumps({"link_type": "content" if content else "bibliographic", "grounding_relation_ids": grounding,
-                           "quote_id": quotes[0]["id"] if quotes else "", "reason": reason}, ensure_ascii=False)
+            frame = "{anchor}について{quote}と話していましたね。（モック）{book}は、{bib}です。"
+        return json.dumps({"reason_frame": frame}, ensure_ascii=False)
 
     @staticmethod
     def _cluster_turn(messages: list[dict]) -> str:

@@ -57,7 +57,7 @@ def get_service():
 
         def term_enricher(m):
             if facets.wanted(m):
-                generate_in_background(facets, m.id, after=lambda: prefetch(m.user_id))
+                generate_in_background(facets, m.id, after=lambda: prefetch(m.user_id), user_id=m.user_id)
 
         _service = MeaningService(repo, llm, get_embedder(), concept_writer=_concept_writer,
                                   term_enricher=term_enricher)
@@ -178,6 +178,51 @@ def resolve(meaning_id: str, isbn: str, body: ResolveRequest,
     _own_meaning(meaning_id, participant_id)
     return _call(get_service().resolve, meaning_id, isbn, body.option, text=body.text, source=body.source,
                  elapsed_ms=body.elapsed_ms)
+
+
+@router.get("/{meaning_id}/addable")
+def addable(meaning_id: str, participant_id: str = Depends(resolve_participant_id)):
+    """「本を足す」で選べる本（本棚の本のうち、この意味づけにまだ入っていない本）。"""
+    _own_meaning(meaning_id, participant_id)
+    return _call(get_service().addable_books, meaning_id)
+
+
+class AddBooksRequest(BaseModel):
+    isbns: list[str]
+    elapsed_ms: int | None = None
+
+
+@router.post("/{meaning_id}/books")
+def add_books(meaning_id: str, body: AddBooksRequest, participant_id: str = Depends(resolve_participant_id)):
+    """持ち主が選んだ本を、同じ分類として足す（3.3）。"""
+    _own_meaning(meaning_id, participant_id)
+    return _call(get_service().add_books, meaning_id, body.isbns, elapsed_ms=body.elapsed_ms)
+
+
+class RefineRequest(BaseModel):
+    isbns: list[str]
+    label: str
+    elapsed_ms: int | None = None
+
+
+@router.post("/{meaning_id}/refine")
+def refine(meaning_id: str, body: RefineRequest, participant_id: str = Depends(resolve_participant_id)):
+    """まとまりの一部の本を、もっと細かい分類として分ける。もとのまとまりは残す（入れ子。3.3）。"""
+    _own_meaning(meaning_id, participant_id)
+    return _call(get_service().refine, meaning_id, body.isbns, body.label, elapsed_ms=body.elapsed_ms)
+
+
+class RestRequest(BaseModel):
+    isbns: list[str]               # まだ細かく分けていない残りの本
+    choice: str                    # vague（なんとなく並べている）/ keep（このままでよい）
+    elapsed_ms: int | None = None
+
+
+@router.post("/{meaning_id}/rest")
+def answer_rest(meaning_id: str, body: RestRequest, participant_id: str = Depends(resolve_participant_id)):
+    """細分化のあとの「残りの本は、どうですか？」への答え（3.3）。"""
+    _own_meaning(meaning_id, participant_id)
+    return _call(get_service().answer_rest, meaning_id, body.isbns, body.choice, elapsed_ms=body.elapsed_ms)
 
 
 @router.get("/{meaning_id}/extension")

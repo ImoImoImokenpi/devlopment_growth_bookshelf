@@ -24,7 +24,8 @@ JUDGE_COLUMNS = ["row_id", "推薦理由", "引用", "もとの発話", "意味�
                  "Q1 引用は本人の話した意味を変えずに使われているか（はい／いいえ）",
                  "Q2 推薦本はその意味づけと本当に関係があるか（はい／いいえ）",
                  "Q3 理由に書かれた本の内容は内容紹介で裏づけられるか（はい／いいえ／内容に触れていない）"]
-KEY_COLUMNS = ["row_id", "recommendation_id", "user_id", "condition", "shown", "batch_id", "link_type"]
+KEY_COLUMNS = ["row_id", "recommendation_id", "user_id", "condition", "shown", "batch_id", "link_type",
+               "reason_source"]
 
 
 def build_rows(recs: list[dict], seed: int = 0) -> tuple[list[dict], list[dict]]:
@@ -44,7 +45,7 @@ def build_rows(recs: list[dict], seed: int = 0) -> tuple[list[dict], list[dict]]
         })
         key.append({"row_id": row_id, "recommendation_id": r["id"], "user_id": r.get("user_id"),
                     "condition": r.get("condition"), "shown": r.get("shown"), "batch_id": r.get("batch_id"),
-                    "link_type": r.get("link_type")})
+                    "link_type": r.get("link_type"), "reason_source": r.get("reason_source")})
     return judge, key
 
 
@@ -56,7 +57,8 @@ def collect(include_practice: bool = False) -> list[dict]:
         WHERE $all OR u.experiment_started_at IS NULL OR r.created_at >= u.experiment_started_at
         OPTIONAL MATCH (r)-[:ANCHORED_AT]->(a:Book)
         RETURN r.id AS id, u.id AS user_id, r.condition AS condition, coalesce(r.shown, true) AS shown,
-               r.batch_id AS batch_id, r.link_type AS link_type, r.reason_text AS reason_text,
+               r.batch_id AS batch_id, r.link_type AS link_type, r.reason_source AS reason_source,
+               r.reason_text AS reason_text,
                r.quoted_text AS quoted_text, a.title AS anchor_title, b.title AS title,
                coalesce(b.description,
                         head(COLLECT { MATCH (d:BookDescription {isbn: b.isbn}) RETURN d.text })) AS description,

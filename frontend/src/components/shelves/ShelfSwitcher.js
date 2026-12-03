@@ -9,23 +9,25 @@
 //     （RESEARCH_KEY）を毎回入れたときだけ使える（被験者が触ってもほかの人の本棚は開けない）
 //
 // 切り替えると画面を読み込み直すので、その前に保存待ちの並びを保存する。
-import { useState } from "react";
+import { useContext, useState } from "react";
+import { createPortal } from "react-dom";
 import { useShelves } from "../../context/ShelvesContext";
-import { useShelfWorkspace } from "../../context/ShelfWorkspaceContext";
+import { ShelfWorkspaceContext } from "../../context/ShelfWorkspaceContext";
 import { getParticipantId, switchParticipant } from "../../utils/participant";
 
 const API = "http://localhost:8000";
 
 // 画面を読み込み直す前に、保存待ちの並びを保存する（10秒待ってまとめて保存しているため）
 function useSaveThen() {
-  const { flushLayoutSync } = useShelfWorkspace();
+  // 本棚の画面の外（本を探す）では、保存待ちの並びはないのでそのまま進む
+  const flushLayoutSync = useContext(ShelfWorkspaceContext)?.flushLayoutSync;
   return async (go) => {
-    try { await flushLayoutSync(); } catch (err) { console.error("並びを保存できませんでした", err); }
+    try { if (flushLayoutSync) await flushLayoutSync(); } catch (err) { console.error("並びを保存できませんでした", err); }
     go();
   };
 }
 
-export default function ShelfSwitcher() {
+export default function ShelfSwitcher({ compact = false }) {
   const { shelves, activeShelf, activeScopeId, createShelf, openShelf: openNow } = useShelves();
   const saveThen = useSaveThen();
   const openShelf = (scopeId) => saveThen(() => openNow(scopeId));
@@ -57,7 +59,7 @@ export default function ShelfSwitcher() {
 
   return (
     <div style={s.wrap}>
-      <button style={{ ...s.current, ...(open ? s.currentOpen : {}) }} onClick={() => (open ? close() : setOpen(true))} title="本棚を切り替える">
+      <button style={{ ...s.current, ...(compact ? s.currentCompact : {}), ...(open ? s.currentOpen : {}) }} onClick={() => (open ? close() : setOpen(true))} title="本棚を切り替える">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <rect x="3" y="3" width="18" height="18" rx="2" /><line x1="3" y1="9" x2="21" y2="9" /><line x1="3" y1="15" x2="21" y2="15" />
         </svg>
@@ -67,7 +69,8 @@ export default function ShelfSwitcher() {
         <span style={s.caret}>▾</span>
       </button>
 
-      {open && <div style={s.backdrop} onClick={close} />}
+      {/* ナビバー（すりガラスの効果で固定配置の基準になる）の外に出すため、body に描く */}
+      {open && createPortal(<div style={s.backdrop} onClick={close} />, document.body)}
       {open && (
         <div style={s.menu}>
           <div style={s.sectionTitle}>本棚</div>
@@ -123,8 +126,8 @@ export default function ShelfSwitcher() {
         </div>
       )}
 
-      {managing && <ShelfManager onClose={() => setManaging(false)} />}
-      {switchingUser && <ParticipantSwitcher onClose={() => setSwitchingUser(false)} />}
+      {managing && createPortal(<ShelfManager onClose={() => setManaging(false)} />, document.body)}
+      {switchingUser && createPortal(<ParticipantSwitcher onClose={() => setSwitchingUser(false)} />, document.body)}
     </div>
   );
 }
@@ -370,56 +373,57 @@ function ParticipantSwitcher({ onClose }) {
 
 const s = {
   userTag: {
-    flexShrink: 0, padding: "1px 8px", borderRadius: 999, background: "#f5efdd", color: "#8a7030",
+    flexShrink: 0, padding: "1px 8px", borderRadius: 999, background: "#f0eee6", color: "#5e5d59",
     fontSize: 11, fontWeight: 700, whiteSpace: "nowrap",
   },
   trialTag: {
     flexShrink: 0, padding: "1px 8px", borderRadius: 999, background: "#e8f0fb", color: "#3b6fb6",
     fontSize: 11, fontWeight: 700, whiteSpace: "nowrap",
   },
-  trialCheck: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#6b5a3e", margin: "8px 0 2px" },
+  trialCheck: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#5e5d59", margin: "8px 0 2px" },
   wrap: { position: "relative" },
   current: {
     display: "inline-flex", alignItems: "center", gap: 8, height: 40, padding: "0 14px",
-    borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff", color: "#4a3728",
-    fontSize: 13.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", maxWidth: 240,
+    borderRadius: 10, border: "1px solid #dedbd1", background: "#fff", color: "#3d3d3a",
+    fontSize: 13.5, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", maxWidth: 240,
   },
-  currentOpen: { background: "#f5efdd", color: "#8a7030" },
+  currentOpen: { background: "#f0eee6", color: "#5e5d59" },
   currentName: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  caret: { fontSize: 10, color: "#a08850" },
+  caret: { fontSize: 10, color: "#8f8d86" },
   backdrop: { position: "fixed", inset: 0, zIndex: 999 },
+  currentCompact: { height: 34, fontSize: 13, padding: "0 12px" },
   menu: {
-    position: "absolute", top: 48, right: 0, zIndex: 1000, minWidth: 260,
-    background: "#fdfcf8", border: "1px solid #ede8da", borderRadius: 14, padding: "12px",
+    position: "absolute", top: "calc(100% + 8px)", right: 0, zIndex: 1000, minWidth: 260,
+    background: "#faf9f5", border: "1px solid #e6e3da", borderRadius: 14, padding: "12px",
     boxShadow: "0 8px 32px rgba(0,0,0,0.12)", display: "flex", flexDirection: "column", gap: 2,
   },
-  sectionTitle: { fontSize: 10, fontWeight: 700, color: "#c9a84c", letterSpacing: "0.1em", margin: "0 0 4px 6px" },
+  sectionTitle: { fontSize: 10, fontWeight: 700, color: "#8f8d86", letterSpacing: "0.1em", margin: "0 0 4px 6px" },
   item: {
     display: "flex", alignItems: "center", gap: 8, width: "100%", padding: "8px 10px",
-    border: "none", borderRadius: 8, background: "transparent", color: "#4a3728",
+    border: "none", borderRadius: 8, background: "transparent", color: "#3d3d3a",
     fontSize: 13, fontWeight: 600, cursor: "pointer", textAlign: "left", fontFamily: "inherit",
   },
-  itemActive: { background: "#f5efdd" },
-  check: { width: 14, color: "#8a7030", fontWeight: 700 },
+  itemActive: { background: "#f0eee6" },
+  check: { width: 14, color: "#5e5d59", fontWeight: 700 },
   itemName: { flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  count: { fontSize: 11.5, color: "#9a8a6a", fontWeight: 500 },
-  divider: { height: 1, background: "#ede8da", margin: "8px 0" },
+  count: { fontSize: 11.5, color: "#8f8d86", fontWeight: 500 },
+  divider: { height: 1, background: "#e6e3da", margin: "8px 0" },
   action: {
     width: "100%", padding: "8px 10px", border: "none", borderRadius: 8, background: "transparent",
-    color: "#8a7030", fontSize: 13, fontWeight: 700, cursor: "pointer", textAlign: "left", fontFamily: "inherit",
+    color: "#5e5d59", fontSize: 13, fontWeight: 700, cursor: "pointer", textAlign: "left", fontFamily: "inherit",
   },
   createForm: { display: "flex", flexDirection: "column", gap: 8, padding: "4px 4px 6px" },
   formRow: { display: "flex", justifyContent: "flex-end", gap: 6 },
   input: {
-    flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid #e0d8c0",
-    fontSize: 13, fontFamily: "inherit", background: "#fff", color: "#4a3728",
+    flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid #dedbd1",
+    fontSize: 13, fontFamily: "inherit", background: "#fff", color: "#3d3d3a",
   },
   primaryBtn: {
-    padding: "7px 14px", borderRadius: 999, border: "none", background: "#c9a84c", color: "#fff",
+    padding: "7px 14px", borderRadius: 10, border: "none", background: "#d97757", color: "#fff",
     fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
   },
   ghostBtn: {
-    padding: "7px 12px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff", color: "#6b5a3e",
+    padding: "7px 12px", borderRadius: 999, border: "1px solid #dedbd1", background: "#fff", color: "#5e5d59",
     fontSize: 12.5, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
   },
   btnOff: { opacity: 0.45, cursor: "default" },
@@ -430,26 +434,26 @@ const s = {
   },
   modal: {
     width: "min(560px, 100%)", maxHeight: "80vh", overflowY: "auto", boxSizing: "border-box",
-    background: "#fdfcf8", borderRadius: 16, padding: "20px 22px", boxShadow: "0 16px 48px rgba(0,0,0,0.25)",
+    background: "#faf9f5", borderRadius: 16, padding: "20px 22px", boxShadow: "0 16px 48px rgba(0,0,0,0.25)",
   },
   modalHead: { display: "flex", alignItems: "center", justifyContent: "space-between" },
-  modalTitle: { fontSize: 16, fontWeight: 700, color: "#4a3728" },
-  closeBtn: { border: "none", background: "transparent", fontSize: 22, color: "#9a8a6a", cursor: "pointer", lineHeight: 1 },
-  note: { fontSize: 12.5, color: "#7a6a4a", lineHeight: 1.6, margin: "8px 0 14px" },
+  modalTitle: { fontSize: 16, fontWeight: 700, color: "#3d3d3a" },
+  closeBtn: { border: "none", background: "transparent", fontSize: 22, color: "#8f8d86", cursor: "pointer", lineHeight: 1 },
+  note: { fontSize: 12.5, color: "#73726c", lineHeight: 1.6, margin: "8px 0 14px" },
   list: { display: "flex", flexDirection: "column", gap: 8 },
   row: {
     display: "flex", alignItems: "center", gap: 12, padding: "12px 14px",
-    border: "1px solid #ede8da", borderRadius: 12, background: "#fff", flexWrap: "wrap",
+    border: "1px solid #e6e3da", borderRadius: 12, background: "#fff", flexWrap: "wrap",
   },
-  rowActive: { borderColor: "#d9c48a", background: "#fffaf0" },
+  rowActive: { borderColor: "#dedbd1", background: "#faf9f5" },
   rowMain: { flex: 1, minWidth: 140 },
-  rowName: { fontSize: 14, fontWeight: 700, color: "#4a3728", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
-  rowMeta: { fontSize: 11.5, color: "#9a8a6a", marginTop: 2 },
-  tag: { fontSize: 10.5, fontWeight: 700, color: "#8a7030", background: "#f5efdd", borderRadius: 999, padding: "2px 8px" },
+  rowName: { fontSize: 14, fontWeight: 700, color: "#3d3d3a", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
+  rowMeta: { fontSize: 11.5, color: "#8f8d86", marginTop: 2 },
+  tag: { fontSize: 10.5, fontWeight: 700, color: "#5e5d59", background: "#f0eee6", borderRadius: 999, padding: "2px 8px" },
   rowActions: { display: "flex", gap: 6, flexWrap: "wrap" },
   rowForm: { display: "flex", gap: 6, width: "100%", alignItems: "center" },
   smallBtn: {
-    padding: "6px 12px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff", color: "#6b5a3e",
+    padding: "6px 12px", borderRadius: 999, border: "1px solid #dedbd1", background: "#fff", color: "#5e5d59",
     fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
   },
   dangerBtn: { color: "#c9506a", borderColor: "#f0c8d0" },

@@ -9,11 +9,13 @@
 //   言い直し（選択肢）       … 言葉が少し違う: LLM が作った言い直しの候補から選ぶか、自分で入力する。
 //                              その本だけ言葉が違う場合に使う。
 //   拡張の提案（チェックボックス＋「あとで」） … 確かめた意味づけに、ほかにも当てはまる本を尋ねる（最大2回）。
+//   細かいまとまり・大きいまとまり・段をまたぐまとまりは、確認のあとに対話パネルの「本棚で選んで話す」で扱う
+//   （このカードでは分けない。2026-12-02）。
 // 自由記述は必須にしない。操作にかかった時間（elapsed_ms）を送り、評価用のログに残す。
 import { useEffect, useRef, useState } from "react";
 
 const API = "http://localhost:8000";
-const ACCENT = "#c9a84c";
+const ACCENT = "#d97757";   // 選んだ本の印（ボタンと同じ粘土色）
 
 async function call(method, path, body) {
   const res = await fetch(`${API}${path}`, {
@@ -42,9 +44,9 @@ const OPTIONS = [
 ];
 
 // 締めくくりで取り出した意味づけの一覧。cards: /meanings/extract の meanings
-// カードごとにチェックを付け（最初はすべて当てはまる）、いちばん下の「完了」を1回押すと、
+// カードごとにチェックを付け（最初はすべて当てはまる）、いちばん下の「これでいい」を1回押すと、
 // まとめて /meanings/{id}/confirm を送って知識グラフに反映する。そのあと、外した本の聞き直し・
-// 拡張の提案が、それぞれのカードに出る。「完了」を押すまでは何も反映しない。
+// 拡張の提案が、それぞれのカードに出る。「これでいい」を押すまでは何も反映しない。
 export default function MeaningReview({ cards, onAddCards, onHover, onConfirmed, onSettled }) {
   // カードごとの答え: 本のある意味づけ { checks: {isbn: bool} } / 本のない意味づけ（value） { applies: bool }
   const [choices, setChoices] = useState({});
@@ -78,8 +80,8 @@ export default function MeaningReview({ cards, onAddCards, onHover, onConfirmed,
   if (!cards.length) return null;
   return (
     <div style={s.review}>
-      <div style={s.reviewTitle}>意味づけを確かめる</div>
-      <div style={s.note}>あなたの言葉から読み取った意味づけです。当てはまらないものだけチェックを外して、最後に「完了」を押してください。</div>
+      <div style={s.reviewTitle}>{pending.length ? "この意味づけでいいですか？" : "意味づけを確かめました"}</div>
+      {pending.length > 0 && <div style={s.note}>あなたの言葉から読み取りました。当てはまらない本があれば、押して外してください。</div>}
       {cards.map(c => (
         <MeaningCard
           key={c.meaning_id}
@@ -96,7 +98,7 @@ export default function MeaningReview({ cards, onAddCards, onHover, onConfirmed,
       {pending.length > 0 && (
         <div style={s.completeRow}>
           <span style={s.hint}>{pending.length}件</span>
-          <button style={s.primary} onClick={complete} disabled={busy}>{busy ? "反映しています…" : "完了"}</button>
+          <button style={s.primary} onClick={complete} disabled={busy}>{busy ? "反映しています…" : "これでいい"}</button>
         </div>
       )}
       {error && <div style={s.error}>{error}</div>}
@@ -108,7 +110,6 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
   const [meaning, setMeaning] = useState(card);
   const [phase, setPhase] = useState("confirm");   // confirm → resolve → done
   const [queue, setQueue] = useState([]);           // 外した本（a〜d を選ぶ）
-  const [extensionIds, setExtensionIds] = useState([]);
   const settledRef = useRef(false);
   const appliedRef = useRef(false);
 
@@ -116,9 +117,10 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
     setPhase("done");
     if (!settledRef.current) { settledRef.current = true; onSettled?.(card.meaning_id); }
   };
-  const afterConfirmed = (res, meaningId) => {
+  const afterConfirmed = (res) => {
+    // 確かめたらすぐ次の意味づけへ進めるよう、ほかに当てはまる本の提案（拡張の提案）はここでは出さない
+    // （持ち主は本棚で好きな本を選んで、いくらでも意味づけできるため）
     onConfirmed?.(res.concept_id, res.new_meaning || res.meaning);
-    setExtensionIds(ids => (ids.includes(meaningId) ? ids : [...ids, meaningId]));
   };
 
   // 「完了」で送った結果を受け取る
@@ -127,7 +129,7 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
     appliedRef.current = true;
     setMeaning(result.meaning);
     if (result.meaning.status === "confirmed") afterConfirmed(result, card.meaning_id);
-    if (result.unresolved?.length) { setQueue(result.unresolved); setPhase("resolve"); } else settle();
+    if (result.unresolved?.length) { setQueue(result.unresolved); setPhase("resolve"); } else settle(result.meaning);
   }, [result]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const resolved = (res) => {
@@ -136,7 +138,7 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
     if (res.created?.length) onAddCards?.(res.created);
     const rest = queue.slice(1);
     setQueue(rest);
-    if (!rest.length) settle();
+    if (!rest.length) settle(res.meaning);
   };
 
   const label = meaning.kind === "value" ? "好み・価値観" : meaning.kind === "group" ? "まとまり"
@@ -157,7 +159,9 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
           </span>
         )}
       </div>
-      <div style={s.text}>{meaning.text || card.text}</div>
+      {!(phase === "done" && meaning.status === "confirmed" && meaning.kind !== "value") && (
+        <div style={s.text}>{meaning.text || card.text}</div>
+      )}
       {card.quote && <div style={s.quote}>あなたの言葉：「{card.quote}」</div>}
       {canEdit && <EditWords meaning={meaning} onDone={(m) => setMeaning(m)} />}
 
@@ -179,19 +183,15 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
         </div>
       )}
       {phase === "confirm" && (card.books?.length ? (
-        <div style={s.checks}>
-          {card.books.map(b => (
-            <label key={b.isbn} style={s.check}>
-              <input
-                type="checkbox"
-                checked={!!choice.checks?.[b.isbn]}
-                disabled={locked}
-                onChange={e => onChoice({ ...choice, checks: { ...choice.checks, [b.isbn]: e.target.checked } })}
-              />
-              {shortTitle(b.title)}
-            </label>
-          ))}
-        </div>
+        <>
+          <div style={t.tiles}>
+            {card.books.map(b => (
+              <BookTile key={b.isbn} title={b.title} on={!!choice.checks?.[b.isbn]}
+                onClick={() => !locked && onChoice({ ...choice, checks: { ...choice.checks, [b.isbn]: !choice.checks?.[b.isbn] } })} />
+            ))}
+          </div>
+          <div style={s.hint}>当てはまらない本は、押してチェックを外してください</div>
+        </>
       ) : (
         <div style={s.checks}>
           <label style={s.check}>
@@ -206,10 +206,99 @@ function MeaningCard({ card, choice, onChoice, result, onHover, onAddCards, onCo
         <ResolveBox key={queue[0].isbn} meaningId={card.meaning_id} book={queue[0]} onDone={resolved} />
       )}
 
-      {extensionIds.map(id => <ExtensionBox key={id} meaningId={id} onHover={onHover} onConfirmed={onConfirmed} />)}
+
+      {phase === "done" && meaning.status === "confirmed" && meaning.kind !== "value" && !meaning.preference && (
+        <div style={t.node}>
+          <div style={t.nodeHead}>
+            <span style={t.rootName}>{meaning.label ? `『${meaning.label}』` : meaning.reason}</span>
+            <span style={t.count}>{(meaning.books || []).filter(b => b.status === "confirmed").length}冊</span>
+          </div>
+          <div style={t.chips}>
+            {(meaning.books || []).filter(b => b.status === "confirmed")
+              .map(b => <span key={b.isbn} style={t.chip}>{shortTitle(b.title)}</span>)}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
+
+// 本のタイル（押して選ぶ・外す）
+function BookTile({ title, on, onClick }) {
+  return (
+    <button type="button" style={{ ...t.tile, ...(on ? t.tileOn : {}) }} onClick={onClick} aria-pressed={on}>
+      <span style={{ ...t.tick, ...(on ? t.tickOn : {}) }}>{on ? "✓" : ""}</span>
+      <span style={t.tileTitle}>{shortTitle(title)}</span>
+    </button>
+  );
+}
+
+const INK = "#1f1e1d";
+const t = {
+  wrap: { marginTop: 10 },
+  node: { padding: "8px 10px", borderRadius: 10, background: "#faf9f5", border: "1px solid #ebe8df" },
+  nodeHead: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" },
+  rootName: { fontSize: 14, fontWeight: 700, color: INK },
+  nodeName: { fontSize: 13, fontWeight: 700, color: INK },
+  nodeNameVague: { fontSize: 12.5, fontWeight: 600, color: "#73726c" },
+  count: { fontSize: 11, color: "#73726c", background: "#fff", border: "1px solid #e6e3da", borderRadius: 999, padding: "0 7px" },
+  actions: { marginLeft: "auto", display: "flex", gap: 4 },
+  mini: {
+    border: "1px solid #e0d2a8", background: "#fff", color: "#5e5d59", borderRadius: 999, fontSize: 11,
+    padding: "2px 9px", cursor: "pointer",
+  },
+  chips: { display: "flex", flexWrap: "wrap", gap: 5, marginTop: 7, alignItems: "center" },
+  chip: { fontSize: 11.5, color: INK, background: "#fff", border: "1px solid #e6e3da", borderRadius: 6, padding: "2px 7px" },
+  chipVague: { fontSize: 11.5, color: "#73726c", background: "#f6f3ec", border: "1px dashed #d9ceb4", borderRadius: 6, padding: "2px 7px" },
+  restLabel: { fontSize: 10.5, color: "#73726c", marginRight: 2 },
+  child: { marginTop: 6, marginLeft: 14, paddingLeft: 10, borderLeft: "2px solid #e6d6a6" },
+  ask: {
+    marginTop: 10, padding: "11px 12px", borderRadius: 12, background: "#fff",
+    border: `1.5px solid ${ACCENT}`, boxShadow: "0 2px 8px rgba(217,119,87,0.18)",
+  },
+  askQ: { fontSize: 13, fontWeight: 700, color: INK, lineHeight: 1.6 },
+  choices: { display: "flex", flexDirection: "column", gap: 6, marginTop: 9 },
+  choice: {
+    display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1, textAlign: "left", cursor: "pointer",
+    padding: "8px 11px", borderRadius: 10, border: "1px solid #e6dcc0", background: "#fffdf7", fontFamily: "inherit",
+  },
+  choiceTitle: { fontSize: 13, fontWeight: 700, color: INK },
+  choiceDesc: { fontSize: 11, color: "#73726c" },
+  editor: {
+    marginTop: 10, padding: "11px 12px", borderRadius: 12, background: "#fff",
+    border: `1.5px solid ${ACCENT}`, boxShadow: "0 2px 8px rgba(217,119,87,0.18)",
+  },
+  editorTitle: { fontSize: 12.5, color: INK, lineHeight: 1.6 },
+  tiles: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginTop: 9 },
+  tile: {
+    display: "flex", alignItems: "center", gap: 7, padding: "7px 8px", borderRadius: 8, cursor: "pointer",
+    border: "1px solid #e6dcc0", background: "#fffdf7", textAlign: "left", fontFamily: "inherit",
+  },
+  tileOn: { border: `1.5px solid ${ACCENT}`, background: "#fbeee8" },
+  tick: {
+    width: 16, height: 16, flexShrink: 0, borderRadius: 4, border: "1.5px solid #d3c49c", fontSize: 11, lineHeight: "13px",
+    textAlign: "center", color: "#fff", background: "#fff",
+  },
+  tickOn: { background: ACCENT, borderColor: ACCENT },
+  tileTitle: { fontSize: 12, color: INK, lineHeight: 1.35, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  field: { display: "block", marginTop: 10 },
+  fieldLabel: { display: "block", fontSize: 11, fontWeight: 700, color: "#5e5d59", marginBottom: 3 },
+  input: {
+    width: "100%", boxSizing: "border-box", padding: "7px 9px", borderRadius: 8, border: "1px solid #dedbd1",
+    fontSize: 13, fontFamily: "inherit", color: INK, background: "#fff",
+  },
+  editorFoot: { display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 10 },
+  ghost: { background: "none", border: "none", color: "#8f8d86", fontSize: 12, cursor: "pointer", padding: 0 },
+  primary: {
+    padding: "7px 16px", borderRadius: 999, border: "none", background: ACCENT, color: "#fff",
+    fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+  },
+  disabled: { opacity: 0.45, cursor: "default" },
+  why: { fontSize: 11, color: "#b5583a", marginTop: 6, textAlign: "right" },
+  finishRow: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 12 },
+  muted: { fontSize: 11, color: "#73726c" },
+  error: { fontSize: 11.5, color: "#b23b3b", marginTop: 6 },
+};
 
 // 確認の画面の「言葉を直す」: 本のチェックはそのままで、ラベルの言い方だけを直す（POST /meanings/{id}/relabel・confirm: false）
 function EditWords({ meaning, onDone }) {
@@ -398,40 +487,41 @@ export function ExtensionBox({ meaningId, initial, onHover, onConfirmed }) {
 
 const s = {
   review: {
-    margin: "4px 0 14px", padding: "12px 12px 4px", borderRadius: 14,
-    background: "#fdf8ea", border: `1.5px solid ${ACCENT}`,
+    margin: "0 0 18px", padding: "14px 14px 6px", borderRadius: 14,
+    background: "#fff", border: "1px solid #e6e3da", boxShadow: "0 1px 2px rgba(0,0,0,0.03), 0 4px 14px rgba(0,0,0,0.04)",
   },
-  reviewTitle: { fontFamily: "serif", fontSize: 14, fontWeight: 700, color: "#2a1f0e", marginBottom: 4 },
-  note: { fontSize: 11.5, color: "#7a6a50", lineHeight: 1.6, marginBottom: 12 },
-  card: { padding: "8px 10px", borderRadius: 10, marginBottom: 8, background: "#fff", border: "1px solid #ede3c6" },
+  reviewTitle: { fontSize: 14.5, fontWeight: 600, color: INK, marginBottom: 4 },
+  note: { fontSize: 12, color: "#73726c", lineHeight: 1.6, marginBottom: 12 },
+  card: { padding: "8px 2px", borderRadius: 0, marginBottom: 8, background: "transparent", border: "none" },
   cardOff: { opacity: 0.55 },
   completeRow: { display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, margin: "4px 0 10px" },
   head: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
-  kindTag: { padding: "1px 8px", borderRadius: 999, background: "#f3ead0", color: "#7a6430", fontSize: 10.5, fontWeight: 700 },
+  kindTag: { padding: "1px 8px", borderRadius: 6, background: "#f0eee6", color: "#5e5d59", fontSize: 10.5, fontWeight: 600 },
   negTag: { padding: "1px 8px", borderRadius: 999, background: "#f6e3e3", color: "#9a3b3b", fontSize: 10.5, fontWeight: 700 },
   statusText: { fontSize: 12, color: "#2e7d32", marginLeft: "auto" },
-  text: { fontSize: 13, fontWeight: 700, color: "#2a1f0e", lineHeight: 1.6, marginTop: 6 },
-  quote: { fontSize: 11.5, color: "#7a6a50", lineHeight: 1.6, marginTop: 4 },
+  text: { fontSize: 13, fontWeight: 700, color: "#1f1e1d", lineHeight: 1.6, marginTop: 6 },
+  quote: { fontSize: 11.5, color: "#73726c", lineHeight: 1.6, marginTop: 4 },
   checks: { display: "flex", flexDirection: "column", gap: 6, marginTop: 10 },
   options: { display: "flex", flexDirection: "column", gap: 6, marginTop: 8 },
-  check: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#3d3020", cursor: "pointer" },
+  check: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#3d3d3a", cursor: "pointer" },
   row: { display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end" },
   primary: {
-    padding: "6px 16px", borderRadius: 999, border: "none", background: ACCENT, color: "#fff",
-    fontSize: 12, fontWeight: 700, cursor: "pointer",
+    padding: "7px 16px", borderRadius: 10, border: "none", background: "#d97757", color: "#fff",
+    fontSize: 12.5, fontWeight: 600, cursor: "pointer",
   },
   secondary: {
-    padding: "5px 12px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff",
-    color: "#6b5a3e", fontSize: 12, fontWeight: 600, cursor: "pointer",
+    padding: "6px 12px", borderRadius: 10, border: "1px solid #e6e3da", background: "#fff",
+    color: INK, fontSize: 12, fontWeight: 500, cursor: "pointer",
   },
-  link: { background: "none", border: "none", color: "#9a8b76", fontSize: 12, cursor: "pointer", padding: 0, marginRight: "auto" },
+  link: { background: "none", border: "none", color: "#8f8d86", fontSize: 12, cursor: "pointer", padding: 0, marginRight: "auto" },
+  nested: { marginTop: 8, marginLeft: 12, paddingLeft: 10, borderLeft: "2px solid #e0d2a8" },
   sub: { marginTop: 10, padding: "10px 12px", borderRadius: 8, background: "#fffdf6", border: "1px dashed #e0d2a8" },
-  subTitle: { fontSize: 12.5, fontWeight: 700, color: "#2a1f0e", lineHeight: 1.6 },
-  question: { fontSize: 12.5, color: "#3d3020", lineHeight: 1.6, margin: "6px 0" },
+  subTitle: { fontSize: 12.5, fontWeight: 700, color: "#1f1e1d", lineHeight: 1.6 },
+  question: { fontSize: 12.5, color: "#3d3d3a", lineHeight: 1.6, margin: "6px 0" },
   input: {
-    width: "100%", boxSizing: "border-box", padding: "6px 8px", borderRadius: 8, border: "1px solid #e0d8c0",
-    fontSize: 13, fontFamily: "inherit", color: "#2a1f0e", background: "#fff", marginTop: 4,
+    width: "100%", boxSizing: "border-box", padding: "6px 8px", borderRadius: 8, border: "1px solid #dedbd1",
+    fontSize: 13, fontFamily: "inherit", color: "#1f1e1d", background: "#fff", marginTop: 4,
   },
-  hint: { fontSize: 11.5, color: "#7a6a50", marginTop: 8 },
+  hint: { fontSize: 11.5, color: "#73726c", marginTop: 8 },
   error: { fontSize: 11.5, color: "#b23b3b", marginTop: 6 },
 };

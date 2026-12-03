@@ -1,7 +1,12 @@
-"""問いのきっかけ（Cue）の一覧を作る（docs/育つ本棚_実装定義.md 第5部 5.2）。
+"""問いのきっかけ（Cue）と、並び方の型（パターン）を本棚から見つける（docs/育つ本棚_実装定義.md 第5部 5.2）。
 
-卒業研究で見られた7つの並び方の型を、本棚のデータから決まった手順で見つける。型はシステムがどこを聞くかを
-決めるためだけに使い、問いの文にも LLM にも出さない（5.5）。同じ本棚からは、何度作っても同じ一覧になる。
+【変更：2026-12-02 まとまりで聞く】問いのきっかけは「まとまり」（cue_type = cluster）だけにした（detect_cues）。
+まとまり = 同じ段で、空きマスで区切られるまで続く本の並び（空きがなければ段まるごと。冊数で分けない）。
+持ち主はまとまり全体について語り、確かめたあとに、自分で細かく分けていく（入れ子。3.3 の分け直し）。
+
+下の7つの型は、問いには使わず、解釈に使う（detect_patterns）。確かめた意味づけがどの型の並びに当たるかを見て、
+推薦でどの道で探すとよいかを決める（第4部 4.4.1 の型による探し方）。型は問いの文にも LLM にも出さない（5.5）。
+同じ本棚からは、何度作っても同じ一覧になる。
 
 隣どうしは、知識グラフに保存してある「隣り合う」（ADJACENT_TO。今の並び）で決める。空きマスを挟んだ本や、
 あいだに眠っている本がある本は隣り合わないので、並びはそこで切れる（切れた先は別の並びとして扱う）。
@@ -78,16 +83,10 @@ def _runs(row: list[str], linked) -> list[list[str]]:
     return out
 
 
-def detect_cues(books: list[dict], material: dict[str, dict], explain, colors: dict[str, list[float]],
-                settings: DialogueSettings, adjacent=None) -> list[dict]:
-    """きっかけの一覧（聞く順）: [{cue_type, isbns, focal_isbns, priority, reading_order}]。
-    books: 段・位置のある本（shelf_books）。material: isbn → {authors, ndc}。
-    explain(pairs) → 組ごとの「説明できる」得点の一覧。colors: isbn → Lab。
-    adjacent: 隣り合う本の組（repository.shelf_adjacency）。None なら同じ段で位置の続く本を隣とみなす（テスト用）。"""
-    s = settings
+def _rows(books: list[dict], adjacent=None) -> tuple[list[list[str]], dict[str, int]]:
+    """同じ段で隣り合う本が続く範囲（空きマス・眠っている本のところで切れる）と、本棚の読み順。"""
     order = sorted((b for b in books if b.get("tier") is not None), key=lambda b: (b["tier"], b["position"], b["isbn"]))
     reading = {b["isbn"]: n for n, b in enumerate(order)}
-    # 並び: 同じ段で、隣り合う本が続く範囲（空きマス・眠っている本のところで切れる）
     adj = None if adjacent is None else {frozenset(p) for p in adjacent}
     pos = {b["isbn"]: (b["tier"], b["position"]) for b in order}
     rows_list: list[list[str]] = []
@@ -100,6 +99,26 @@ def detect_cues(books: list[dict], material: dict[str, dict], explain, colors: d
             rows_list[-1].append(i)
         else:
             rows_list.append([i])
+    return rows_list, reading
+
+
+def detect_cues(books: list[dict], adjacent=None) -> list[dict]:
+    """問いのきっかけの一覧（聞く順）: まとまりごとに1つ（cue_type = cluster。本はまとまりの全部で、焦点も全部）。
+    聞く順は本棚の読み順（上の段から、左から右へ）。"""
+    rows_list, reading = _rows(books, adjacent)
+    return [{"cue_type": "cluster", "isbns": r, "focal_isbns": list(r), "priority": CUE_PRIORITY["cluster"],
+             "reading_order": reading[r[0]]} for r in rows_list]
+
+
+def detect_patterns(books: list[dict], material: dict[str, dict], explain, colors: dict[str, list[float]],
+                    settings: DialogueSettings, adjacent=None) -> list[dict]:
+    """並び方の型の一覧（解釈用）: [{cue_type, isbns, focal_isbns, priority, reading_order}]。
+    books: 段・位置のある本（shelf_books）。material: isbn → {authors, ndc}。
+    explain(pairs) → 組ごとの「説明できる」得点の一覧。colors: isbn → Lab。
+    adjacent: 隣り合う本の組（repository.shelf_adjacency）。None なら同じ段で位置の続く本を隣とみなす（テスト用）。"""
+    s = settings
+    order = sorted((b for b in books if b.get("tier") is not None), key=lambda b: (b["tier"], b["position"], b["isbn"]))
+    rows_list, reading = _rows(books, adjacent)
 
     # 隣どうし（と、浮いているものの判定に使う1冊とばしの組）の「説明できる」得点
     pairs = sorted({(r[i], r[i + 1]) for r in rows_list for i in range(len(r) - 1)}
@@ -203,14 +222,39 @@ def detect_cues(books: list[dict], material: dict[str, dict], explain, colors: d
 
 def find_cues(repo, user_id: str, settings: DialogueSettings | None = None,
               colors: dict[str, list[float]] | None = None) -> list[dict]:
-    """問いのきっかけの一覧（保存する形。聞く順の order・id・status つき）。
-    colors: isbn → 表紙の平均色（Lab。SQLite の registered_books.cover_lab）。なければデザインの型は出ない。"""
+    """問いのきっかけの一覧（保存する形。聞く順の order・id・status つき）。まとまりごとに1つ。"""
+    books = [b for b in repo.shelf_books(user_id) if b["tier"] is not None]
+    if not books:
+        return []
+    cues = detect_cues(books, adjacent=repo.shelf_adjacency(user_id))
+    for n, c in enumerate(cues):
+        c.update({"id": str(uuid.uuid4()), "order": n, "status": "pending"})
+    return cues
+
+
+def find_patterns(repo, user_id: str, settings: DialogueSettings | None = None,
+                  colors: dict[str, list[float]] | None = None) -> list[dict]:
+    """今の本棚の並び方の型（解釈用）。colors: isbn → 表紙の平均色（Lab）。なければデザインの型は出ない。"""
     s = settings or load_dialogue_settings()
     books = [b for b in repo.shelf_books(user_id) if b["tier"] is not None]
     if not books:
         return []
-    cues = detect_cues(books, repo.shelf_bib_material(user_id), repo.pair_explainability, colors or {}, s,
-                       adjacent=repo.shelf_adjacency(user_id))
-    for n, c in enumerate(cues):
-        c.update({"id": str(uuid.uuid4()), "order": n, "status": "pending"})
-    return cues
+    return detect_patterns(books, repo.shelf_bib_material(user_id), repo.pair_explainability, colors or {}, s,
+                           adjacent=repo.shelf_adjacency(user_id))
+
+
+def meaning_patterns(patterns: list[dict], meaning_books: dict[str, set[str]]) -> dict[str, list[str]]:
+    """意味づけごとに当たる型: 型の焦点の本の半分以上が、その意味づけの本に入っていれば当たる
+    （浮いているもの・変わり目のように焦点が1〜2冊の型は、焦点がすべて入っているとき）。型の優先の順。"""
+    out: dict[str, list[str]] = {}
+    for mid, books in meaning_books.items():
+        hit = []
+        for p in patterns:
+            focal = set(p["focal_isbns"])
+            n = len(focal & books)
+            need = len(focal) if len(focal) <= 2 else (len(focal) + 1) // 2
+            if focal and n >= need and p["cue_type"] not in hit:
+                hit.append(p["cue_type"])
+        if hit:
+            out[mid] = sorted(hit, key=lambda t: CUE_PRIORITY.get(t, 99))
+    return out

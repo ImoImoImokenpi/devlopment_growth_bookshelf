@@ -46,11 +46,22 @@ def get_recommender():
         from graph.kg.recommender import Recommender
         from graph.kg.sync import get_repository
         from utils.llm_provider import get_llm_client
-        _recommender = Recommender(get_repository(), get_llm_client(), cover=_cover_from_thread)
+        _recommender = Recommender(get_repository(), get_llm_client(), cover=_cover_from_thread,
+                                   patterns=_shelf_patterns)
     return _recommender
 
 
 _main_loop: asyncio.AbstractEventLoop | None = None   # /generate が覚えるアプリのイベントループ
+
+
+def _shelf_patterns(user_id: str) -> list[dict]:
+    """今の本棚の並び方の型（型による探し方。graph/kg/dialogue_plan.find_patterns）。"""
+    from graph.kg.dialogue_plan import find_patterns
+    from graph.kg.sync import get_repository
+    from routers.dialogue import shelf_colors
+    repo = get_repository()
+    isbns = [b["isbn"] for b in repo.shelf_books(user_id) if b["tier"] is not None]
+    return find_patterns(repo, user_id, colors=shelf_colors(isbns) if isbns else {})
 
 
 def _cover_from_thread(isbn: str) -> str | None:
@@ -220,10 +231,20 @@ async def generate(background_tasks: BackgroundTasks, progress_id: str | None = 
     await run_in_threadpool(_call, _sync_kg, db, participant_id)
     batch_id = str(uuid.uuid4())
     seed_isbns = await run_in_threadpool(_asked_isbns, session_id)
+    # 確かめたばかりの意味づけの観点の生成と、推薦の先回りが裏で動いていれば、終わるのを待つ（4.9）。
+    # 待たずに始めると、最後の意味づけの観点が入らず、先回りと同じ NDL の問い合わせを二重に投げて遅くなる
+    from graph.kg import facets as facet_jobs
+    waited = None
+    if facet_jobs.busy(participant_id):
+        report(4, 8, "あなたの意味づけから、本を探す準備をしています")
+        waited = await run_in_threadpool(facet_jobs.wait_idle, participant_id,
+                                         get_recommender().settings.background_wait_seconds)
+        logger.info("推薦の前に裏の処理を待ちました %s: %s", participant_id, waited)
+
     def make_proposed() -> list[dict]:
         try:
             return get_recommender().recommend(participant_id, report, condition="proposed", shown=True,
-                                               batch_id=batch_id, session_id=session_id)
+                                               batch_id=batch_id, session_id=session_id, waited=waited)
         except RecommendError as e:   # 起点・候補がない（RecommendationRun に no_seeds などで残る）
             logger.info("推薦を作れませんでした %s: %s", participant_id, e)
             return []

@@ -22,10 +22,8 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import { REC_PROGRESS_CSS, SEEK_GREEN, SeekRing, useCreepingPct } from "./recommend/RecProgress";
 import { useNavigate } from "react-router-dom";
 import { MyBookshelfContext } from "../context/MyBookshelfContext";
-import { MyHandContext } from "../context/MyHandContext";
 import { useShelfWorkspace } from "../context/ShelfWorkspaceContext";
 import ShelfSizeAdjuster from "./ShelfSizeAdjuster";
-import { FEATURES } from "../config/features";
 import RecommendationCard, { fetchShelfRecommendations } from "./recommend/Provisional";
 
 const API = "http://localhost:8000";
@@ -41,7 +39,7 @@ const PALETTES = [
   { bg: "#1a1a2e", text: "#e8d5a3" }, { bg: "#2d1b33", text: "#f0e6d3" },
   { bg: "#0d2137", text: "#cce5f0" }, { bg: "#1e3a2f", text: "#d4edd8" },
   { bg: "#3b1f0e", text: "#f5dfc5" }, { bg: "#1f2d3d", text: "#d8e4ec" },
-  { bg: "#3d1f1f", text: "#f5d5d5" }, { bg: "#f5f0e8", text: "#2a2018" },
+  { bg: "#3d1f1f", text: "#f5d5d5" }, { bg: "#f0eee6", text: "#2a2018" },
 ];
 const RECOMMENDED = { badge: "#b8923a" };
 
@@ -150,7 +148,7 @@ export default function GridShelfView() {
   const { myBookshelf, fetchBookshelf, removeBook, period } = useContext(MyBookshelfContext);
   const {
     focusIsbn, setFocusIsbn,
-    highlightIsbns, conceptHighlights,
+    highlightIsbns, conceptHighlights, talkPick, toggleTalkPick,
     connections, toggleConnectionKind, clearConnections,
     flushLayoutSyncRef, dialogueSessionIdRef, recFx,
     gridSizePct, setGridSizePct,
@@ -609,6 +607,13 @@ export default function GridShelfView() {
   // 詳細を開いている本 → 対話で話題にした本 の順に印を付ける。
   const { marks, dimOthers } = useMemo(() => {
     const layers = Object.values(conceptHighlights || {});
+    // 対話の「本棚で選んで話す」: 選んだ本を粘土色で囲む（ほかは沈めない。選びやすいように）
+    if (talkPick?.active) {
+      const m = {};
+      talkPick.isbns.forEach(i => { m[i] = { color: "#d97757", dashed: false, width: 4 }; });
+      layers.forEach(l => (l.isbns || []).forEach(i => { if (!m[i]) m[i] = { color: l.color, dashed: true, width: 3 }; }));
+      return { marks: m, dimOthers: false };
+    }
     if (layers.length) {
       const m = {};
       layers.forEach(l => (l.isbns || []).forEach(i => { if (!m[i]) m[i] = { color: l.color, dashed: false, width: 3 }; }));
@@ -625,7 +630,7 @@ export default function GridShelfView() {
     const m = {};
     (highlightIsbns || []).forEach(i => { m[i] = { color: "#ff9d3d", dashed: true, width: 3 }; });
     return { marks: m, dimOthers: false };
-  }, [conceptHighlights, connections, connLinks, focusIsbn, highlightIsbns]);
+  }, [conceptHighlights, connections, connLinks, focusIsbn, highlightIsbns, talkPick]);
 
   // 1行ずつ、マスの並びの下に棚板を敷く
   const rowsView = [];
@@ -660,6 +665,7 @@ export default function GridShelfView() {
               selected={selectedIds.has(tb.id)}
               onHover={connections ? (on) => setHoverIsbn(on ? tb.isbn : (h => (h === tb.isbn ? null : h))) : undefined}
               onClick={(e) => {
+                if (talkPick?.active) { toggleTalkPick(tb.isbn); return; }   // 対話で話す本を選ぶ
                 if (tb.recommendation_id && tb.is_new) setOpenRecBook(tb);   // 推薦で配置した新しい本は理由を出す
                 else if (e.shiftKey || e.ctrlKey || e.metaKey) toggleSelect(tb.id);
                 else setFocusIsbn(tb.isbn);
@@ -753,16 +759,13 @@ export default function GridShelfView() {
             <button style={s.bulkBtn} onClick={clearSelection}>選択を解除</button>
           </div>
         )}
-        <span style={{ flex: 1 }} />
-        {period === "present" && FEATURES.researchLinks && (
-          <a style={s.researchLink} href="/research/recommendations" target="_blank" rel="noopener noreferrer"
-             title="推薦がどのロジックで選ばれたかを見る（研究者用・新しいタブ）">推薦のロジック ↗</a>
-        )}
+        <span style={{ flex: 1, minWidth: 8 }} />
         {saveState && (
           <span style={{ ...s.saveState, ...(saveState === "error" ? s.saveStateError : {}) }} title="並べ替えは自動で保存されます">
             {{ pending: "保存待ち…", saving: "保存しています…", saved: "並びを保存しました ✓", error: "保存できませんでした" }[saveState]}
           </span>
         )}
+        <span style={s.toolFixed}>
         <span style={s.toolLabel}>大きさ</span>
         <ShelfSizeAdjuster value={gridSizePct} onChange={setGridSizePct} min={50} max={100} step={10} />
         <span style={s.toolLabel}>1行の冊数</span>
@@ -781,6 +784,7 @@ export default function GridShelfView() {
           title="1行の冊数を増やす"
           aria-label="1行の冊数を増やす"
         >＋</button>
+        </span>
       </div>
       <div ref={shelfRef} style={{ ...s.shelf, width: `${gridSizePct}%`, margin: "0 auto", boxSizing: "border-box" }}>
         {rowsView}
@@ -867,30 +871,12 @@ export default function GridShelfView() {
 }
 
 // 本棚が空のとき、真ん中に出す入口。書名を入れればそのまま「本を探す」で結果が出る。
-// 手元に取っておいた本があれば、ここからまとめて並べられる
 function EmptyShelf() {
   const navigate = useNavigate();
-  const { myHand, refreshMyHand } = useContext(MyHandContext);
-  const { fetchBookshelf, period } = useContext(MyBookshelfContext);
   const [q, setQ] = useState("");
-  const [busy, setBusy] = useState(false);
   const go = (e) => {
     e.preventDefault();
     navigate(q.trim() ? `/Search?q=${encodeURIComponent(q.trim())}` : "/Search");
-  };
-  const shelveHand = async () => {
-    if (busy || !myHand.length) return;
-    setBusy(true);
-    try {
-      await fetch(`${API}/books/add_from_hand?period=${period}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isbns: myHand.map(b => b.isbn) }),
-      });
-      await Promise.all([fetchBookshelf(), refreshMyHand()]);
-    } finally {
-      setBusy(false);
-    }
   };
   return (
     <div style={s.emptyWrap} data-no-marquee>
@@ -908,11 +894,6 @@ function EmptyShelf() {
           />
           <button type="submit" style={s.emptyBtn}>本を探す</button>
         </form>
-        {myHand.length > 0 && (
-          <button style={s.emptyHandBtn} onClick={shelveHand} disabled={busy}>
-            {busy ? "並べています…" : `手元の本 ${myHand.length}冊を並べる`}
-          </button>
-        )}
       </div>
     </div>
   );
@@ -1116,11 +1097,11 @@ function BookTile({ book, mark, dimmed, dragging, hidden, arrived, fx, selected,
 const s = {
   wrap: { position: "relative", width: "100%", margin: "0 auto", padding: "4px 4px 96px", boxSizing: "border-box" },
   toolbar: {
-    display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap",
-    margin: "0 0 10px",
+    display: "flex", alignItems: "center", gap: 8, flexWrap: "nowrap", minWidth: 0,
+    margin: "0 0 10px", whiteSpace: "nowrap",
   },
-  saveState: { fontSize: 11.5, color: "#8a9a7a", marginRight: 6, whiteSpace: "nowrap" },
-  researchLink: { fontSize: 11.5, color: "#6b5a3e", marginRight: 8, whiteSpace: "nowrap" },
+  toolFixed: { display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 },
+  saveState: { fontSize: 11.5, color: "#8a9a7a", marginRight: 6, whiteSpace: "nowrap", flexShrink: 0 },
   saveStateError: { color: "#b3261e" },
   undo: {
     position: "fixed", left: "50%", bottom: 28, transform: "translateX(-50%)", zIndex: 2500,
@@ -1133,18 +1114,18 @@ const s = {
     fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
   },
   undoBar: { position: "absolute", left: 0, bottom: 0, height: 3, width: "100%", background: "#f1d98a" },
-  selectHint: { fontSize: 11.5, color: "#a08a66" },
+  selectHint: { fontSize: 11.5, color: "#a3a199", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" },
   marquee: {
     position: "absolute", zIndex: 20, pointerEvents: "none",
     border: "1.5px solid #3a7bd5", background: "rgba(58,123,213,0.12)", borderRadius: 4,
   },
   bulkBar: {
-    display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap",
+    display: "flex", alignItems: "center", gap: 8, flexWrap: "nowrap", minWidth: 0, overflow: "hidden",
     padding: "4px 6px 4px 12px", borderRadius: 999, background: "#eaf2fd", border: "1px solid #c7dbf7",
   },
-  bulkCount: { fontSize: 12, fontWeight: 700, color: "#2a5ea8" },
-  bulkHint: { fontSize: 11, color: "#5a7fb5" },
-  bulkBtn: {
+  bulkCount: { fontSize: 12, fontWeight: 700, color: "#2a5ea8", flexShrink: 0 },
+  bulkHint: { fontSize: 11, color: "#5a7fb5", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" },
+  bulkBtn: { flexShrink: 0,
     height: 26, padding: "0 10px", borderRadius: 999, border: "1px solid #c7dbf7", background: "#fff",
     color: "#2a5ea8", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit",
   },
@@ -1156,10 +1137,10 @@ const s = {
     background: "#3a7bd5", color: "#fff", fontSize: 11, fontWeight: 700, lineHeight: "18px", textAlign: "center",
     boxShadow: "0 1px 3px rgba(0,0,0,0.4)", pointerEvents: "none",
   },
-  toolLabel: { fontSize: 12, fontWeight: 700, color: "#8a7030", marginRight: 2 },
+  toolLabel: { fontSize: 12, fontWeight: 700, color: "#5e5d59", marginRight: 2 },
   stepBtn: {
-    width: 28, height: 28, borderRadius: "50%", border: "1px solid #e0d8c0",
-    background: "#fff", color: "#6b5a3e", fontSize: 15, fontWeight: 700, lineHeight: 1,
+    width: 28, height: 28, borderRadius: "50%", border: "1px solid #dedbd1",
+    background: "#fff", color: "#5e5d59", fontSize: 15, fontWeight: 700, lineHeight: 1,
     cursor: "pointer", fontFamily: "inherit", padding: 0,
   },
   stepBtnOff: { opacity: 0.4, cursor: "default" },
@@ -1173,20 +1154,20 @@ const s = {
     background: "rgba(253,250,242,0.97)", boxShadow: "0 12px 36px rgba(0,0,0,0.35)", textAlign: "center",
   },
   emptyIcon: { fontSize: 30, marginBottom: 6 },
-  emptyTitle: { fontFamily: "serif", fontSize: 18, fontWeight: 700, color: "#2a1f0e" },
-  emptyText: { fontSize: 13, color: "#8a7a5a", margin: "4px 0 16px" },
+  emptyTitle: { fontFamily: "serif", fontSize: 18, fontWeight: 700, color: "#1f1e1d" },
+  emptyText: { fontSize: 13, color: "#73726c", margin: "4px 0 16px" },
   emptyForm: { display: "flex", gap: 8 },
   emptyInput: {
-    flex: 1, minWidth: 0, padding: "11px 14px", borderRadius: 999, border: "1px solid #d0c4a8",
+    flex: 1, minWidth: 0, padding: "11px 14px", borderRadius: 999, border: "1px solid #d4d1c7",
     fontSize: 14, background: "#fff", outline: "none", fontFamily: "inherit",
   },
   emptyBtn: {
-    padding: "11px 20px", borderRadius: 999, border: "none", background: "#c9a84c", color: "#fff",
+    padding: "11px 20px", borderRadius: 10, border: "none", background: "#d97757", color: "#fff",
     fontSize: 14, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
   },
   emptyHandBtn: {
-    marginTop: 12, padding: "8px 16px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff",
-    color: "#6b5a3e", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+    marginTop: 12, padding: "8px 16px", borderRadius: 999, border: "1px solid #dedbd1", background: "#fff",
+    color: "#5e5d59", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
   },
   // 本棚の外枠（暗い奥板と左右の側板）。中の行ごとに棚板で仕切る
   // 画面の下に浮かべる（ドラッグ中はゴミ箱が同じ場所に出るので隠す）
@@ -1208,14 +1189,14 @@ const s = {
     position: "absolute", transform: "translateY(-50%)", zIndex: 6, pointerEvents: "none",
     maxWidth: 260, padding: "8px 11px", borderRadius: 10,
     background: "rgba(255,252,246,0.97)", boxShadow: "0 6px 20px rgba(0,0,0,0.35)",
-    fontSize: 12, color: "#3d3020", lineHeight: 1.6,
+    fontSize: 12, color: "#3d3d3a", lineHeight: 1.6,
   },
-  tipTitle: { fontFamily: "serif", fontWeight: 700, fontSize: 13, color: "#2a1f0e", marginBottom: 4 },
+  tipTitle: { fontFamily: "serif", fontWeight: 700, fontSize: 13, color: "#1f1e1d", marginBottom: 4 },
   tipRow: { display: "flex", alignItems: "flex-start", gap: 6 },
   legendCount: { fontSize: 12, color: "#9a7a52" },
   legendClose: {
     width: 24, height: 24, borderRadius: "50%", border: "none", background: "#f2e6d2",
-    color: "#6b5a3e", cursor: "pointer", fontSize: 11, lineHeight: 1,
+    color: "#5e5d59", cursor: "pointer", fontSize: 11, lineHeight: 1,
   },
   legendChips: { display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 },
   legendChip: {
@@ -1223,10 +1204,10 @@ const s = {
     borderRadius: 999, border: "2px solid", background: "#fff", color: "#4a3728",
     fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", maxWidth: "100%",
   },
-  legendChipOff: { borderColor: "#e5ded0", color: "#a99c86" },
+  legendChipOff: { borderColor: "#e6e3da", color: "#a99c86" },
   legendDot: { width: 10, height: 10, borderRadius: "50%", border: "2px solid", flexShrink: 0 },
   legendKind: { fontSize: 10.5, color: "#9a7a52", fontWeight: 700 },
-  legendNum: { fontSize: 11, color: "#9a8b76", fontWeight: 500 },
+  legendNum: { fontSize: 11, color: "#8f8d86", fontWeight: 500 },
   legendHint: { fontSize: 11.5, color: "#9a7a52", marginBottom: 8 },
   seek: {
     position: "sticky", bottom: 22, zIndex: 1500, margin: "14px auto 0", width: "min(360px, 100%)",

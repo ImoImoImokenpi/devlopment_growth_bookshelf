@@ -1124,6 +1124,28 @@ class KnowledgeGraphRepository:
             {"gid": group_id, "eid": evocation_id, "at": _utc(at)},
         )
 
+    def set_meaning_patterns(self, patterns: dict[str, list[str]]) -> None:
+        """意味づけが当たる並び方の型を Meaning.patterns に残す（解釈用。推薦のたびに今の並びで付け直す）。"""
+        if not patterns:
+            return
+        self._run(
+            """
+            UNWIND $rows AS r
+            MATCH (m:Meaning {id: r.id}) SET m.patterns = r.patterns
+            """,
+            {"rows": [{"id": k, "patterns": v} for k, v in patterns.items()]},
+        )
+
+    def link_refines(self, child_id: str, parent_id: str, *, at: datetime | None = None) -> None:
+        """もっと細かく分けた意味づけを、もとのまとまりにつなぐ（(細かい)-[:REFINES]->(もと)。3.3）。もとは書き換えない。"""
+        self._run(
+            """
+            MATCH (c:Meaning {id: $cid}), (p:Meaning {id: $pid})
+            MERGE (c)-[x:REFINES]->(p) ON CREATE SET x.at = $at
+            """,
+            {"cid": child_id, "pid": parent_id, "at": _utc(at)},
+        )
+
     def extended_by(self, meaning_id: str) -> str | None:
         """この意味づけ（evocation）を拡張して作った、有効な group の id（なければ None）。"""
         rows = self._run(
@@ -1361,7 +1383,7 @@ class KnowledgeGraphRepository:
                    COLLECT { MATCH (m)-[:DERIVED_FROM]->(x:Utterance) RETURN x.text } AS utterances,
                    COLLECT { MATCH (m)-[:DERIVED_FROM]->(x:Utterance) RETURN {id: x.id, text: x.text} } AS utterance_rows,
                    COLLECT { MATCH (m)-[:HAS_FACET]->(f:Facet) WHERE f.invalid_at IS NULL
-                             RETURN {id: f.id, label: f.label,
+                             RETURN {id: f.id, label: f.label, utterance_ids: f.utterance_ids,
                                      subjects: COLLECT { MATCH (f)-[:ALIGNED_WITH]->(sj:Subject)
                                                          RETURN {key: sj.ndl_auth_id, label: sj.label} },
                                      terms: COLLECT { MATCH (f)-[:HAS_TERM]->(t:Term) RETURN t.text }} } AS facets,
@@ -1525,6 +1547,7 @@ class KnowledgeGraphRepository:
                     link_type: $link_type, evidence_text: $evidence_text, shown: $shown, batch_id: $batch_id,
                     relevance: $relevance, term_values: $term_values, mmr_score: $mmr_score,
                     quote_id: $quote_id, evidence_id: $evidence_id, theme_key: $theme_key,
+                    reason_source: $reason_source, reason_frame: $reason_frame,
                     favorite_note: $favorite_note, favorite_rank: $favorite_rank, favorite_of: $favorite_of,
                     search_note: $search_note, role_type: $role_type, role_note: $role_note,
                     role_evidence_id: $role_evidence_id
@@ -1556,6 +1579,7 @@ class KnowledgeGraphRepository:
              "link_type": rec.link_type, "evidence_text": rec.evidence_text, "shown": rec.shown,
              "batch_id": rec.batch_id, "relevance": rec.relevance, "term_values": rec.term_values,
              "mmr_score": rec.mmr_score, "quote_id": rec.quote_id, "evidence_id": rec.evidence_id,
+             "reason_source": rec.reason_source, "reason_frame": rec.reason_frame,
              "theme_key": rec.theme_key, "favorite_note": rec.favorite_note, "favorite_rank": rec.favorite_rank,
              "favorite_of": rec.favorite_of, "search_note": rec.search_note, "role_type": rec.role_type,
              "role_note": rec.role_note, "role_evidence_id": rec.role_evidence_id},

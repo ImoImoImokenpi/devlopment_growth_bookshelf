@@ -32,7 +32,7 @@ from .repository import KnowledgeGraphRepository
 
 logger = logging.getLogger(__name__)
 
-THEME_KINDS = ("period", "event", "emotion", "value", "taste")
+THEME_KINDS = ("period", "event", "emotion", "value", "taste", "category")
 # 拡張の提案をする kind（3.3）。connection は「2冊の間のつながり」なので拡張しない
 EXTENSION_KINDS = ("group", "evocation")
 # 今のグラフの Concept にも書く kind（対話の材料。3.7）
@@ -45,7 +45,7 @@ NO_REASON_TEXT = "特に理由はない"
 # ============================================================ LLM の出力の形
 class ExtractedTheme(BaseModel):
     label: str = Field(min_length=1)
-    kind: Literal["period", "event", "emotion", "value", "taste"]
+    kind: Literal["period", "event", "emotion", "value", "taste", "category"]
 
 
 class ExtractedMeaning(BaseModel):
@@ -90,7 +90,8 @@ EXTRACTION_SCHEMA = {
             "utterances": {"type": "array", "items": {"type": "string"}},
             "quote": {"type": "string"},
             "confidence": {"type": "number"},
-            "reason_type": {"anyOf": [{"type": "string", "enum": ["author", "genre", "design", "preference", "other"]},
+            # author・genre は以前の記録のためにモデルには残すが、新しい取り出しでは出させない（作家・ジャンルは group）
+            "reason_type": {"anyOf": [{"type": "string", "enum": ["design", "preference", "other"]},
                                       {"type": "null"}]},
         },
         "required": ["kind", "polarity", "books", "theme", "reason", "utterances", "quote", "confidence",
@@ -116,16 +117,30 @@ EXTRACTION_RULES = """あなたは、本棚との対話から持ち主の「意�
 入力: 本棚の本（B1, B2… のID、段と位置）と、対話の発言（持ち主の発言には U1, U2… のIDが付いている）。
 
 意味づけの種類（kind）:
+持ち主は、自分の意味づけで本を分けて本棚に並べている。分け方には2つある:
+  明確な分類（はっきりした基準があるもの）:
+    名前のあるまとまり: 「ホラー」「ミステリー」「同じ作家（〜さん）の本」「大学時代の本」「お気に入り」など。
+      既存のジャンルや作家でも、自分だけの基準でもよい。→ group（1冊なら evocation）。theme の label は、その分類の名前。
+    順番: 好きな順・お気に入りの順など、本に順番を付けて並べた。→ arrangement（reason_type = preference）。
+  曖昧な並べ方（基準に名前がないもの）: なんとなく、見た目（色・大きさ）で並べた など。→ arrangement（design / other）。
+
 - group: 持ち主が2冊以上の本のまとまりについて語った（「この本たちは〜」）。books は2冊以上、theme は必須。
+  ジャンルや作家でまとめたと語ったときも group にする（例: 「ホラーでまとめた」→ label「ホラー」、
+  「好きな作家の本を並べている」→ label はその作家名か「好きな作家」）。
 - evocation: 1冊の本が持ち主にとって何か・何を思い出させるかを語った。books は1冊、theme は必須。
   まとまりの中で1冊だけ違う理由が語られたとき（例: 「この本は逃げたくなったときに読んだ」）は、
   その本を group から外し、別の evocation として出す。
+  1つの段やまとまりを、位置で分けて語ったとき（例: 「左にミステリー、右にホラー」「上の段は仕事、下は趣味」）は、
+  分けた部分ごとに group を出す。theme の label はその部分を表す持ち主の言葉（「ミステリー」「ホラー」）。
+  books には、本棚の段・番目から、その部分にあたる本を入れる（境目が語られていなければ位置から推し量る。持ち主が確認で直す）。
+  部分が1冊だけなら evocation にする。quote はその部分について話した言葉（「左にミステリー」など）。
+  並べ方そのもの（arrangement）や、まとまり全体についての意味づけ（「お気に入り」など）も、語られていれば別に出す。
 - value: 本を離れて、自分の好み・大事にしていることを語った。books は空、theme は必須。
 - connection: 2冊だけの間のつながりを語った（テーマにはならないもの）。books はちょうど2冊、theme は null。
-- arrangement: 持ち主が、本の中身や自分にとっての意味ではなく、並べ方そのもの（「同じ作家だから並べた」
-  「表紙の色で並べた」「ジャンルでそろえた」）を語った。books は2冊以上、theme は null。reason は持ち主の言葉のまま。
-  reason_type は author（著者）/ genre（分野・ジャンル）/ design（色・大きさ・見た目）/
-  preference（好きな順・お気に入りの順など、好みの順番で並べた）/ other のどれか。
+- arrangement: 持ち主が、名前のあるまとまりではない並べ方（順番:「好きな順に並べた」、曖昧な並べ方:「なんとなく」
+  「表紙の色で並べた」「大きさでそろえた」）を語った。books は2冊以上、theme は null。reason は持ち主の言葉のまま。
+  ジャンル・作家・時期など、分類の名前があるものは arrangement にせず group にする。
+  reason_type は design（色・大きさ・見た目）/ preference（好きな順・お気に入りの順など、好みの順番で並べた）/ other のどれか。
   好きな順に並べたと語ったときは、その並びの本をすべて books に入れる（順番は本棚の位置から分かるので書かない）。
   arrangement 以外の kind では reason_type を null にする。
 - 「〜ではない」「〜は置かない」のような否定は polarity を -1、それ以外は 1。
@@ -135,7 +150,8 @@ EXTRACTION_RULES = """あなたは、本棚との対話から持ち主の「意�
 
 theme:
 - label: できるだけ持ち主の言葉を使い、20字以内。
-- kind: period（時期）/ event（出来事）/ emotion（気持ち）/ value（大事にしていること）/ taste（好み）のどれか。
+- kind: period（時期）/ event（出来事）/ emotion（気持ち）/ value（大事にしていること）/ taste（好み）/
+  category（ジャンル・作家など、分類の名前そのもの。「ホラー」「伊坂幸太郎」）のどれか。
 reason: 持ち主の言葉を使って20字以内。
 utterances: 根拠にした持ち主の発言のID（U1 など）。必ず1つ以上。聞き手の発言だけを根拠にしない。
 quote: utterances の発言から、そのまま抜き出した言葉（5〜40字。言い換え・要約・つなぎ合わせはしない）。
@@ -786,6 +802,136 @@ class MeaningService:
         self.repo.link_extends(g.id, evocation_id)
         self._on_confirmed(self.repo.get_meaning(g.id))
         return g.id
+
+    # ------------------------------------------------------------ 確かめたあとの分け直し（3.3）
+    def _editable(self, meaning_id: str) -> MeaningOut:
+        m = self.repo.get_meaning(meaning_id)
+        if m.status != "confirmed" or m.invalid_at is not None:
+            raise ValueError("確かめた意味づけだけ変えられます")
+        if m.kind not in ("group", "evocation") and not self._is_preference(m):
+            raise ValueError("まとまり・本の意味・好きな順だけ変えられます")
+        if m.polarity != 1:
+            raise ValueError("否定の意味づけは変えられません")
+        return m
+
+    def addable_books(self, meaning_id: str) -> dict:
+        """「本を足す」で選べる本: 本棚の本のうち、この意味づけにまだ入っていない本（段・位置の順）。"""
+        group_id = self.repo.extended_by(meaning_id)
+        m = self._editable(group_id or meaning_id)
+        inside = {i for i, st in m.book_status.items() if st != "rejected"}
+        return {"meaning_id": m.id, "label": _short(self.label_of(m), 40),
+                "books": [{"isbn": b["isbn"], "title": b["title"], "tier": b["tier"]}
+                          for b in self.repo.shelf_books(m.user_id) if b["isbn"] not in inside]}
+
+    def add_books(self, meaning_id: str, isbns: list[str], *, elapsed_ms: int | None = None) -> dict:
+        """持ち主が自分で選んだ本を、同じ分類として足す（拡張の提案とは別に、本棚のどの本でも選べる）。
+        選んだ操作は type=selection の発話にして DERIVED_FROM でつなぐ。evocation に足すと、拡張の提案と同じく
+        もとの本と足した本で新しい group を作る（EXTENDS）。好きな順に足したら、今の並びから順位を付け直す。"""
+        group_id = self.repo.extended_by(meaning_id)
+        m = self._editable(group_id or meaning_id)
+        isbns = list(dict.fromkeys(i for i in isbns or [] if i))
+        if not isbns:
+            raise ValueError("足す本を選んでください")
+        allowed = {b["isbn"] for b in self.addable_books(m.id)["books"]}
+        unknown = [i for i in isbns if i not in allowed]
+        if unknown:
+            raise ValueError(f"足せない本です: {unknown}")
+        titles = self._titles(m.user_id)
+        sid = self.repo.meaning_session(m.id)
+        label = _short(self.label_of(m), 40)
+        utts = [self.repo.add_utterance(sid, "user", f"『{_short_title(titles.get(i, i))}』も『{label}』に当てはまる",
+                                        type="selection") for i in isbns]
+        out_id = m.id
+        if m.kind == "evocation":
+            out_id = self._group_from_evocation(m.id, isbns, [u.id for u in utts])
+        else:
+            for isbn, utt in zip(isbns, utts):
+                self.repo.add_book_to_meaning(m.id, isbn, utt.id)
+            m2 = self.repo.get_meaning(m.id)
+            if self._is_preference(m2):
+                self._rank(m2, m2.direction or "left", elapsed_ms=elapsed_ms)
+            elif self.concept_writer and m2.kind in CONCEPT_KINDS:
+                try:
+                    self.concept_writer(m2.user_id, isbns, self.label_of(m2))
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("今のグラフの Concept に書けませんでした: %s", e)
+        self._log("add_books", user_id=m.user_id, meaning_id=m.id, kind=m.kind, shown=len(isbns),
+                  detail=",".join(isbns) + (f";group:{out_id}" if out_id != m.id else ""), elapsed_ms=elapsed_ms)
+        return {"meaning": self.confirmation(out_id), "added": isbns,
+                "extended_from": m.id if out_id != m.id else None}
+
+    def refine(self, meaning_id: str, isbns: list[str], label: str, *, elapsed_ms: int | None = None) -> dict:
+        """確かめたまとまりの一部の本を、もっと細かい分類として分ける（例:「ホラー」の中の「和ホラー」）。
+        もとのまとまりはそのまま残し（入れ子）、選んだ本で新しい意味づけを confirmed で作って
+        (新しい)-[:REFINES]->(もと) でつなぐ。2冊以上なら group、1冊なら evocation。
+        名前（label）は持ち主が入力した言葉で、Utterance（edit）に残して根拠にする。"""
+        group_id = self.repo.extended_by(meaning_id)
+        m = self._editable(group_id or meaning_id)
+        if m.kind != "group":
+            raise ValueError("細かく分けられるのは、2冊以上のまとまりだけです")
+        label = _short((label or "").strip(), self.s.label_max_chars)
+        if not label:
+            raise ValueError("分けたまとまりの名前を入力してください")
+        mine = [i for i, st in m.book_status.items() if st == "confirmed"]
+        isbns = list(dict.fromkeys(i for i in isbns or [] if i))
+        if not isbns:
+            raise ValueError("分ける本を選んでください")
+        unknown = [i for i in isbns if i not in mine]
+        if unknown:
+            raise ValueError(f"このまとまりにない本です: {unknown}")
+        if len(isbns) >= len(mine):
+            raise ValueError("まとまりの一部の本を選んでください（全部なら「言葉を直す」を使います）")
+        sid = self.repo.meaning_session(m.id)
+        utt = self.repo.add_utterance(sid, "user", label, type="edit")
+        child = self.repo.create_meaning(m.user_id, MeaningIn(
+            kind="group" if len(isbns) >= 2 else "evocation", polarity=1, book_isbns=isbns,
+            utterance_ids=[utt.id] + [u for u in m.utterance_ids if u != utt.id],
+            theme_label=label, theme_kind=m.theme_kind, reason_text=label, quote_text=label, confidence=1.0,
+            phase=m.phase, status="confirmed"))
+        self.repo.link_refines(child.id, m.id)
+        concept_id = self._on_confirmed(self.repo.get_meaning(child.id))
+        self._log("refine", user_id=m.user_id, meaning_id=m.id, kind=child.kind, shown=len(isbns),
+                  detail=f"{child.id};{label};" + ",".join(isbns), elapsed_ms=elapsed_ms)
+        return {"meaning": self.confirmation(m.id), "new_meaning": self.confirmation(child.id),
+                "concept_id": concept_id}
+
+    VAGUE_TEXT = "なんとなく並べている"
+    REST_CHOICES = ("vague", "keep")
+
+    def answer_rest(self, meaning_id: str, isbns: list[str], choice: str, *, elapsed_ms: int | None = None) -> dict:
+        """細分化のあとの「残りの本は、どうですか？」への答え（3.3）。isbns は、まだ細かく分けていない残りの本。
+          vague … なんとなく並べている: 残りの本で arrangement（reason_type = other。曖昧な並べ方）を confirmed で作り、
+                   REFINES でもとのまとまりにつなぐ。推薦の起点・根拠には使わない。もとのまとまりには入ったまま
+          keep  … このままでよい: 何も作らない（ログだけ）
+        「名前を付けて分ける」は refine を使う。"""
+        if choice not in self.REST_CHOICES:
+            raise ValueError(f"choice は {list(self.REST_CHOICES)} のどれかです")
+        group_id = self.repo.extended_by(meaning_id)
+        m = self._editable(group_id or meaning_id)
+        mine = [i for i, st in m.book_status.items() if st == "confirmed"]
+        isbns = list(dict.fromkeys(i for i in isbns or [] if i))
+        if not isbns:
+            raise ValueError("残りの本がありません")
+        unknown = [i for i in isbns if i not in mine]
+        if unknown:
+            raise ValueError(f"このまとまりにない本です: {unknown}")
+        if choice == "vague" and len(isbns) < 2:   # arrangement は2冊以上（1冊なら「このままでよい」か名前を付ける）
+            raise ValueError("「なんとなく並べている」は、残りの本が2冊以上のときに選べます")
+        out: dict = {"choice": choice, "meaning": self.confirmation(m.id)}
+        if choice == "vague":
+            titles = self._titles(m.user_id)
+            sid = self.repo.meaning_session(m.id)
+            names = "".join(f"『{_short_title(titles.get(i, i))}』" for i in isbns)
+            utt = self.repo.add_utterance(sid, "user", f"{names}は、{self.VAGUE_TEXT}", type="selection")
+            a = self.repo.create_meaning(m.user_id, MeaningIn(
+                kind="arrangement", polarity=1, book_isbns=isbns, utterance_ids=[utt.id],
+                reason_text=self.VAGUE_TEXT, quote_text=self.VAGUE_TEXT, reason_type="other", confidence=1.0,
+                phase=m.phase, status="confirmed"))
+            self.repo.link_refines(a.id, m.id)
+            out["new_meaning"] = self.confirmation(a.id)
+        self._log("refine_rest", user_id=m.user_id, meaning_id=m.id, kind=m.kind, result=choice, shown=len(isbns),
+                  detail=",".join(isbns), elapsed_ms=elapsed_ms)
+        return out
 
     def deferred_extension(self, user_id: str) -> dict | None:
         """「あとで」にした拡張の提案のうち、いちばん新しいもの（次の対話の最初に出す）。"""

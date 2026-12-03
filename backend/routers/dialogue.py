@@ -716,20 +716,21 @@ def _flow(participant_id: str):
         from routers.meanings import get_service
         return get_service().add_written_meaning(user_id, isbn, text, utterance_id, session_id=session_id)
 
-    def colors(isbns):
-        # 表紙の平均色（SQLite の registered_books.cover_lab）。デザインとしての並びに使う
-        from database import SessionLocal
-        from graph.kg.cover_color import parse_lab
-        from models import RegisteredBook
-        db = SessionLocal()
-        try:
-            rows = db.query(RegisteredBook.isbn, RegisteredBook.cover_lab).filter(RegisteredBook.isbn.in_(isbns)).all()
-        finally:
-            db.close()
-        return {i: lab for i, t in rows if (lab := parse_lab(t))}
-
     return DialogueFlow(get_repository(), get_llm_client(), on_utterance=on_utterance, meaning_writer=meaning_writer,
-                        colors=colors)
+                        colors=shelf_colors)
+
+
+def shelf_colors(isbns):
+    """表紙の平均色（SQLite の registered_books.cover_lab）。デザインとしての並び（並び方の型）に使う。"""
+    from database import SessionLocal
+    from graph.kg.cover_color import parse_lab
+    from models import RegisteredBook
+    db = SessionLocal()
+    try:
+        rows = db.query(RegisteredBook.isbn, RegisteredBook.cover_lab).filter(RegisteredBook.isbn.in_(list(isbns))).all()
+    finally:
+        db.close()
+    return {i: lab for i, t in rows if (lab := parse_lab(t))}
 
 
 def _run(fn, *args, **kwargs):
@@ -817,6 +818,34 @@ def next_step(session_id: str, participant_id: str = Depends(resolve_participant
     _active_session(participant_id, session_id)
     _own_session(participant_id, session_id)
     return _run(_flow(participant_id).advance, session_id)
+
+
+class SelectRequest(BaseModel):
+    isbns: list[str]           # 持ち主が本棚で選んだ本
+
+
+@router.post("/{session_id}/select")
+def select_books(session_id: str, body: SelectRequest, participant_id: str = Depends(resolve_participant_id)):
+    """自由に選ぶ段階: 持ち主が本棚で選んだ本について問う（第5部 5.3 の後半）。"""
+    _active_session(participant_id, session_id)
+    _own_session(participant_id, session_id)
+    return _run(_flow(participant_id).select, session_id, body.isbns)
+
+
+@router.post("/{session_id}/reselect")
+def reselect_books(session_id: str, participant_id: str = Depends(resolve_participant_id)):
+    """選んだ本について話している途中で、選び直す（そのきっかけは飛ばす）。"""
+    _active_session(participant_id, session_id)
+    _own_session(participant_id, session_id)
+    return _run(_flow(participant_id).reselect, session_id)
+
+
+@router.post("/{session_id}/free-end")
+def end_free(session_id: str, participant_id: str = Depends(resolve_participant_id)):
+    """自由に選ぶ段階を終えて、第2段階（思い入れの本）へ。"""
+    _active_session(participant_id, session_id)
+    _own_session(participant_id, session_id)
+    return _run(_flow(participant_id).end_free, session_id)
 
 
 @router.post("/{session_id}/cherish")

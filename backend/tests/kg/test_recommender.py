@@ -5,8 +5,8 @@ from dataclasses import replace
 
 from graph.kg.config import RecommendSettings
 from graph.kg.models import AuthorIn, BookIn, MeaningIn, PersonIn, SeriesIn, SubjectIn, ThemeIn
-from graph.kg.recommender import (Candidate, CandidatePath, Recommender, RecommendError, ThemeCoverage, allocate,
-                                   bib_rel_id, later_volume, split_units)
+from graph.kg.recommender import (Candidate, CandidatePath, Problem, Recommender, RecommendError, ThemeCoverage,
+                                   allocate, bib_rel_id, description_units, later_volume, split_units)
 from utils.llm_modes import MockClient
 
 from .base import USER, KgTestCase, at, book, isbn, person
@@ -63,7 +63,7 @@ class SchemaLLM:
 
     def chat(self, system_blocks, messages, max_tokens=1000, json_schema=None):
         props = (json_schema or {}).get("properties", {})
-        if "quote_id" in props:
+        if "reason_frame" in props:
             payload = json.loads(messages[0]["content"])
             self.calls["reason"].append(payload)
             return json.dumps(self.reason(payload, len(self.calls["reason"])), ensure_ascii=False)
@@ -72,13 +72,16 @@ class SchemaLLM:
 
 
 def good_reason(payload, n=1):
-    """検証を通る理由（書誌のつながり。意味づけ1つと書誌の関係1つを根拠に、最初の引用の候補を使う）。"""
-    rels = payload["relations"]
-    meaning = next(r["relation_id"] for r in rels if r["confirmed"] is True)
-    bib = next(r["relation_id"] for r in rels if r["type"] in ("WRITTEN_BY", "HAS_SUBJECT", "CLASSIFIED_AS"))
-    title = payload["anchor"]["title"]
-    return {"link_type": "bibliographic", "grounding_relation_ids": [meaning, bib],
-            "quote_id": payload["quotes"][0]["id"], "reason": f"『{title}』について{{quote}}と話していました。"}
+    """検証を通るつなぎ（①の引用のあとに②。部品はサーバーが入れる）。"""
+    if "quote" not in payload:
+        return {"reason_frame": "{book}は、{anchor}と{bib}です。"}
+    if payload["second"]["kind"] == "evidence":
+        return {"reason_frame": "{anchor}について{quote}と話していました。{book}は、{evidence}。"}
+    return {"reason_frame": "{anchor}について{quote}と話していました。{book}は、{bib}です。"}
+
+
+def frame(text):
+    return lambda p, n: {"reason_frame": text}
 
 
 NOT_FIT = {"relation": "なし", "utterance_id": "", "evidence_id": "", "why": "x"}
@@ -499,60 +502,201 @@ class ReasonTest(RecommenderTestBase):
         return [x["check"] for x in self.repo.recommendation_rejections(USER)]
 
     def test_valid_reason_is_assembled_from_ids(self):
+        """2部構成: ①本人の言葉（起点の意味づけの最初の単位）②共有する書誌（選んだ経路の件名）。LLM はつなぎだけ。"""
         got, llm = self.run_rec(good_reason)
         self.assertEqual(len(got), 2)                      # 同じ起点は2冊まで（起点は本1だけ）
         g = got[0]
-        self.assertEqual(g["quote_id"], "UT1#1")
-        self.assertEqual(g["reason_text"], "『本1』について「転職を考えていたときの支えだった」と話していました。")
+        self.assertEqual((g["quote_id"], g["link_type"], g["reason_source"]), ("UT1#1", "bibliographic", "llm"))
+        self.assertEqual(g["reason_text"], f"『本1』について「転職を考えていたときの支えだった」と話していました。"
+                                           f"『{g['title']}』は、同じ件名「職業」が付いた本です。")
         self.assertEqual(g["quoted_text"], "転職を考えていたときの支えだった")
+        self.assertEqual(g["grounding"], [self.m.id, bib_rel_id("HAS_SUBJECT", g["isbn"], "s-work")])
         row = self.q("MATCH (r:Recommendation {rank: 1}) RETURN r.quote_id AS q, r.relevance AS rel, "
-                     "r.term_values AS tv, r.mmr_score AS mmr")[0]
-        self.assertEqual(row["q"], "UT1#1")
+                     "r.term_values AS tv, r.mmr_score AS mmr, r.reason_source AS src, r.reason_frame AS f")[0]
+        self.assertEqual((row["q"], row["src"]), ("UT1#1", "llm"))
+        self.assertIn("{quote}", row["f"])
         self.assertIn("closeness", json.loads(row["tv"])["terms"])
         self.assertIsNotNone(row["mmr"])
-        self.assertEqual({q["id"] for q in llm.calls["reason"][0]["quotes"]}, {"UT1#1"})
+        sent = llm.calls["reason"][0]
+        self.assertEqual(sent["quote"], "転職を考えていたときの支えだった")   # 引用は LLM に選ばせない（1つだけ渡す）
+        self.assertEqual(sent["second"], {"kind": "bib", "text": "同じ件名「職業」が付いた本"})
+        self.assertNotIn("relations", sent)
+
+    def test_bibliographic_quote_follows_meaning_quote(self):
+        """同じ発話から複数の意味づけが出るので、①は意味づけの quote_text と重なる単位を先に選ぶ（なければ最初の単位）。"""
+        self.q("MATCH (u:Utterance {id: 'UT1'}) SET u.text = 'ミステリーとホラーが好きで並べています。左にミステリー、右にホラーです。'")
+        self.q("MATCH (m:Meaning {id: $id}) SET m.quote_text = '左にミステリー'", id=self.m.id)
+        got, _ = self.run_rec(good_reason)
+        self.assertEqual((got[0]["quote_id"], got[0]["quoted_text"]), ("UT1#2", "左にミステリー、右にホラーです"))
+        run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
+        self.assertEqual(next(x for x in run["rounds"] if x.get("quote_source"))["quote_source"], "meaning_quote")
+        self.q("MATCH (x:Recommendation) DETACH DELETE x")
+        self.q("MATCH (x:RecommendationRun) DETACH DELETE x")
+        self.q("MATCH (m:Meaning {id: $id}) SET m.quote_text = null", id=self.m.id)
+        got, _ = self.run_rec(good_reason)
+        self.assertEqual(got[0]["quote_id"], "UT1#1")
+
+    def test_facet_path_quotes_the_facet_words(self):
+        """観点から探した本の①は、意味づけの抜き出し（「お気に入り」など）ではなく、観点の言葉を含む単位を引用する。
+        探し方の説明にも観点を出す。"""
+        self.q("MATCH (u:Utterance {id: 'UT1'}) SET u.text = 'ミステリーとホラーが好きで並べています。宇宙の怪談は特に好き。お気に入りです。'")
+        self.q("MATCH (m:Meaning {id: $id}) SET m.quote_text = 'お気に入りです'", id=self.m.id)
+        self.repo.attach_facets(self.m.id, [{"label": "ホラーの怖さ", "utterance_ids": ["UT1"], "subjects": [],
+                                             "terms": ["宇宙"]}])
+        search = FakeSearch({("Title", "宇宙"): [nb(20, title="宇宙の夜", authors=[person("作家X", "x")])]})
+        # 判定は理由の文（W1 = R:）と対応したので、判定の発話は引用に使えない（観点の言葉で選ぶ）
+        fit = lambda c: {"relation": "あり", "utterance_id": "W1", "evidence_id": "E1", "why": "宇宙"}
+        llm = SchemaLLM(fit, good_reason)
+        got = self.rec(search, llm, describer=FakeDescriber({nb(20).isbn: "宇宙の話。"})).recommend(USER)
+        g = next((x for x in got if x["isbn"] == nb(20).isbn), None)
+        self.assertIsNotNone(g, self.checks())
+        self.assertEqual(g["quoted_text"], "宇宙の怪談は特に好き")
+        # 観点のラベル（LLM が作った言葉）は参加者に見せない。探した言葉だけ
+        self.assertEqual(g["search_note"], "あなたの『転職の時期を思い出す』という意味づけから、『宇宙』という言葉で探しました。")
+        run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
+        self.assertEqual(next(x for x in run["rounds"] if x["isbn"] == nb(20).isbn)["quote_source"], "facet")
+
+    def test_second_part_for_meaning_path_without_content(self):
+        """内容紹介を使えない（no_content_check）意味の道の候補も、②を書誌の事実で作れる: 観点の件名で見つけた本は
+        その件名（起点の本と共通しないので「同じ」を付けない）、検索語で見つけた本は「書名に「〜」が入った本」。"""
+        self.repo.upsert_user(USER, "proposed")
+        self.facet(self.m, terms=("宇宙",), subjects=(CHANGE,))
+        search = FakeSearch({("Title", "宇宙"): [nb(20, title="宇宙の夜", authors=[person("作家X", "x")])],
+                             ("Subject", "転職"): [nb(21, authors=[person("作家Y", "y")], subjects=[CHANGE])]})
+        llm = SchemaLLM(lambda c: NOT_FIT, good_reason)
+        got = self.rec(search, llm, settings=replace(SETTINGS, theme_coverage=False)).recommend(
+            USER, condition="no_content_check", shown=False)
+        by = {g["isbn"]: g for g in got}
+        self.assertEqual(set(by), {nb(20).isbn, nb(21).isbn})
+        self.assertTrue(by[nb(20).isbn]["reason_text"].endswith("『宇宙の夜』は、書名に「宇宙」が入った本です。"))
+        self.assertTrue(by[nb(21).isbn]["reason_text"].endswith("『候補21号』は、件名「転職」が付いた本です。"))
+        self.assertTrue(by[nb(20).isbn]["grounding"][-1].startswith("MATCHES:"))
+
+    def test_no_double_period_after_marks(self):
+        from graph.kg.recommender import REASON_TEMPLATES, ReasonPlan
+        p = ReasonPlan(link_type="content", grounding=[], anchor_title="残穢", book_title="営繕かるかや怪異譚",
+                       quote={"id": "q", "text": "ホラーが好きなので、並べています。", "meaning_id": "m"},
+                       evidence={"id": "e", "text": "ホラー短編を全六話収録!"})
+        self.assertEqual(p.fill(REASON_TEMPLATES["content"]),
+                         "『残穢』について「ホラーが好きなので、並べています」と話していましたね。『営繕かるかや怪異譚』は、ホラー短編を全六話収録!")
+
+    def test_content_reason_uses_judged_utterance_and_unit(self):
+        """第2段の判定が「あり」なら、②は判定の evidence_id の単位（読点で40字以内に区切ったもの）、
+        ①は判定の utterance_id（W2 = UT1#1）。"""
+        desc = FakeDescriber({nb(1).isbn: "会社を辞めるまでの日々。転職を考えた主人公が、迷いながらも新しい職場で"
+                                          "少しずつ自分を取り戻していく、長い長い長い物語です。"})
+
+        def fit(content):
+            if "[E2]" in content and "転職を考えた主人公" in content:
+                return {"relation": "あり", "utterance_id": "W2", "evidence_id": "E2", "why": "転職"}
+            return NOT_FIT
+        got, llm = self.run_rec(good_reason, fit=fit, describer=desc)
+        g = next(x for x in got if x["isbn"] == nb(1).isbn)
+        self.assertEqual((g["link_type"], g["quote_id"], g["evidence_id"]),
+                         ("content", "UT1#1", f"DESCRIPTION:{nb(1).isbn}#2-1"))
+        self.assertEqual(g["evidence_text"], "転職を考えた主人公が、迷いながらも新しい職場で少しずつ自分を取り戻していく")
+        self.assertTrue(g["reason_text"].endswith(f"『候補1号』は、{g['evidence_text']}。"))
+        self.assertEqual(g["grounding"], [self.m.id])
+        run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
+        r = next(x for x in run["rounds"] if x["isbn"] == nb(1).isbn)
+        self.assertEqual(r["quote_source"], "judgment")
+
+    def test_judged_reason_sentence_falls_back_to_first_unit(self):
+        """判定の utterance_id が理由の文（R:。本人の発話そのものではない）なら、起点の意味づけの最初の単位を引用する。"""
+        desc = FakeDescriber({nb(1).isbn: "転職の迷いを描く。"})
+        fit = lambda c: {"relation": "あり", "utterance_id": "W1", "evidence_id": "E1", "why": "転職"} \
+            if "転職の迷い" in c else NOT_FIT
+        got, _ = self.run_rec(good_reason, fit=fit, describer=desc)
+        g = next(x for x in got if x["isbn"] == nb(1).isbn)
+        self.assertEqual((g["link_type"], g["quote_id"]), ("content", "UT1#1"))
+        run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
+        self.assertEqual(next(x for x in run["rounds"] if x["isbn"] == nb(1).isbn)["quote_source"], "first_unit")
+
+    def test_old_sentence_judgment_is_judged_again(self):
+        """単位の分け方を変える前の判定（DESCRIPTION:ISBN#n）は、今の単位にない ID なので判定し直す。"""
+        desc = FakeDescriber({nb(1).isbn: "転職の迷いを描く。"})
+        self.repo.save_fit_judgment(USER, {"meaning_id": self.m.id, "isbn": nb(1).isbn, "relation": "あり",
+                                           "utterance_id": "UT1#1", "evidence_id": f"DESCRIPTION:{nb(1).isbn}#1",
+                                           "why": "old", "model": "old"}, at=at(50))
+        fit = lambda c: {"relation": "あり", "utterance_id": "W2", "evidence_id": "E1", "why": "new"} \
+            if "転職の迷い" in c else NOT_FIT
+        got, llm = self.run_rec(good_reason, fit=fit, describer=desc)
+        self.assertTrue(any("転職の迷い" in c for c in llm.calls["fit"]))
+        g = next(x for x in got if x["isbn"] == nb(1).isbn)
+        self.assertEqual(g["evidence_id"], f"DESCRIPTION:{nb(1).isbn}#1-1")
+
+    def test_description_units(self):
+        text = "短い文。" + "あ" * 30 + "、" + "い" * 20 + "。"
+        self.assertEqual(description_units("X", text, 40),
+                         [("DESCRIPTION:X#1-1", "短い文。"), ("DESCRIPTION:X#2-1", "あ" * 30 + "、"),
+                          ("DESCRIPTION:X#2-2", "い" * 20 + "。")])
 
     def test_words_in_the_quote_are_not_checked(self):
-        """4.4.4: 言葉の検証は LLM が書いた部分だけ。本人の言葉の原文に「きっと」や別の書名があっても落とさない。
-        LLM が書いた部分に売り込みの言葉があれば落とす。"""
+        """4.4.4: 言葉の検証は LLM が書いたつなぎだけ。本人の言葉の原文に「きっと」や別の書名があっても落とさない。
+        つなぎに売り込みの言葉があれば、その理由は捨て、テンプレートの理由で出す。"""
         self.q("MATCH (u:Utterance {id: 'UT1'}) SET u.text = 'きっと『夜と霧』みたいに支えになると思った'")
         got, _ = self.run_rec(good_reason)
         self.assertEqual(len(got), 2)
         self.assertIn("「きっと『夜と霧』みたいに支えになると思った」", got[0]["reason_text"])
+        self.assertEqual(got[0]["reason_source"], "llm")
         self.q("MATCH (x:RecommendationRejection) DETACH DELETE x")
         self.q("MATCH (x:Recommendation) DETACH DELETE x")
-        got, _ = self.run_rec(lambda p, n: {**good_reason(p), "reason": f"『{p['anchor']['title']}』の{{quote}}。きっと合います"},
-                              settings=replace(SETTINGS, max_replacements=0))
-        self.assertEqual(got, [])
+        got, _ = self.run_rec(frame("{anchor}の{quote}。きっと合う{book}も{bib}です。"))
+        self.assertEqual([g["reason_source"] for g in got], ["template", "template"])
         self.assertEqual(self.checks()[0], "pushy")
 
     def test_same_input_same_books(self):
         """同じ入力で2回推薦すると同じ本になる（LLM の書く文が変わっても）。"""
         first, _ = self.run_rec(good_reason, batch_id="B1")
-        second, _ = self.run_rec(lambda p, n: {**good_reason(p), "reason": f"『{p['anchor']['title']}』を{{quote}}と。"},
-                                 batch_id="B1")
+        second, _ = self.run_rec(frame("{anchor}を{quote}と。{book}も{bib}です。"), batch_id="B1")
         self.assertEqual([g["isbn"] for g in first], [g["isbn"] for g in second])
 
-    def test_broken_reasons_are_rejected(self):
+    def test_broken_frames_fall_back_to_template(self):
+        """4.4.4・4.4.5: つなぎが決まりに合わなければ（書き直しても）、テンプレートに原文を差し込んだ理由で出す。本は外さない。"""
         cases = [
-            (lambda p, n: {**good_reason(p), "quote_id": "UT2#1"}, "quote_id_invalid"),     # 根拠の意味づけの発話でない
-            (lambda p, n: {**good_reason(p), "reason": "『本1』と『別の本』について{quote}と。"}, "unknown_title_or_name"),
-            (lambda p, n: {**good_reason(p), "grounding_relation_ids": ["ないID"]}, "relation_not_in_subgraph"),
-            (lambda p, n: {**good_reason(p), "link_type": "content",
-                           "reason": "『本1』について{quote}と。{evidence}"}, "content_not_judged"),
+            ("{anchor}について話しました。{book}も、{bib}です。", "slot_missing"),
+            ("『別の本』と{anchor}について{quote}と。{book}も{bib}です。", "unknown_title_or_name"),
+            ("{anchor}について{quote}と。{book}は{evidence}。", "slot_invalid"),
+            ("{anchor}は{bib}です。{quote}と話していました。", "slot_order"),
+            ("{anchor}について{quote}と。{book}も{bib}です。手に取ってみてください", "not_ending_with_basis"),
+            ("{anchor}について" + "あ" * 50 + "{quote}と。{book}も{bib}です。", "connector_too_long"),
+            ("{anchor}について{quote}と。{book}も{bib}です。おすすめ", "pushy"),
+            ("{anchor}{quote}{book}{bib}", "reason_empty"),
         ]
-        for reason, check in cases:
+        for text, check in cases:
             with self.subTest(check=check):
                 self.q("MATCH (x:RecommendationRejection) DETACH DELETE x")
                 self.q("MATCH (x:Recommendation) DETACH DELETE x")
-                got, _ = self.run_rec(reason, settings=replace(SETTINGS, max_replacements=0))
-                self.assertEqual(got, [])
+                got, _ = self.run_rec(frame(text))
+                self.assertEqual(len(got), 2)
                 self.assertEqual(self.checks()[0], check)
+                g = got[0]
+                self.assertEqual(g["reason_source"], "template")
+                self.assertEqual(g["reason_text"], f"『本1』について「転職を考えていたときの支えだった」と話していましたね。"
+                                                   f"『{g['title']}』は、同じ件名「職業」が付いた本です。")
+
+    def test_retry_then_accept(self):
+        """書き直しで通れば LLM のつなぎを使う。"""
+        def reason(p, n):
+            return {"reason_frame": "{anchor}について話しました。"} if n == 1 else good_reason(p)
+        got, llm = self.run_rec(reason, settings=replace(SETTINGS, llm_retries=1, parallel_llm=1))
+        self.assertEqual(got[0]["reason_source"], "llm")
+        self.assertIn("slot_missing", self.checks())
+
+    def test_book_without_quote_is_replaced(self):
+        """①（引用できる本人の言葉）が作れない本は、理由を出せないので入れ替える（0冊もありうる）。"""
+        self.q("MATCH (u:Utterance {id: 'UT1'}) SET u.text = '支え'")
+        got, llm = self.run_rec(good_reason)
+        self.assertEqual(got, [])
+        self.assertEqual(set(self.checks()), {"no_quote"})
+        self.assertEqual(llm.calls["reason"], [])          # 部品が作れないときは LLM を呼ばない
 
     def test_failed_book_is_replaced_in_mmr_order(self):
-        def reason(p, n):
-            return {**good_reason(p), "quote_id": "x"} if p["book"]["title"] == "候補1号" else good_reason(p)
-        got, _ = self.run_rec(reason, settings=replace(SETTINGS, theme_coverage=False))   # MMR だけのとき
+        r = self.rec(self.search, SchemaLLM(lambda c: NOT_FIT, good_reason),
+                     settings=replace(SETTINGS, theme_coverage=False))   # MMR だけのとき
+        orig = r.plan
+        r.plan = lambda uid, c, *a: Problem("no_second_part", "x") if c.isbn == nb(1).isbn else orig(uid, c, *a)
+        got = r.recommend(USER)
         run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
         order = run["mmr_order"]
         self.assertEqual(order[0], nb(1).isbn)
@@ -562,7 +706,7 @@ class ReasonTest(RecommenderTestBase):
     def test_parallel_gives_same_result(self):
         """NDL の検索・理由を同時に動かしても、順番に動かしたときと同じ本・同じ理由・同じ記録の順になる。"""
         def reason(p, n):
-            return {**good_reason(p), "quote_id": "x"} if p["book"]["title"] == "候補1号" else good_reason(p)
+            return {"reason_frame": "x"} if p["book"] == "候補1号" else good_reason(p)
 
         def rounds():
             runs = self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t ORDER BY x.at DESC, x.id")
@@ -574,12 +718,15 @@ class ReasonTest(RecommenderTestBase):
         par, _ = self.run_rec(reason, batch_id="B1", settings=replace(SETTINGS, parallel_llm=4, parallel_search=3))
         self.assertEqual([(g["isbn"], g["reason_text"]) for g in seq], [(g["isbn"], g["reason_text"]) for g in par])
         self.assertEqual(seq_rounds, rounds())
+        self.assertIn("template", [r["result"] for r in seq_rounds])
         self.assertIn("timings", json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"]))
 
     def test_long_reason_is_kept(self):
         """組み立てた理由が80字を超えても捨てない（字数はプロンプトで頼むだけ）。"""
-        got, _ = self.run_rec(lambda p, n: {**good_reason(p), "reason": "『本1』について{quote}と話していました。" + "あ" * 60})
+        got, _ = self.run_rec(frame("{anchor}について{quote}と話していました。" + "あ" * 60 + "{book}も{bib}です。"),
+                              settings=replace(SETTINGS, connector_max_chars=100))
         self.assertEqual(len(got), 2)
+        self.assertEqual(got[0]["reason_source"], "llm")
         self.assertGreater(len(got[0]["reason_text"]), 80)
 
     def test_book_without_cover_is_replaced(self):
@@ -593,14 +740,12 @@ class ReasonTest(RecommenderTestBase):
         run = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
         self.assertIn({"isbn": nb(1).isbn, "result": "no_cover"}, run["rounds"])
 
-    def test_bibliographic_candidate_with_negative_judgment_cannot_use_content(self):
-        """書誌の道の候補は照合で落ちないが、判定が「なし」なら content の理由は検証で落ちる。"""
+    def test_bibliographic_candidate_with_negative_judgment_uses_bibliography(self):
+        """書誌の道の候補は照合で落ちないが、判定が「なし」なら②は内容紹介ではなく共有する書誌になる。"""
         desc = FakeDescriber({nb(1).isbn: "転職の迷いを描く。"})
-        got, llm = self.run_rec(lambda p, n: {**good_reason(p), "link_type": "content",
-                                              "reason": "『本1』について{quote}と。{evidence}"},
-                                describer=desc, settings=replace(SETTINGS, max_replacements=0))
-        self.assertEqual(got, [])
-        self.assertIn("content_not_judged", self.checks())
+        got, llm = self.run_rec(good_reason, describer=desc)
+        g = next(x for x in got if x["isbn"] == nb(1).isbn)
+        self.assertEqual((g["link_type"], g["evidence_text"]), ("bibliographic", None))
         self.assertTrue(llm.calls["fit"])                  # 選ばれた書誌の道の候補を、その時点で判定した
 
     def test_mock_client_end_to_end(self):
@@ -610,6 +755,7 @@ class ReasonTest(RecommenderTestBase):
         self.assertTrue(got)
         for g in got:
             self.assertIn(g["quoted_text"], "転職を考えていたときの支えだった")
+            self.assertEqual(g["reason_source"], "llm")
 
 
 class BaselineTest(RecommenderTestBase):
@@ -628,12 +774,12 @@ class BaselineTest(RecommenderTestBase):
                 self.assertEqual((p.meaning_ids, p.kind, p.strength), ([], "bib", None))
 
     def test_baseline_reason_without_quote(self):
-        def reason(p, n):
-            bib = next(r["relation_id"] for r in p["relations"] if r["type"] == "WRITTEN_BY")
-            return {"link_type": "bibliographic", "grounding_relation_ids": [bib], "quote_id": "",
-                    "reason": f"『{p['anchor']['title']}』と同じ著者の本です。"}
-        got = self.rec(self.search, SchemaLLM(lambda c: NOT_FIT, reason)).recommend(USER)
+        llm = SchemaLLM(lambda c: NOT_FIT, frame("{book}は、{anchor}と{bib}です。"))
+        got = self.rec(self.search, llm).recommend(USER)
         self.assertEqual(len(got), 1)                      # 2冊は同じ著者なので1冊
+        self.assertNotIn("quote", llm.calls["reason"][0])  # baseline には本人の言葉を渡さない
+        self.assertRegex(got[0]["reason_text"], rf"^『{got[0]['title']}』は、『本\d』と同じ著者「作家B」の本です。$")
+        self.assertEqual((got[0]["quoted_text"], got[0]["reason_source"]), (None, "llm"))
         row = self.q("MATCH (r:Recommendation) RETURN r.condition AS c, COUNT { (r)-[:GROUNDED_IN]->() } AS g")[0]
         self.assertEqual((row["c"], row["g"]), ("baseline", 0))
         trace = json.loads(self.q("MATCH (x:RecommendationRun) RETURN x.trace AS t")[0]["t"])
@@ -679,6 +825,39 @@ class FavoriteOrderTest(RecommenderTestBase):
         self.q("MATCH (m:Meaning {id: $id}) SET m.invalid_at = datetime()", id=self.fav_id)   # 改められた・取り下げた
         got = self.rec(self.search).recommend(USER, batch_id="B1")
         self.assertTrue(got and all(g["favorite_note"] is None for g in got))
+
+
+class PatternRouteTest(RecommenderTestBase):
+    """型による探し方（4.4.1）: 意味づけの本が当たる並び方の型に合う道の経路を強める。型は Meaning.patterns にも残す。"""
+
+    def setUp(self):
+        super().setUp()
+        self.shelf([[1, 2]], 5)
+        self.m1 = self.evoc(1)
+        self.search = FakeSearch({("Person", "作家A"): [nb(10, authors=[person("作家A", "pa")])]})
+
+    def strength(self, patterns):
+        r = self.rec(self.search)
+        r.patterns = lambda user_id: patterns
+        trace = {}
+        cands = r.generate_candidates(USER, trace=trace)
+        path = next(p for c in cands for p in c.paths if p.anchor_isbn == isbn(1) and p.relations[-1].startswith("WRITTEN_BY"))
+        return path, trace
+
+    def test_author_pattern_strengthens_author_route(self):
+        base, _ = self.strength([])
+        got, trace = self.strength([{"cue_type": "author", "focal_isbns": [isbn(1)]}])
+        self.assertAlmostEqual(got.strength, base.strength + SETTINGS.pattern_route_bonus["author"]["WRITTEN_BY"])
+        self.assertEqual(trace["meaning_patterns"], {self.m1.id: ["author"]})
+        self.assertEqual(self.q("MATCH (m:Meaning {id: $id}) RETURN m.patterns AS p", id=self.m1.id)[0]["p"], ["author"])
+        self.assertEqual(self.repo.get_meaning(self.m1.id).patterns, ["author"])   # 型を書いたあとも読み込める
+
+    def test_unexplained_pattern_does_not_touch_bib_route(self):
+        base, _ = self.strength([])
+        got, _ = self.strength([{"cue_type": "interest", "focal_isbns": [isbn(1), isbn(2)]}])   # 本2は意味づけにない
+        self.assertAlmostEqual(got.strength, base.strength)
+        got, _ = self.strength([{"cue_type": "design", "focal_isbns": [isbn(1)]}])                # 意味の道だけ強める
+        self.assertAlmostEqual(got.strength, base.strength)
 
 
 class NotesBesideReasonTest(RecommenderTestBase):

@@ -13,6 +13,9 @@ LLM の文は検証し（check_text: 『』の書名・禁止語・問いは1つ
     - 終わる条件: 対象の本すべてに答えがある（all_answered）／経過時間が phase1_time_limit_min に達した（time_limit。
       残りのきっかけは cue_skipped・time_limit）／聞くきっかけが残っていない（all_asked）
     - 読み終えた本の問い（read_completed）があれば、その本を最初に聞く（4.0 の問い）
+  自由に選ぶ段階（phase = 3）【新規：2026-12-02 選んで話す】: 第1段階が終わったら、持ち主が本棚で好きな本を選んで
+    話せるようにする（select）。選んだ本は cue_type = selected のきっかけになり、聞き方・閉じ方・確認は第1段階と同じ。
+    何度でも選べる（大きいまとまり・小さいまとまり・段をまたぐまとまり）。「次へ」（end_free）で第2段階に進む
   第2段階（phase = 2）: 決まった文で思い入れのある本をたずねる。持ち主は読んだ本から何冊でも選び、本ごとに思い入れを書く。
     書いた文は、理由・引用をそのままにした evocation（phase = deep）になり、LLM が作ったテーマのラベルだけを1回確かめる
     （cherish_review。確かめるまでは proposed）。確かめ終えたら advance で終わり
@@ -38,6 +41,7 @@ from .llm_json import LLMOutputError, call_json
 logger = logging.getLogger(__name__)
 
 PHASE1, PHASE2, DONE = 1, 2, 0
+FREE = 3   # 自由に選ぶ段階（第1段階と第2段階のあいだ）
 
 
 class TurnOut(BaseModel):
@@ -74,7 +78,8 @@ TURN_RULES = """あなたは、本棚の持ち主の話を聞く聞き手です�
 - 本の分け方や並べ方を表す言葉を使わない。とくに次の言葉は使わない: {banned}
   （ただし、持ち主が直前の答えで使った言葉は、そのまま受けて使ってよい）
 - 持ち主の答えが並べ方の説明だけ（「同じ作家だから」「色でそろえた」など）で、残りの往復が 1 以上なら、
-  move_on にせず、本そのものについての開いた問いを1つだけ聞く（例「その中で、特に印象に残っている本はありますか？」）
+  move_on にせず、その答えについての開いた問いを1つだけ聞く（例「どんなきっかけで、そうしたのですか？」）
+- 印象に残っている本・思い入れのある本・心に残った内容は聞かない（対話の最後に別にたずねるため）
 - 1回の発言で問うのは1つだけ。答えを先回りしない
 - 読んでいない本（未読）については、内容の感想ではなく、どんな期待から置いたかを聞く
 - 持ち主が「特に意味はない」「理由はない」のように答えたら、それ以上聞かずに短くお礼を言い、move_on を true にする
@@ -97,6 +102,10 @@ READ_COMPLETED_TEXT = "『{title}』を読み終えたんですね。{before}読
 UNREAD_TEXT = "まだ読んでいない『{title}』は、どんな期待から置きましたか？"
 CHERISH_TEXT_MANY = "上の段に{books}を置いていますね。この中に、特に思い入れのある本はありますか？ ほかの段の本でもかまいません。"
 CHERISH_TEXT_NONE = "この本棚の中に、特に思い入れのある本はありますか？"
+FREE_TEXT_START = ("本棚の中から、意味づけをしたい本を選んでください。1冊でも何冊でも、段をまたいでもかまいません。"
+                   "選んだら「この本について話す」を押してください。")
+FREE_TEXT_FIRST = ("ありがとうございました。ほかにも意味づけしたい本があれば、本棚で本を選んで話してください。"
+                   "大きなまとまりでも、その中の一部でも、段をまたいでもかまいません。")
 NO_CHERISH_TEXT = "特にない"
 _SUGGEST = re.compile(r"(から|ため|ので)(です|でしょう)か|それとも|または")
 
@@ -120,7 +129,18 @@ def first_question(cue_type: str, titles: list[str], *, unread: list[str] | None
     if cue_type == "read_completed":
         before = f"読む前は「{'」「'.join(hopes[:2])}」とのことでしたが、" if hopes else ""
         return READ_COMPLETED_TEXT.format(title=_short(titles[0]), before=before)
-    if cue_type == "density":   # 「〜から〜までの並び」は使わない（離れた本もまとめるため。5.5）
+    if cue_type == "selected":   # 持ち主が自分で選んだ本（自由に選ぶ段階）
+        if len(names) == 1:
+            text = f"選んだ{names[0]}は、あなたにとってどんな本ですか？"
+        elif len(names) > 4:
+            text = f"選んだ{''.join(names[:3])}など{len(names)}冊は、どんなまとまりですか？"
+        else:
+            text = f"選んだ{''.join(names)}は、どんなまとまりですか？"
+    elif cue_type == "cluster" and len(names) == 1:
+        text = f"{names[0]}について、教えてください。"
+    elif cue_type == "cluster" and len(names) > 4:   # まとまりは段まるごとのこともあるので、書名は3冊まで
+        text = f"{''.join(names[:3])}など、{len(names)}冊の並びについて、教えてください。"
+    elif cue_type == "density":   # 「〜から〜までの並び」は使わない（離れた本もまとめるため。5.5）
         text = f"{''.join(names[:3])}など、{len(names)}冊の本について、聞かせてください。"
     elif len(names) > 4:
         text = f"{names[0]}から{names[-1]}までの並びについて、教えてください。"
@@ -226,7 +246,7 @@ class DialogueFlow:
     def _progress(self, session_id: str) -> dict:
         """画面に出す進み具合: 聞いた（または聞いている）きっかけの数と、きっかけの数（飛ばしたものを除く）。
         answered_books・total_books は、答えが出た本の数と対象の本の数。"""
-        cs = [c for c in self._cues(session_id) if c.cue_type != "deep"]
+        cs = [c for c in self._cues(session_id) if c.cue_type not in ("deep", "selected")]
         targets = {i for c in cs for i in c.focal_isbns}
         answered = set(self.repo.answered_isbns(session_id)) & targets
         live = [c for c in cs if c.status != "skipped"]
@@ -313,7 +333,7 @@ class DialogueFlow:
         return TurnOut(message=FALLBACK_THANKS if done else FALLBACK_FOLLOWUP, move_on=done)
 
     # ---------------------------------------------------------------- 問う
-    def _ask(self, user_id: str, session_id: str, cue) -> dict:
+    def _ask(self, user_id: str, session_id: str, cue, *, bridge_on: bool = True, phase: int = PHASE1) -> dict:
         """きっかけの最初の問い（サーバーが作る）。直前の答えがあれば、LLM のつなぎの一言を前に付ける。"""
         books = self._books(user_id)
         titles = self._titles(cue, books)
@@ -324,14 +344,14 @@ class DialogueFlow:
             hopes = [m["text"] for m in self.repo.expectation_meanings(user_id, cue.isbns[0]) if m.get("text")]
             unread = []
         question = first_question(cue.cue_type, titles, unread=unread, hopes=hopes)
-        bridge = self._bridge(user_id, session_id, cue)
+        bridge = self._bridge(user_id, session_id, cue) if bridge_on else ""
         message = f"{bridge}{question}" if bridge else question
         self.repo.update_cue(cue.id, status="asked")
         self._say(session_id, "assistant", message, cue.id)
         self._log("cue_start", user_id=user_id, session_id=session_id, cluster_id=cue.id, kind=cue.cue_type,
                   detail=",".join(cue.isbns), choice=",".join(cue.focal_isbns))
         return {"type": "question", "message": message, "cluster_id": cue.id, "focus_isbns": list(cue.isbns),
-                "phase": PHASE1, "progress": self._progress(session_id)}
+                "phase": phase, "progress": self._progress(session_id)}
 
     # ---------------------------------------------------------------- 操作
     def start(self, user_id: str, session_id: str) -> dict:
@@ -343,7 +363,8 @@ class DialogueFlow:
                 colors = self.colors(sorted(books)) or {}
             except Exception as e:  # noqa: BLE001 - 色がなくても対話はできる（デザインの型が出ないだけ）
                 logger.warning("表紙の色を読めませんでした: %s", e)
-        cues = find_cues(self.repo, user_id, self.s, colors=colors)
+        # system_cues が False なら、システムのきっかけは作らず、最初から本棚で選んで話す（読み終えた本の問いだけ先に聞く）
+        cues = find_cues(self.repo, user_id, self.s, colors=colors) if self.s.system_cues else []
         cue = self.repo.take_question_cue(user_id, session_id, at=self.now())
         if cue and cue["kind"] == "read_completed" and cue["isbns"] and cue["isbns"][0] in books:
             cues.insert(0, {"id": str(uuid.uuid4()), "cue_type": "read_completed", "isbns": [cue["isbns"][0]],
@@ -369,7 +390,7 @@ class DialogueFlow:
         if done:
             self.repo.update_cue(cue.id, status="closed")
         return {"type": "answer", "message": out.message.strip(), "cluster_id": cue.id, "cluster_done": done,
-                "focus_isbns": list(cue.isbns), "phase": PHASE1, "progress": self._progress(session_id)}
+                "focus_isbns": list(cue.isbns), "phase": sess.phase or PHASE1, "progress": self._progress(session_id)}
 
     def advance(self, session_id: str, user_id: str | None = None) -> dict:
         """きっかけの確認が済んだら呼ぶ。次のきっかけの問い・第2段階の問い・終わり（done）のどれかを返す。"""
@@ -385,8 +406,10 @@ class DialogueFlow:
                 self._log("cue_end", user_id=user_id, session_id=session_id, cluster_id=c.id, kind=c.cue_type,
                           detail=",".join(c.isbns), choice=",".join(c.focal_isbns), turns=c.turns,
                           answered_books=sum(1 for i in c.focal_isbns if i in answered))
+        if sess.phase == FREE:
+            return self._free_prompt(session_id, first=False)
         if sess.phase == PHASE1:
-            phase1 = [c for c in cues if c.cue_type != "deep"]
+            phase1 = [c for c in cues if c.cue_type not in ("deep", "selected")]
             targets = {i for c in phase1 for i in c.focal_isbns}
             elapsed = (self.now() - sess.started_at).total_seconds() / 60
             limit = self.s.phase1_time_limit_min
@@ -412,17 +435,85 @@ class DialogueFlow:
                     self._log("cue_skipped", user_id=user_id, session_id=session_id, cluster_id=c.id,
                               kind=c.cue_type, result="time_limit", detail=",".join(c.isbns))
             # 一度も問われなかった本: どのきっかけでも聞いていない本
-            asked_books = {i for c in self._cues(session_id) if c.cue_type != "deep"
+            asked_books = {i for c in self._cues(session_id) if c.cue_type not in ("deep", "selected")
                            and c.status in ("asked", "closed", "answered") for i in c.isbns}
             unasked = len(targets - asked_books)
-            self.repo.set_session_phase(session_id, phase=PHASE2, phase1_ended_at=self.now(),
-                                        phase2_started_at=self.now(), end_reason=reason)
             self._log("phase_end", user_id=user_id, session_id=session_id, phase=1, end_reason=reason,
                       unasked_books=unasked, elapsed_min=round(elapsed, 3), turns=sum(c.turns for c in phase1))
+            if self.s.free_selection or not self.s.system_cues:   # 持ち主が本棚で選んで話す段階へ
+                self.repo.set_session_phase(session_id, phase=FREE, phase1_ended_at=self.now(), end_reason=reason)
+                return self._free_prompt(session_id, first=True, opening=not asked_books)
+            self.repo.set_session_phase(session_id, phase=PHASE2, phase1_ended_at=self.now(),
+                                        phase2_started_at=self.now(), end_reason=reason)
             return self._cherish_question(user_id, session_id)
         if sess.phase == PHASE2:
             return self._finish(user_id, session_id, sess)
         return {"type": "done", "phase": DONE}
+
+    # ---------------------------------------------------------------- 自由に選ぶ段階
+    def _free_prompt(self, session_id: str, *, first: bool, opening: bool = False) -> dict:
+        """opening: まだ何も聞いていない（対話の最初）。2回目からは何も言わない（持ち主は好きなだけ選べるので、
+        「ほかにもありますか」とは聞かない。画面は選べる状態に戻るだけ）。"""
+        if not first:
+            return {"type": "free", "message": None, "phase": FREE, "progress": self._progress(session_id)}
+        text = FREE_TEXT_START if opening else FREE_TEXT_FIRST
+        self._say(session_id, "assistant", text, None)
+        return {"type": "free", "message": text, "phase": FREE, "progress": self._progress(session_id)}
+
+    def select(self, session_id: str, isbns: list[str]) -> dict:
+        """自由に選ぶ段階: 持ち主が本棚で選んだ本について問う。選んだ本は本棚の読み順に並べ、cue_type = selected の
+        きっかけにする（焦点は選んだ本すべて）。つなぎの一言は付けない（持ち主が自分で話題を選んだため）。"""
+        sess = self._session(session_id)
+        if sess.phase != FREE:
+            raise DialogueFlowError("今は本を選んで話す時間ではありません")
+        if self._current(session_id) is not None:
+            raise DialogueFlowError("まだ話している本があります")
+        books = {b["isbn"]: b for b in self.repo.shelf_books(sess.user_id) if b["tier"] is not None}
+        picked = list(dict.fromkeys(i for i in isbns or [] if i))
+        if not picked:
+            raise DialogueFlowError("本棚で本を選んでください")
+        unknown = [i for i in picked if i not in books]
+        if unknown:
+            raise DialogueFlowError("本棚に並んでいる本から選んでください")
+        picked.sort(key=lambda i: (books[i]["tier"], books[i]["position"], i))
+        n = sum(1 for c in self._cues(session_id) if c.cue_type == "selected")
+        cue = self.repo.add_cue(session_id, {"id": str(uuid.uuid4()), "cue_type": "selected", "isbns": picked,
+                                             "focal_isbns": list(picked), "priority": None, "reading_order": None,
+                                             "order": 1000 + n, "status": "pending"})
+        self._log("free_select", user_id=sess.user_id, session_id=session_id, cluster_id=cue.id,
+                  shown=len(picked), detail=",".join(picked), round=n + 1)
+        return self._ask(sess.user_id, session_id, cue, bridge_on=False, phase=FREE)
+
+    def reselect(self, session_id: str) -> dict:
+        """選んだ本について話している途中で「選び直す」: そのきっかけを飛ばして（skipped）、選べる状態に戻る。
+        途中の答えは発話として残るが、意味づけは取り出さない。"""
+        sess = self._session(session_id)
+        if sess.phase != FREE:
+            raise DialogueFlowError("今は本を選んで話す時間ではありません")
+        cur = self._current(session_id)
+        if cur is None or cur.cue_type != "selected":
+            raise DialogueFlowError("選び直す本がありません")
+        self.repo.update_cue(cur.id, status="skipped")
+        self._log("free_reselect", user_id=sess.user_id, session_id=session_id, cluster_id=cur.id,
+                  shown=len(cur.isbns), turns=cur.turns)
+        return self._free_prompt(session_id, first=False)
+
+    def end_free(self, session_id: str) -> dict:
+        """自由に選ぶ段階を終えて、第2段階（思い入れの本）へ。"""
+        sess = self._session(session_id)
+        if sess.phase != FREE:
+            raise DialogueFlowError("今は本を選んで話す時間ではありません")
+        if self._current(session_id) is not None:
+            raise DialogueFlowError("まだ話している本があります")
+        cues = self._cues(session_id)
+        for c in cues:   # 閉じたまま確認を終えていないきっかけがあれば、ここで済ませる
+            if c.status == "closed":
+                self.repo.update_cue(c.id, status="answered")
+        chosen = [c for c in cues if c.cue_type == "selected"]
+        self._log("free_end", user_id=sess.user_id, session_id=session_id, shown=len(chosen),
+                  turns=sum(c.turns for c in chosen))
+        self.repo.set_session_phase(session_id, phase=PHASE2, phase2_started_at=self.now())
+        return self._cherish_question(sess.user_id, session_id)
 
     # ---------------------------------------------------------------- 第2段階
     def _cherish_candidates(self, user_id: str) -> tuple[list[dict], list[dict]]:

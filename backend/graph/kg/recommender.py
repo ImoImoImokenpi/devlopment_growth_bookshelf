@@ -23,11 +23,14 @@
   関連度 = 正規化した項（意味づけの強さ・書誌的な近さ（共有する書誌ノードの idf の合計）・内容の合い方（第1段））の
   等しい重みの平均（欠損の項は入れない。差が flat_range 未満の項は全候補 0.5）。baseline は意味づけの強さがない。
   3冊は MMR（λ = mmr_lambda）と制約（著者の重なり・同じ起点 max_same_anchor・思い入れの起点 max_cherished_anchor）で選ぶ。
-  LLM は理由だけを書く。引用は quote_id（本人の発話の単位の ID）で選ばせ、{quote}・{evidence} の位置にサーバーが原文を入れる。
-  検証に落ちたら書き直させ（llm_retries）、それでもだめなら MMR の順で次の本に入れ替える（max_replacements）。
+  理由は2部構成（4.4.3）: ①あなたの言葉（起点の本と本人の発話の引用）②この本の根拠（内容紹介の単位か、共有する書誌）。
+  引用・内容紹介の単位・書誌の値はサーバーが ID で決め（引用は第2段の判定の utterance_id。書誌なら起点の意味づけの最初の単位）、
+  LLM は①と②をつなぐ言葉だけを {anchor}・{quote}・{evidence}／{bib}・{book} の位置の印つきで書く（文は②で終える）。
+  検証に落ちたら書き直させ（llm_retries）、それでもだめならテンプレートの理由で出す（reason_source = template）。
+  ①か②が作れない本だけ、MMR の順で次の本に入れ替える（max_replacements）。
 
 関係 ID: 意味づけは Meaning の id。書誌は「種類:ISBN:キー」。観点は HAS_FACET:意味づけ:観点、件名は ALIGNED_WITH:観点:件名、
-  検索語は HAS_TERM:観点:語 と候補側の MATCHES:ISBN:語:場所。本人の言葉の文は R:意味づけ・発話ID#n、内容紹介の文は DESCRIPTION:ISBN#n。
+  検索語は HAS_TERM:観点:語 と候補側の MATCHES:ISBN:語:場所。本人の言葉の文は R:意味づけ・発話ID#n、内容紹介の単位は DESCRIPTION:ISBN#文の番号-単位の番号。
 
 推薦の記録（RecommendationRun）の trace: settings・seeds・facets・candidates・judgments・match・ranked・mmr_order・
 sensitivity（重みの感度分析）・meanings・rounds・labels・chosen。研究者用の画面（/research/recommendations）がこれを読む。
@@ -61,7 +64,9 @@ SEM_RELS = ("HAS_FACET", "ALIGNED_WITH", "HAS_TERM", "MATCHES")   # システム
 # テーマの統合で件名につないだ関係の source のうち、テーマ（subject:件名）として数えるもの（llm は使わない。4.4.2）
 THEME_SUBJECT_SOURCES = ("exact", "embedding")
 MEANING_REL = {"value": "VALUES", "evocation": "EVOKES", "group": "GROUPED_AS", "connection": "CONNECTED_BECAUSE"}
-PUSHY = ("きっと", "気に入", "間違いな", "必ず", "ぜひ", "絶対")
+# LLM が書いたつなぎの言葉に入れてはいけない、売り込み・評価・感想の言葉（4.4.4）
+PUSHY = ("きっと", "気に入", "間違いな", "必ず", "ぜひ", "絶対", "ぴったり", "おすすめ", "オススメ", "お勧め", "最適",
+         "楽しめ", "満足", "魅力", "素晴らし", "すばらし", "最高")
 LINK_TYPES = ("bibliographic", "content")
 
 
@@ -110,6 +115,7 @@ def search_note(path, meaning_label: str | None) -> str | None:
     label = path.via[0] if path.via else None
     if path.kind == "meaning" and m and v:
         how = f"『{v}』という言葉" if label == "Term" else f"件名『{v}』"
+        # 観点のラベルは LLM が作った言葉なので参加者には見せない（研究者用ページの trace にだけ残す）。探した言葉だけを示す
         return f"あなたの『{m}』という意味づけから、{how}で探しました。"
     rel = _BIB_SEARCH.get(label or "")
     if not rel or not v:
@@ -219,24 +225,34 @@ def split_sentences(text: str | None) -> list[str]:
     return [p.strip() for p in parts if p and p.strip()]
 
 
+def _sentence_units(sent: str, max_chars: int) -> list[str]:
+    """1文を単位に分ける: max_chars を超える文は読点で区切って max_chars 以内にまとめ直す。"""
+    if len(sent) <= max_chars:
+        return [sent]
+    out, buf = [], ""
+    for piece in re.split(r"(?<=[、，,])", sent):
+        if buf and len(buf) + len(piece) > max_chars:
+            out.append(buf)
+            buf = piece
+        else:
+            buf += piece
+    if buf:
+        out.append(buf)
+    return [u for u in (x.strip() for x in out) if u]
+
+
 def split_units(text: str | None, max_chars: int) -> list[str]:
     """本人の発話を引用の単位に分ける: 文に分け、max_chars を超える文は読点で区切って max_chars 以内にまとめ直す。
     読点で区切っても長すぎる部分は、そのまま1単位にする（照合には使うが、引用の候補にはならない）。"""
-    out = []
-    for sent in split_sentences(text):
-        if len(sent) <= max_chars:
-            out.append(sent)
-            continue
-        buf = ""
-        for piece in re.split(r"(?<=[、，,])", sent):
-            if buf and len(buf) + len(piece) > max_chars:
-                out.append(buf)
-                buf = piece
-            else:
-                buf += piece
-        if buf:
-            out.append(buf)
-    return [u for u in (x.strip() for x in out) if u]
+    return [u for sent in split_sentences(text) for u in _sentence_units(sent, max_chars)]
+
+
+def description_units(isbn: str, text: str | None, max_chars: int) -> list[tuple[str, str]]:
+    """内容紹介を単位に分けて ID を振る（DESCRIPTION:ISBN#文の番号-単位の番号）。本人の発話と同じく、max_chars を
+    超える文は読点で区切る（4.3）。読点で区切っても長い部分は1単位のまま（照合には使うが、理由の根拠にはしない）。"""
+    return [(f"DESCRIPTION:{isbn}#{n}-{k}", u)
+            for n, sent in enumerate(split_sentences(text), start=1)
+            for k, u in enumerate(_sentence_units(sent, max_chars), start=1)]
 
 
 def book_bib(book: BookIn) -> set[tuple[str, str, str]]:
@@ -341,6 +357,10 @@ class SeedPath:
     theme_weight: float = 0.0      # そのテーマを確認済みの意味づけで支える本の冊数
     theme_cherished: bool = False  # そのテーマに思い入れの本（CHERISHES）が入っているか
     anchor_favorite: dict | None = None   # 起点の本の好きな順（{rank, of, meaning_id}。4.4.1・4.4.3）
+    facet_label: str | None = None        # 観点のラベル（探し方の説明に使う。4.4.6）
+    patterns: list = field(default_factory=list)   # 意味づけが当たる並び方の型（型による探し方。4.4.1）
+    facet_words: list = field(default_factory=list)          # 観点の検索語と件名（理由の①の引用を選ぶのに使う）
+    facet_utterance_ids: list = field(default_factory=list)  # 観点の根拠の発話
 
 
 @dataclass
@@ -362,6 +382,9 @@ class CandidatePath:
     theme_cherished: bool = False  # そのテーマに思い入れの本（CHERISHES）が入っているか
     anchor_favorite: dict | None = None   # 起点の本の好きな順（{rank, of, meaning_id}）
     via_value: str | None = None   # 探した値の表示名（件名・検索語・著者名・分類・シリーズ名。探し方の説明に使う）
+    facet_label: str | None = None
+    facet_words: list = field(default_factory=list)
+    facet_utterance_ids: list = field(default_factory=list)
     factor: float = 1.0
     terms: dict = field(default_factory=dict)       # 各項の生の値
     normalized: dict = field(default_factory=dict)  # 各項の正規化した値（欠損の項は、その回の中央値で補った値）
@@ -391,7 +414,7 @@ class Candidate:
     book: BookIn
     paths: list[CandidatePath]
     description: str | None = None
-    desc_units: list[tuple[str, str]] = field(default_factory=list)   # [(DESCRIPTION:ISBN#n, 文)]
+    desc_units: list[tuple[str, str]] = field(default_factory=list)   # [(DESCRIPTION:ISBN#n-k, 単位)]
     fit_by_meaning: dict = field(default_factory=dict)                # meaning_id → (値, 本人の言葉の ID, 内容紹介の ID)
     fit_baseline: dict = field(default_factory=dict)                  # anchor_isbn → 値（baseline）
     judgment: dict = field(default_factory=dict)                      # meaning_id → 判定
@@ -460,54 +483,130 @@ FIT_RULES = """あなたは、本棚の持ち主の言葉と、ある本の内�
 
 
 class ReasonOut(BaseModel):
-    link_type: str = "bibliographic"
-    grounding_relation_ids: list[str] = []
-    quote_id: str = ""
-    reason: str
+    """LLM が書くのは、①と②をつなぐ言葉と位置の印だけ（4.4.3）。"""
+    reason_frame: str
 
 
 REASON_SCHEMA = {
     "type": "object",
-    "properties": {"link_type": {"type": "string", "enum": list(LINK_TYPES)},
-                   "grounding_relation_ids": {"type": "array", "items": {"type": "string"}},
-                   "quote_id": {"type": "string"}, "reason": {"type": "string"}},
-    "required": ["link_type", "grounding_relation_ids", "quote_id", "reason"],
+    "properties": {"reason_frame": {"type": "string"}},
+    "required": ["reason_frame"],
     "additionalProperties": False,
 }
 
-# 設計書 5.4（2026-11-19）
-REASON_RULES = """あなたは、すでに選ばれた本について、推薦の理由を書く役割です。どの本を推薦するかは変えません。
+# 位置の印（サーバーが原文・書誌の値を入れる）
+SLOTS = ("{anchor}", "{book}", "{quote}", "{evidence}", "{bib}")
+SLOT_RE = re.compile(r"『?\{(?:anchor|book)\}』?|「?\{quote\}」?|\{(?:evidence|bib)\}")
+
+# 2部構成の理由のテンプレート（LLM のつなぎが検証に落ちたときに使う。差し込む値はすべて原文なので検証で落ちない）
+REASON_TEMPLATES = {
+    "content": "{anchor}について{quote}と話していましたね。{book}は、{evidence}。",
+    "bibliographic": "{anchor}について{quote}と話していましたね。{book}は、{bib}です。",
+    "baseline": "{book}は、{anchor}と{bib}です。",
+}
+
+# 設計書 5.4（2026-11-19）、2部構成（2026-12-02）
+REASON_RULES = """あなたは、すでに選ばれた本の推薦の理由について、決まった部品をつなぐ言葉だけを書く役割です。どの本を推薦するかは変えません。
 推薦の目的は本を売り込むことではなく、持ち主がその本を自分に合うか判断できるようにすることです。
 
+# 理由の形（2部構成）
+① あなたの言葉: 持ち主が起点の本（anchor）について話した言葉（quote）を思い出させる
+② この本の根拠: 推薦する本（book）がその言葉にどうつながるかを示す（second。内容紹介の一部 evidence か、2冊が共有する書誌 bib）
+①と②を、つなぎの言葉で1〜2文にします。
+
 # 入力
-- book（推薦する本）と anchor（本棚でその隣に置く、持ち主の本）: 書名・著者・件名・分類
-- relations: 経路上の関係（relation_id・種類・confirmed）。confirmed が false のもの（観点・件名・検索語）は根拠にしない
-- quotes: 引用できる持ち主の言葉（ID つきの文）
-- evidence: 内容紹介の文（あるときだけ）
+- anchor・book: 書名
+- quote: 持ち主の言葉の原文（{{quote}} の位置にサーバーが「」つきで入れる）
+- second: ②の種類（evidence か bib）と、入る原文（{{evidence}} か {{bib}} の位置にサーバーが入れる。bib は「〜の本」の形で、
+  2冊に共通する書誌なら「同じ著者「〜」の本」のように「同じ」で始まる。共通しない書誌（件名・書名の言葉）に「も」「同じ」を付けない）
 
 # ルール
-- 理由は、relations と quotes と evidence だけを根拠にする。入力にない事実や、本の内容についての一般的な知識を書かない
-- 持ち主の言葉は、文字列を書き写さず、reason の中に {{quote}} と書いて位置を示し、quote_id にその ID を入れる（サーバーが「」つきで原文を入れる）
-- 内容紹介の文を使うときは {{evidence}} と書いて位置を示し、link_type を "content" にする。evidence がないときは "bibliographic" にし、本の内容に触れない
-- 理由には anchor の書名を『』で必ず入れる。『』で囲んでよいのは anchor と book の書名だけ。人名は2冊の著者名だけ
-- 原文を入れたあとで{max_chars}字以内に収まるよう、短く書く
-- 「きっと気に入ります」のような断定や売り込みの表現を使わない
-- grounding_relation_ids には、根拠にした関係を入れる（confirmed が true の意味づけを1つ以上。"bibliographic" なら書誌の関係も）
+- reason_frame には、部品の位置を {{anchor}}・{{quote}}・{{{second_slot}}}・{{book}} の印で書き、あなたはつなぐ言葉だけを書く
+- 書名・持ち主の言葉・内容紹介・書誌の値を書き写さない（『』「」を使わない。サーバーが入れる）。人名も書かない
+- {{anchor}}・{{quote}}・{{{second_slot}}} は1回ずつ必ず使う。{{book}} は1回まで。{{quote}} は {{{second_slot}}} より前に置く
+- 理由は②の根拠で終える。{{{second_slot}}} のあとは「。」「です。」のような、ごく短い結びだけにする
+- 評価・感想・売り込みの言葉（ぴったり・おすすめ・きっと・気に入る・楽しめる など）は書かない。入力にない事実を書かない
+- 部品を入れたあとで{max_chars}字以内に収まるよう、つなぎは短くする
 
 # 出力（JSONのみ）
-{{"link_type": "bibliographic", "grounding_relation_ids": ["..."], "quote_id": "...",
-  "reason": "『A』について{{quote}}と話していました。この本も同じ作家です。"}}"""
+{{"reason_frame": "{example}"}}"""
 
-REASON_RULES_BASELINE = """あなたは、すでに選ばれた本について、推薦の理由を書く役割です。どの本を推薦するかは変えません。
+REASON_RULES_BASELINE = """あなたは、すでに選ばれた本の推薦の理由について、決まった部品をつなぐ言葉だけを書く役割です。どの本を推薦するかは変えません。
+
+# 入力
+- anchor・book: 書名
+- second: 2冊が共有する書誌（{{bib}} の位置にサーバーが入れる。「同じ著者「〜」の本」のような形）
 
 # ルール
-- 理由は、relations にある書誌の関係（同じ著者・同じ件名・同じ分類・同じシリーズ）だけを根拠にする。本の内容に触れない
-- 理由には anchor の書名を『』で必ず入れる。『』で囲んでよいのは anchor と book の書名だけ。人名は2冊の著者名だけ。「」は使わない
-- {max_chars}字以内。断定や売り込みの表現を使わない
-- link_type は "bibliographic"、quote_id は空文字、grounding_relation_ids には根拠にした書誌の関係を入れる
+- reason_frame には、部品の位置を {{anchor}}・{{bib}}・{{book}} の印で書き、あなたはつなぐ言葉だけを書く
+- 書名・書誌の値を書き写さない（『』「」を使わない）。人名も書かない。本の内容に触れない
+- {{anchor}}・{{bib}} は1回ずつ必ず使う。{{book}} は1回まで。理由は {{bib}} で終え、そのあとは「です。」のような短い結びだけにする
+- 評価・感想・売り込みの言葉は書かない。部品を入れたあとで{max_chars}字以内
 
 # 出力（JSONのみ）
-{{"link_type": "bibliographic", "grounding_relation_ids": ["..."], "quote_id": "", "reason": "『A』と同じ著者の本です。"}}"""
+{{"reason_frame": "{{book}}は、{{anchor}}と{{bib}}です。"}}"""
+
+# ②の書誌の値の書き方（{bib} に入る形。4.4.3）。2冊に共通する書誌は「同じ」を付け、推薦する本だけの書誌（観点の件名で
+# 見つけた本の件名）と、書名・件名に観点の検索語が入っていること（MATCHES）は「同じ」を付けない
+BIB_PHRASES = {"PART_OF_SERIES": "シリーズ「{v}」の本", "WRITTEN_BY": "著者「{v}」の本",
+               "HAS_SUBJECT": "件名「{v}」が付いた本", "CLASSIFIED_AS": "分類「{v}」の本"}
+MATCH_PHRASES = {"title": "書名に「{v}」が入った本", "subject": "件名に「{v}」が入った本"}
+BIB_ORDER = ("PART_OF_SERIES", "WRITTEN_BY", "HAS_SUBJECT", "CLASSIFIED_AS")
+REL_LABEL = {"WRITTEN_BY": "Person", "HAS_SUBJECT": "Subject", "CLASSIFIED_AS": "NDC", "PART_OF_SERIES": "Series"}
+# 記号で終わる原文のあとに「。」を重ねない（「…収録!。」にしない）
+_DOUBLE_END = re.compile(r"([!！?？…♪])。")
+
+
+def bib_value(book: BookIn | None, rel: str, key: str) -> str | None:
+    """書誌の関係のキーから、表示する値（著者名・件名・分類記号・シリーズ名）を取る。"""
+    if book is None:
+        return None
+    if rel == "WRITTEN_BY":
+        return next((a.person.name for a in book.authors
+                     if (a.person.ndl_auth_id or fallback_key("name", a.person.name)) == key), None)
+    if rel == "HAS_SUBJECT":
+        return next((x.label for x in book.subjects if x.key == key), None)
+    if rel == "CLASSIFIED_AS":
+        return book.ndc.code if book.ndc and book.ndc.code == key else None
+    if rel == "PART_OF_SERIES":
+        return book.series.title if book.series and book.series.key == key else None
+    return None
+
+
+@dataclass
+class ReasonPlan:
+    """サーバーが決める理由の部品（4.4.3）。LLM はこれをつなぐ言葉だけを書く。"""
+    link_type: str                    # content（②が内容紹介）/ bibliographic（②が共有する書誌）
+    grounding: list[str]              # 根拠の関係 ID（引用の意味づけと、bibliographic なら書誌の関係）
+    anchor_title: str
+    book_title: str
+    quote: dict | None = None         # {id, text, meaning_id}（baseline は None）
+    quote_source: str | None = None   # judgment（第2段の utterance_id）/ first_unit（起点の意味づけの最初の単位）
+    evidence: dict | None = None      # {id, text}（content のとき）
+    bib: dict | None = None           # {relation_id, type, value, text}（bibliographic のとき）
+
+    @property
+    def second_slot(self) -> str:
+        return "evidence" if self.link_type == "content" else "bib"
+
+    def values(self) -> dict[str, str]:
+        out = {"anchor": f"『{_short_text(self.anchor_title, 40)}』", "book": f"『{_short_text(self.book_title, 40)}』"}
+        if self.quote:
+            out["quote"] = f"「{self.quote['text'].rstrip('。、，,')}」"
+        if self.evidence:
+            out["evidence"] = self.evidence["text"].rstrip("。、，,")
+        if self.bib:
+            out["bib"] = self.bib["text"]
+        return out
+
+    def fill(self, frame: str) -> str:
+        """位置の印に原文を入れる（印の外側に LLM が書いた『』「」は重ねない）。"""
+        vals = self.values()
+
+        def rep(m):
+            name = m.group(0).strip("『』「」")[1:-1]
+            return vals.get(name, m.group(0))
+        return _DOUBLE_END.sub(r"\1", SLOT_RE.sub(rep, frame.strip()))
 
 
 class CandidateCache:
@@ -709,7 +808,7 @@ class _RealSearch:
 class Recommender:
     def __init__(self, repo, llm, searcher=None, settings: RecommendSettings | None = None,
                  now: Callable[[], datetime] | None = None, cache: CandidateCache | None = None,
-                 describer=None, embedder=None, cover=None):
+                 describer=None, embedder=None, cover=None, patterns=None):
         """searcher(label, value, limit) は BookIn の一覧を返す（total(label, value) があれば NDL の総件数も読む）。
         searcher を省くと本物の NDL・内容紹介・埋め込みを使う。渡したとき（テスト）は、describer を渡さなければ内容紹介なし。"""
         real = searcher is None
@@ -727,6 +826,8 @@ class Recommender:
             describer = DescriptionStore(repo, retry_days=self.settings.description_retry_days, now=self.now)
         self.describer = describer
         self._embedder = embedder
+        # patterns(user_id) → 今の本棚の並び方の型（dialogue_plan.find_patterns）。なければ型による探し方はしない
+        self.patterns = patterns
         self._real = real
         # cover(isbn) → 表紙の URL か None。渡したときは、表紙を取れない本を推薦しない（次の本に入れ替える）
         self.cover = cover
@@ -769,7 +870,8 @@ class Recommender:
         return self.repo.recommend_meaning_seeds(user_id)
 
     def seed_paths(self, user_id: str, condition: str, labels: dict | None = None,
-                   seed_isbns: set[str] | None = None, rows: list[dict] | None = None) -> list[SeedPath]:
+                   seed_isbns: set[str] | None = None, rows: list[dict] | None = None,
+                   pattern_log: dict | None = None) -> list[SeedPath]:
         """起点からノードまでの経路。labels を渡せば表示名を入れる。seed_isbns は baseline の起点を限る。"""
         labels = {} if labels is None else labels
         if condition == "baseline":
@@ -885,8 +987,41 @@ class Recommender:
         for tid, lab in theme_label.items():
             labels[f"Theme:{tid}"] = lab
         labels[f"User:{user_id}"] = "利用者"
+        self._apply_patterns(user_id, out, meaning_books, pattern_log)
         self._fill_labels(out, labels)
         return out
+
+    def _apply_patterns(self, user_id: str, seeds: list[SeedPath], meaning_books: dict[str, set[str]],
+                        pattern_log: dict | None) -> None:
+        """型による探し方（4.4.1）: 意味づけの本が当たる並び方の型から、その型に合う道の経路の強さに足す。
+        例: 著者でそろえた並びに当たる意味づけは、同じ著者・シリーズの道を強める。書誌で説明できない並び（興味・
+        デザイン・浮いているもの・変わり目）に当たる意味づけは、意味の道（観点）を強める。型は参加者には見せない。
+        当たった型は Meaning.patterns にも残す（知識グラフで、意味づけを型で見られるように）。"""
+        if not self.patterns or not seeds:
+            return
+        from .dialogue_plan import meaning_patterns
+        try:
+            found = meaning_patterns(self.patterns(user_id) or [], meaning_books)
+        except Exception as e:  # noqa: BLE001 - 型が取れなくても推薦は続ける
+            logger.info("並び方の型を取れませんでした: %s", e)
+            return
+        table = self.settings.pattern_route_bonus or {}
+        for sp in seeds:
+            mid = sp.meaning_ids[-1] if sp.meaning_ids else None
+            types = found.get(mid) or []
+            if not types:
+                continue
+            route = "meaning" if sp.kind == "meaning" else sp.rel
+            bonus = max(((table.get(t) or {}).get(route, 0.0) for t in types), default=0.0)
+            sp.patterns = list(types)
+            if bonus and sp.strength is not None:
+                sp.strength = min(1.0, sp.strength + bonus)
+        if pattern_log is not None:
+            pattern_log.update(found)
+        try:
+            self.repo.set_meaning_patterns(found)
+        except Exception as e:  # noqa: BLE001
+            logger.info("意味づけの型を残せませんでした: %s", e)
 
     @staticmethod
     def _facet_seeds(r: dict, prefix_nodes: list[str], prefix_rels: list[str], common: dict,
@@ -897,17 +1032,20 @@ class Recommender:
         for f in r.get("facets") or []:
             labels[f"Facet:{f['id']}"] = f"観点「{f['label']}」"
             fn, fr = prefix_nodes + [f"Facet:{f['id']}"], prefix_rels + [facet_rel_id(mid, f["id"])]
+            fw = list(dict.fromkeys([t for t in f.get("terms") or [] if t]
+                                    + [sj["label"] for sj in f.get("subjects") or [] if sj.get("label")]))
+            fx = {"facet_label": f.get("label"), "facet_utterance_ids": list(f.get("utterance_ids") or [])}
             for sj in f.get("subjects") or []:
                 if not sj.get("key"):
                     continue
                 out.append(SeedPath(nodes=fn + [f"Subject:{sj['key']}"], relations=fr + [aligned_rel_id(f["id"], sj["key"])],
                                     label="Subject", key=sj["key"], value=sj["label"], rel="HAS_SUBJECT",
-                                    kind="meaning", facet_id=f["id"], **common))
+                                    kind="meaning", facet_id=f["id"], facet_words=[sj["label"]] + fw, **fx, **common))
             for t in f.get("terms") or []:
                 labels[f"Term:{t}"] = f"「{t}」"
                 out.append(SeedPath(nodes=fn + [f"Term:{t}"], relations=fr + [term_rel_id(f["id"], t)],
                                     label="Term", key=t, value=t, rel="MATCHES", kind="meaning",
-                                    facet_id=f["id"], **common))
+                                    facet_id=f["id"], facet_words=[t] + fw, **fx, **common))
         return out
 
     @staticmethod
@@ -991,7 +1129,10 @@ class Recommender:
         ex = exclusions or self.repo.recommend_exclusions(user_id)
         condition = condition or ex.get("condition") or "proposed"
         labels = trace.setdefault("labels", {}) if trace is not None else {}
-        seeds = self.seed_paths(user_id, condition, labels, seed_isbns, rows=rows)
+        pattern_log: dict = {}
+        seeds = self.seed_paths(user_id, condition, labels, seed_isbns, rows=rows, pattern_log=pattern_log)
+        if trace is not None:
+            trace["meaning_patterns"] = pattern_log   # 意味づけごとの並び方の型（型による探し方。4.4.1）
         if not seeds:
             raise RecommendError("推薦の起点になる、確かめた意味づけがまだありません" if condition != "baseline"
                                  else "推薦の起点になる本がまだありません")
@@ -1033,7 +1174,8 @@ class Recommender:
                                   facet_id=sp.facet_id, anchor_cherished=sp.anchor_cherished,
                                   theme_key=sp.theme_key, theme_label=sp.theme_label, theme_weight=sp.theme_weight,
                                   theme_cherished=sp.theme_cherished, anchor_favorite=sp.anchor_favorite,
-                                  via_value=sp.value)
+                                  via_value=sp.value, facet_label=sp.facet_label, facet_words=sp.facet_words,
+                                  facet_utterance_ids=sp.facet_utterance_ids)
                 if p.key in rejected_paths:
                     p.factor = s.rejected_path_penalty
                 cand.paths.append(p)
@@ -1187,15 +1329,14 @@ class Recommender:
             desc = {}
         for c in cands:
             c.description = desc.get(c.isbn)
-            c.desc_units = [(f"DESCRIPTION:{c.isbn}#{n}", t)
-                            for n, t in enumerate(split_sentences(c.description), start=1)]
+            c.desc_units = description_units(c.isbn, c.description, self.settings.evidence_max_chars)
         return desc
 
     def stage1(self, cands: list[Candidate], words: dict[str, list[tuple[str, str]]], condition: str,
                anchor_desc: dict[str, str | None] | None = None) -> None:
         """第1段: 本人の言葉の文と内容紹介の文の組ごとの max(0, cos) の最大値。"""
         from .embedding import encode
-        anchor_units = {a: split_sentences(d) for a, d in (anchor_desc or {}).items() if d}
+        anchor_units = {a: split_units(d, self.settings.evidence_max_chars) for a, d in (anchor_desc or {}).items() if d}
         docs = list(dict.fromkeys(t for c in cands for _, t in c.desc_units))
         queries = [t for ws in words.values() for _, t in ws] + [u for us in anchor_units.values() for u in us]
         queries = list(dict.fromkeys(queries))
@@ -1219,6 +1360,14 @@ class Recommender:
                         if v > best[0]:
                             best = (v, wid, eid)
                 c.fit_by_meaning[mid] = best
+
+    @staticmethod
+    def _stale(j: dict | None, c: Candidate, words: list[tuple[str, str]]) -> bool:
+        """「あり」の判定の ID が、今の本人の言葉・内容紹介の単位にない（単位の分け方が変わる前の判定）なら、判定し直す。"""
+        if not j or j.get("relation") != "あり":
+            return False
+        return j.get("evidence_id") not in {i for i, _ in c.desc_units} or \
+            j.get("utterance_id") not in {i for i, _ in words}
 
     def judge(self, user_id: str, c: Candidate, meaning_id: str, words: list[tuple[str, str]]) -> dict:
         """第2段: 候補1冊を独立に判定する（入力にない ID は「なし」）。判定は残して使い回す。"""
@@ -1262,8 +1411,9 @@ class Recommender:
                             key=lambda c: (-c.fit_by_meaning[mid][0], c.isbn))[:s.stage1_keep]
             keep += [(c.fit_by_meaning[mid][0], mid, c.isbn) for c in ranked]
         keep.sort(key=lambda x: (-x[0], x[2], x[1]))
-        cached = self.repo.fit_judgments(user_id, [(m, i) for _, m, i in keep])
         by_isbn = {c.isbn: c for c in meaning_only}
+        cached = {k: j for k, j in self.repo.fit_judgments(user_id, [(m, i) for _, m, i in keep]).items()
+                  if not self._stale(j, by_isbn[k[1]], words.get(k[0], []))}
         # 新しく判定する組（上から stage2_max_per_run 組まで）。判定は1組ずつ独立なので、同時に書かせる
         todo = [(mid, isbn) for _, mid, isbn in keep if (mid, isbn) not in cached][:s.stage2_max_per_run]
         fresh = dict(zip(todo, _pmap(lambda t: self.judge(user_id, by_isbn[t[1]], t[0], words.get(t[0], [])),
@@ -1438,6 +1588,7 @@ class Recommender:
                 # 経路は experience の本からしか作らないので、ここでは mixed を experience として扱う
                 "basis": "expectation" if (getattr(m, "basis", None) or "experience") == "expectation" else "experience",
                 "confirmed": _val(m.status) == "confirmed" and m.invalid_at is None,
+                "quote_text": getattr(m, "quote_text", None),
                 "utterances": [{"id": u["id"], "text": u["text"]} for u in self.repo.meaning_utterances(mid)]}
         return out
 
@@ -1476,22 +1627,149 @@ class Recommender:
                             out.append({"id": f"{u['id']}#{n}", "text": unit, "meaning_id": rid})
         return out
 
-    def evidence(self, user_id: str, c: Candidate, words: dict, condition: str) -> dict | None:
-        """content の理由に使える内容紹介の文（第2段で「あり」の判定の evidence_id）。書誌の道の候補は、ここで判定する。"""
+    def evidence(self, user_id: str, c: Candidate, words: dict, condition: str) -> tuple[dict | None, dict | None]:
+        """②に使える内容紹介の単位（第2段で「あり」の判定の evidence_id）と、その判定。書誌の道の候補は、ここで判定する。
+        単位が evidence_max_chars を超えるときは使わない（読点で区切れない長い文。4.3）。"""
         if condition in ("baseline", "no_content_check") or not c.desc_units:
-            return None
+            return None, None
         mid = c.best.meaning_id
         if not mid:
-            return None
+            return None, None
         j = c.judgment.get(mid)
         if j is None or j.get("relation") is None:
-            j = self.repo.fit_judgments(user_id, [(mid, c.isbn)]).get((mid, c.isbn)) or \
-                self.judge(user_id, c, mid, words.get(mid, []))
+            j = self.repo.fit_judgments(user_id, [(mid, c.isbn)]).get((mid, c.isbn))
+            if j is None or self._stale(j, c, words.get(mid, [])):
+                j = self.judge(user_id, c, mid, words.get(mid, []))
             c.judgment[mid] = j
         if j.get("relation") != "あり" or not j.get("evidence_id"):
-            return None
+            return None, j
         text = dict(c.desc_units).get(j["evidence_id"])
-        return {"id": j["evidence_id"], "text": text} if text else None
+        if not text or len(text) > self.settings.evidence_max_chars:
+            return None, j
+        return {"id": j["evidence_id"], "text": text}, j
+
+    @staticmethod
+    def bib_part(c: Candidate, rels: dict, books: dict[str, BookIn | None]) -> dict | None:
+        """②に使う書誌（内容紹介が使えないとき）。次の順に、値の取れる最初のもの:
+          0. 2冊に共通する書誌（シリーズ → 著者 → 件名。経路の関係でなくても、2冊が同じノードを持てば使う）
+          1. 選んだ経路で推薦する本が持つ書誌（観点の件名で見つけた本の件名。起点の本とは共通しない）
+          2. 観点の検索語が推薦する本の書名・件名に入っていること（MATCHES）
+          3. 2冊に共通する分類（NDC。ほとんどの小説が同じになるので最後）
+        同じ順位では、選んだ経路の関係 → 種類の順 → ID の順。"""
+        best = set(c.best.relations)
+        anchor_keys = {(rel, key) for rel, _, key in c.best.seed_bib}
+        ids = {r["relation_id"] for r in rels.values() if r["type"] in BIB_ORDER or r["type"] == "MATCHES"}
+        for rel, _, key in book_bib(c.book):
+            if (rel, key) in anchor_keys:
+                ids.add(bib_rel_id(rel, c.isbn, key))
+        opts = []
+        for rid in ids:
+            typ, rest = rid.split(":", 1)
+            if typ == "MATCHES":
+                isbn, tail = rest.split(":", 1)
+                term, place = tail.rsplit(":", 1)
+                if isbn != c.isbn or place not in MATCH_PHRASES or not term:
+                    continue
+                opts.append(((2, rid not in best, 0, rid), {"relation_id": rid, "type": typ, "value": term,
+                                                             "shared": False,
+                                                             "text": MATCH_PHRASES[place].format(v=term)}))
+                continue
+            isbn, key = rest.split(":", 1)
+            if isbn != c.isbn:      # 起点・つながりの本の側の関係は、推薦する本についての事実ではない
+                continue
+            v = bib_value(books.get(isbn), typ, key)
+            if not v:
+                continue
+            shared = (typ, key) in anchor_keys
+            if shared:
+                rank = 3 if typ == "CLASSIFIED_AS" else 0
+            elif rid in best:
+                rank = 1
+            else:
+                continue
+            text = ("同じ" if shared else "") + BIB_PHRASES[typ].format(v=v)
+            opts.append(((rank, rid not in best, BIB_ORDER.index(typ), rid),
+                         {"relation_id": rid, "type": typ, "value": v, "shared": shared, "text": text}))
+        return min(opts, key=lambda x: x[0])[1] if opts else None
+
+    @staticmethod
+    def _quote_of_facet(qs: list[dict], meaning_id: str, path) -> dict | None:
+        """観点から探した本の①: 観点の根拠の発話の単位のうち、観点の言葉（見つけた検索語・件名 → ほかの検索語・件名）を
+        含む最初の単位。言葉を含む単位がなければ、観点の根拠の発話の最初の単位。"""
+        utts = set(path.facet_utterance_ids or [])
+        units = [x for x in qs if x["meaning_id"] == meaning_id and (not utts or x["id"].split("#")[0] in utts)]
+        if not units:
+            return None
+        for w in path.facet_words or []:
+            nw = _norm(w)
+            if len(nw) < 2:
+                continue
+            hit = next((x for x in units if nw in _norm(x["text"])), None)
+            if hit:
+                return hit
+        return units[0] if utts else None
+
+    @staticmethod
+    def _quote_of_meaning(qs: list[dict], meaning_id: str, quote_text: str | None) -> dict | None:
+        """その意味づけの quote_text と重なる単位（単位が quote_text を含むか、quote_text に含まれる）。"""
+        qt = _norm(re.sub(r"[。、，,！？!?「」『』]", "", quote_text or ""))
+        if len(qt) < 2:
+            return None
+        for x in qs:
+            if x["meaning_id"] != meaning_id:
+                continue
+            u = _norm(re.sub(r"[。、，,！？!?「」『』]", "", x["text"]))
+            if u and (qt in u or u in qt):
+                return x
+        return None
+
+    def plan(self, user_id: str, c: Candidate, rels: dict, info: dict, words: dict, condition: str,
+             anchor: BookIn | None, anchor_title: str) -> "ReasonPlan | Problem":
+        """理由の部品をサーバーが決める（4.4.3）。①の引用: content なら第2段の判定の utterance_id。そうでなければ
+        （または判定の文が引用の候補でなければ）起点の意味づけの quote_text と重なる単位、なければ
+        その発話のうち min_quote_chars を満たす最初の単位。
+        ②: 内容紹介の単位（判定が「あり」）> 共有する書誌。どちらかが作れなければ Problem（その本は入れ替える）。"""
+        meanings = [r["relation_id"] for r in rels.values() if r["confirmed"] is True and r.get("basis") == "experience"]
+        if condition != "baseline" and not meanings:
+            return Problem("no_confirmed_meaning", "根拠に、確認済みで experience の意味づけの関係がありません")
+        evidence, j = self.evidence(user_id, c, words, condition)
+        bib = self.bib_part(c, rels, {c.isbn: c.book, **({anchor.isbn: anchor} if anchor else {})})
+        if evidence:
+            link = "content"
+        elif bib:
+            link = "bibliographic"
+        else:
+            return Problem("no_second_part", "②の根拠（判定が「あり」の内容紹介の単位も、共有する書誌も）がありません")
+        p = ReasonPlan(link_type=link, grounding=[], anchor_title=anchor_title, book_title=c.book.title,
+                       evidence=evidence if link == "content" else None, bib=bib if link == "bibliographic" else None)
+        if condition != "baseline":
+            qs = self.quotes(rels, info)
+            main = c.best.meaning_id if c.best.meaning_id in meanings else meanings[0]
+            q = None
+            if link == "content" and j:
+                q = next((x for x in qs if x["id"] == j.get("utterance_id") and x["meaning_id"] == main), None)
+                if q:
+                    p.quote_source = "judgment"
+            if q is None and c.best.kind == "meaning" and c.best.meaning_id == main:
+                # 観点から探した本は、その観点の言葉（見つけた検索語・件名から）を含む、観点の根拠の発話の単位を引用する
+                q = self._quote_of_facet(qs, main, c.best)
+                if q:
+                    p.quote_source = "facet"
+            if q is None:   # 取り出しで抜き出した言葉（quote_text）を含む単位を先に（同じ発話から複数の意味づけが出るため）
+                q = self._quote_of_meaning(qs, main, (info.get(main) or {}).get("quote_text"))
+                if q:
+                    p.quote_source = "meaning_quote"
+            if q is None:
+                q = next((x for x in qs if x["meaning_id"] == main), None) or (qs[0] if qs else None)
+                p.quote_source = "first_unit"
+            if q is None:
+                return Problem("no_quote", f"引用できる本人の言葉（{self.settings.min_quote_chars}〜"
+                                           f"{self.settings.quote_max_chars}字の単位）がありません")
+            p.quote = q
+            p.grounding.append(q["meaning_id"])
+        if link == "bibliographic":
+            p.grounding.append(bib["relation_id"])
+        return p
 
     @staticmethod
     def _names(cands: list[Candidate], c: Candidate, anchors: dict[str, BookIn | None]) -> set[str]:
@@ -1506,126 +1784,103 @@ class Recommender:
                 names |= {a.person.name for a in b.authors}
         return {n for n in names - allowed if n and len(_norm(n)) >= 2}
 
-    @staticmethod
-    def assemble(out: ReasonOut, quotes: list[dict], evidence: dict | None) -> tuple[str, str | None, str | None]:
-        """{quote}・{evidence} の位置に原文を入れた理由（と引用・内容紹介の原文）。引用は「」で囲む。"""
-        q = next((x for x in quotes if x["id"] == out.quote_id), None)
-        quoted = q["text"].rstrip("。") if q else None
-        ev = evidence["text"].rstrip("。") if evidence else None
-        text = out.reason.strip()
-        if quoted:
-            text = re.sub(r"「?\{quote\}」?", lambda _: f"「{quoted}」", text)
-        if ev:
-            text = text.replace("{evidence}", ev)
-        return text, quoted, ev
-
-    def validate(self, out: ReasonOut, c: Candidate, rels: dict, quotes: list[dict], evidence: dict | None,
-                 condition: str, assembled: str, anchor_title: str, bad_names: set[str]) -> Problem | None:
-        """4.4.4 の検証表。"""
+    def validate(self, out: ReasonOut, plan: ReasonPlan, condition: str, bad_names: set[str]) -> Problem | None:
+        """4.4.4: LLM が書いたつなぎの言葉と位置の印の検証。部品（引用・内容紹介・書誌の値）はサーバーが決めた原文なので、
+        言葉の検証はかけない（本人の引用に「きっと」や他の書名があっても落とさない）。"""
         s = self.settings
-        if not out.grounding_relation_ids:
-            return Problem("no_grounding", "根拠の関係がありません")
-        for rid in out.grounding_relation_ids:
-            if rid not in rels:
-                return Problem("relation_not_in_subgraph", f"部分グラフにない関係です: {rid}")
-        grounding = [rels[r] for r in out.grounding_relation_ids]
-        meanings = [r for r in grounding if r["confirmed"] is True and r.get("basis") == "experience"]
-        if condition != "baseline" and not meanings:
-            return Problem("no_confirmed_meaning", "根拠に、確認済みで experience の意味づけの関係がありません")
-        if condition == "baseline" and any(r["confirmed"] is not None for r in grounding):
-            return Problem("baseline_non_bib_relation", "baseline の根拠に書誌以外の関係があります")
-        if out.link_type not in LINK_TYPES:
-            return Problem("bad_link_type", f"link_type が不正です: {out.link_type}")
-        if condition == "baseline":
-            if out.quote_id or "{quote}" in out.reason or "「" in assembled:
-                return Problem("baseline_quote", "baseline の理由に引用があります")
-        else:
-            allowed = {q["id"]: q for q in quotes if q["meaning_id"] in {r["relation_id"] for r in meanings}}
-            if out.quote_id not in allowed or "{quote}" not in out.reason:
-                return Problem("quote_id_invalid", f"quote_id が根拠の意味づけの本人の言葉ではありません: {out.quote_id}")
-            if len(allowed[out.quote_id]["text"]) < s.min_quote_chars:
-                return Problem("quote_too_short", f"引用が{s.min_quote_chars}字未満です")
-        if out.link_type == "content":
-            if not evidence:
-                return Problem("content_not_judged", "照合の判定が「あり」でない本で、内容から説明しています")
-            if "{evidence}" not in out.reason:
-                return Problem("evidence_id_mismatch", "内容紹介の文（{evidence}）を使っていません")
-        else:
-            if "{evidence}" in out.reason:
-                return Problem("evidence_id_mismatch", "bibliographic の理由に内容紹介の文があります")
-            if not any(r["type"] in BIB_RELS for r in grounding):
-                return Problem("bibliographic_without_bib_relation", "書誌のつながりの根拠（書誌の関係）がありません")
-        # 言葉の検証は LLM が書いた部分（{quote}・{evidence} を入れる前）だけにかける。本人の言葉と内容紹介の原文は
-        # ID で選ばれた原文そのものなので検証しない（本人の引用に「きっと」や他の書名があっても落とさない。4.4.4）
-        written = re.sub(r"「?\{quote\}」?|\{evidence\}", "", out.reason or "").strip()
+        frame = (out.reason_frame or "").strip()
+        second = "{" + plan.second_slot + "}"
+        other = "{bib}" if plan.second_slot == "evidence" else "{evidence}"
+        if other in frame or frame.count("{book}") > 1 or (condition == "baseline" and "{quote}" in frame):
+            return Problem("slot_invalid", "使えない位置の印があります")
+        if re.search(r"\{[^{}]*\}", SLOT_RE.sub("", frame)):
+            return Problem("slot_invalid", "知らない位置の印があります")
+        need = ["{anchor}", second] + ([] if condition == "baseline" else ["{quote}"])
+        for slot in need:
+            if frame.count(slot) != 1:
+                return Problem("slot_missing", f"{slot} を1回だけ使っていません")
+        if condition != "baseline" and frame.index("{quote}") > frame.index(second):
+            return Problem("slot_order", "①（{quote}）が②より後にあります")
+        written = SLOT_RE.sub("", frame).strip()
         if not written:
-            return Problem("reason_empty", "理由が空です")
+            return Problem("reason_empty", "つなぎの言葉がありません")
+        tail = frame[frame.index(second) + len(second):].strip()
+        if len(tail) > s.frame_tail_max_chars:
+            return Problem("not_ending_with_basis", f"②のあとに{len(tail)}字あります（理由は②の根拠で終える）")
         if any(w in written for w in PUSHY):
-            return Problem("pushy", "売り込みの言葉を使っています")
-        titles = {_norm(re.split(r"\s[:：]\s|[:：]", unicodedata.normalize("NFKC", t))[0])
-                  for t in (anchor_title, c.book.title) if t}
-        for t in re.findall(r"『(.+?)』", written):
-            nt = _norm(t)
-            if not any(nt and (nt in x or x in nt) for x in titles):
-                return Problem("unknown_title_or_name", f"入力にない書名があります: 『{t}』")
+            return Problem("pushy", "売り込み・評価の言葉を使っています")
+        if re.search(r"[『』「」]", written):
+            return Problem("unknown_title_or_name", "つなぎの言葉に書名や引用を書いています")
         for n in bad_names:
             if _norm(n) in _norm(written):
                 return Problem("unknown_title_or_name", f"2冊の著者でない人名があります: {n}")
-        # 組み立てたあとの文: 起点の本の書名があり、位置の印が残っていない
-        if "{quote}" in assembled or "{evidence}" in assembled:
-            return Problem("quote_id_invalid", "原文に置き換えられない位置の印があります")
-        core = _title_core(anchor_title)
-        if core and core not in _norm(assembled):
-            return Problem("reason_no_title", "理由に起点の本の書名がありません")
+        if len(written) > s.connector_max_chars:
+            return Problem("connector_too_long", f"つなぎの言葉が{len(written)}字あります（{s.connector_max_chars}字まで）")
         return None
 
     def write_reason(self, user_id: str, c: Candidate, cands: list[Candidate], info: dict, words: dict,
                      condition: str, anchors: dict, rounds: list) -> tuple[dict | None, list[dict]]:
-        """1冊の理由を書かせ、検証する（最大 llm_retries 回書き直させる）。通れば保存用の値と、落ちた記録を返す。"""
+        """1冊の理由を作る。部品はサーバーが決め、LLM にはつなぎを書かせる（最大 llm_retries 回書き直させる）。
+        それでも通らなければテンプレートの理由にする（reason_source = template）。部品が作れない本だけ None を返す。"""
         s = self.settings
         rels = self.relations(c, info, condition)
-        quotes = self.quotes(rels, info) if condition != "baseline" else []
-        evidence = self.evidence(user_id, c, words, condition)
         anchor = anchors.get(c.best.anchor_isbn)
         anchor_title = c.best.anchor_title or (anchor.title if anchor else "")
+        plan = self.plan(user_id, c, rels, info, words, condition, anchor, anchor_title)
+        if isinstance(plan, Problem):
+            rounds.append({"isbn": c.isbn, "attempt": 0, "result": "discarded", "check": plan.check,
+                           "problem": plan.message})
+            return None, [{"book_id": c.isbn, "check": plan.check, "problem": plan.message}]
         bad_names = self._names(cands, c, anchors)
-        payload = {
-            "book": {"title": c.book.title, "authors": [a.person.name for a in c.book.authors],
-                     "subjects": [x.label for x in c.book.subjects], "ndc": c.ndc},
-            "anchor": {"title": anchor_title, "authors": [a.person.name for a in anchor.authors] if anchor else []},
-            "relations": list(rels.values()),
-            "quotes": [{"id": q["id"], "text": q["text"]} for q in quotes],
-            "evidence": evidence,
-        }
-        rules = (REASON_RULES_BASELINE if condition == "baseline" else REASON_RULES).format(max_chars=s.reason_max_chars)
+        vals = plan.values()
+        payload = {"anchor": vals["anchor"].strip("『』"), "book": vals["book"].strip("『』"),
+                   "quote": plan.quote["text"] if plan.quote else None,
+                   "second": {"kind": plan.second_slot, "text": vals.get(plan.second_slot)}}
+        if condition == "baseline":
+            payload.pop("quote")
+            rules = REASON_RULES_BASELINE.format(max_chars=s.reason_max_chars)
+        else:
+            rules = REASON_RULES.format(max_chars=s.reason_max_chars, second_slot=plan.second_slot,
+                                        example=REASON_TEMPLATES[plan.link_type])
         problems: list[dict] = []
         first = {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}
         msgs = [first]
+        base = {"link_type": plan.link_type, "grounding": plan.grounding, "quote_source": plan.quote_source}
         for attempt in range(s.llm_retries + 1):
-            entry = {"isbn": c.isbn, "attempt": attempt + 1}
+            entry = {"isbn": c.isbn, "attempt": attempt + 1, **base}
             rounds.append(entry)
             try:
-                out = call_json(self.llm, [rules], msgs, ReasonOut, json_schema=REASON_SCHEMA, max_tokens=600, retries=1)
+                out = call_json(self.llm, [rules], msgs, ReasonOut, json_schema=REASON_SCHEMA, max_tokens=400, retries=1)
             except LLMOutputError as e:
                 entry.update(result="discarded", check="json_invalid", problem=str(e)[:300])
                 problems.append({"book_id": c.isbn, "check": "json_invalid", "problem": str(e)[:300]})
                 continue
-            assembled, quoted, ev = self.assemble(out, quotes, evidence)
-            entry.update(output=out.model_dump(), assembled=assembled)
-            problem = self.validate(out, c, rels, quotes, evidence, condition, assembled, anchor_title, bad_names)
+            entry["output"] = out.model_dump()
+            problem = self.validate(out, plan, condition, bad_names)
             if problem:
                 entry.update(result="discarded", check=problem.check, problem=problem.message)
                 problems.append({"book_id": c.isbn, "check": problem.check, "problem": problem.message})
                 msgs = [first, {"role": "assistant", "content": out.model_dump_json()},
                         {"role": "user", "content": f"（決まりに合いませんでした: {problem.message}。"
-                                                    "同じ本について、決まりに合う理由を書き直してください）"}]
+                                                    "同じ本について、決まりに合うつなぎを書き直してください）"}]
                 continue
-            entry["result"] = "accepted"
-            content = out.link_type == "content"
-            return ({"out": out, "assembled": assembled, "quoted": quoted,
-                     "evidence_text": ev if content else None,
-                     "evidence_id": evidence["id"] if (evidence and content) else None}, problems)
-        return None, problems
+            entry.update(result="accepted", assembled=plan.fill(out.reason_frame))
+            return self._reason_result(plan, out.reason_frame, "llm"), problems
+        # 書き直しても通らなければ、テンプレートに原文を差し込んだだけの理由にする（4.4.5）
+        frame = REASON_TEMPLATES["baseline" if condition == "baseline" else plan.link_type]
+        rounds.append({"isbn": c.isbn, "attempt": "template", **base, "result": "template",
+                       "assembled": plan.fill(frame)})
+        return self._reason_result(plan, frame, "template"), problems
+
+    @staticmethod
+    def _reason_result(plan: "ReasonPlan", frame: str, source: str) -> dict:
+        vals = plan.values()
+        return {"plan": plan, "frame": frame, "assembled": plan.fill(frame), "reason_source": source,
+                "link_type": plan.link_type, "grounding": plan.grounding,
+                "quote_id": plan.quote["id"] if plan.quote else None,
+                "quoted": vals["quote"].strip("「」") if plan.quote else None,
+                "evidence_id": plan.evidence["id"] if plan.evidence else None,
+                "evidence_text": vals.get("evidence") if plan.evidence else None}
 
     # ---------------------------------------------------------------- まとめ
     @staticmethod
@@ -1727,7 +1982,7 @@ class Recommender:
 
     def recommend(self, user_id: str, progress=None, *, condition: str | None = None, shown: bool = True,
                   batch_id: str | None = None, session_id: str | None = None,
-                  seed_isbns: set[str] | None = None) -> list[dict]:
+                  seed_isbns: set[str] | None = None, waited: dict | None = None) -> list[dict]:
         """段階A〜C を通し、検証を通った推薦を知識グラフに記録して返す（配置は呼び出し側）。
         うまくいかなかったときも含め、1回ごとの記録（RecommendationRun）を残す。"""
         run_id = str(uuid.uuid4())
@@ -1737,6 +1992,8 @@ class Recommender:
         rejections: list[dict] = []
         timings: dict[str, float] = {}
         trace["timings"] = timings   # 段階ごとの秒数（遅いところを見つけるため）
+        if waited is not None:       # 推薦の前に、裏の観点の生成と先回りを待った秒数（total には入れない）
+            trace["background_wait"] = waited
         clock = [time.monotonic()]
 
         def lap(name):
@@ -1892,7 +2149,6 @@ class Recommender:
         ex = exclusions or {}
         owned = self.repo.owned_profiles(user_id) if chosen else []
         for rank, (c, r) in enumerate(chosen, start=1):
-            out: ReasonOut = r["out"]
             self.repo.upsert_book(c.book)
             if c.description:
                 self.repo.copy_description_to_book(c.isbn, c.description)
@@ -1905,7 +2161,7 @@ class Recommender:
                 if p.facet_id:
                     via.append(ViaNode(label="Facet", key=p.facet_id))
             via = list({(v.label, v.key): v for v in via}.values())
-            meaning_ids = [x for x in out.grounding_relation_ids if ":" not in x]
+            meaning_ids = [x for x in r["grounding"] if ":" not in x]
             # 欠損を中央値で補った項は imputed: true で残す（4.4.1）
             term_values = json.dumps({"terms": c.best.terms, "normalized": c.best.normalized,
                                       "imputed": {n: True for n in c.best.imputed}}, ensure_ascii=False)
@@ -1926,11 +2182,12 @@ class Recommender:
             rec = self.repo.save_recommendation(RecommendationIn(
                 user_id=user_id, isbn=c.isbn, rank=rank, score=round(c.relevance, 4), reason_text=r["assembled"],
                 quoted_text=r["quoted"] if condition != "baseline" else None, anchor_isbn=c.best.anchor_isbn,
-                meaning_ids=meaning_ids, grounding_relation_ids=out.grounding_relation_ids, via=via,
+                meaning_ids=meaning_ids, grounding_relation_ids=r["grounding"], via=via,
                 paths_json=json.dumps([p.as_dict() for p in c.paths], ensure_ascii=False),
-                link_type=out.link_type, evidence_text=r["evidence_text"], condition=condition, shown=shown,
+                link_type=r["link_type"], evidence_text=r["evidence_text"], condition=condition, shown=shown,
                 batch_id=batch_id, relevance=round(c.relevance, 4), term_values=term_values,
-                mmr_score=c.mmr, quote_id=out.quote_id or None, evidence_id=r["evidence_id"],
+                mmr_score=c.mmr, quote_id=r["quote_id"], evidence_id=r["evidence_id"],
+                reason_source=r["reason_source"], reason_frame=r["frame"],
                 theme_key=c.best.theme_key, favorite_note=note, favorite_rank=fav["rank"] if fav else None,
                 favorite_of=fav["of"] if fav else None, search_note=snote,
                 role_type=role["type"] if role else None, role_note=role["text"] if role else None,
@@ -1938,9 +2195,10 @@ class Recommender:
             basis = [n.split(":", 1)[1] for n in c.best.nodes[:-1] if n.startswith("Book:")]
             saved.append({"id": rec.id, "isbn": c.isbn, "title": c.book.title, "reason_text": rec.reason_text,
                           "quoted_text": rec.quoted_text, "anchor_isbn": c.best.anchor_isbn, "rank": rank,
-                          "score": rec.score, "grounding": out.grounding_relation_ids, "book": c.book,
-                          "link_type": out.link_type, "evidence_text": r["evidence_text"],
-                          "description": c.description, "quote_id": out.quote_id or None,
+                          "score": rec.score, "grounding": r["grounding"], "book": c.book,
+                          "link_type": r["link_type"], "evidence_text": r["evidence_text"],
+                          "description": c.description, "quote_id": r["quote_id"],
+                          "evidence_id": r["evidence_id"], "reason_source": r["reason_source"],
                           "theme_key": c.best.theme_key, "favorite_note": note, "search_note": snote,
                           "role_type": role["type"] if role else None, "role_note": role["text"] if role else None,
                           "basis_isbns": list(dict.fromkeys([c.best.anchor_isbn] + basis))})

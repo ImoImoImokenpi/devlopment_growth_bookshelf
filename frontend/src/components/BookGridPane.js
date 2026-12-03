@@ -129,7 +129,7 @@ const s = {
     gap: 18,
   },
   card: { display: "flex", flexDirection: "column", gap: 4, cursor: "pointer", borderRadius: 6, padding: 4 },
-  cardHighlighted: { outline: "2px solid #c9a84c", outlineOffset: 2, background: "#fbf6e4" },
+  cardHighlighted: { outline: "2px solid #d97757", outlineOffset: 2, background: "#fdf3ee" },
   cardFocused: { outline: "2px solid #ff9d3d", outlineOffset: 2 },
   thumbWrap: {
     width: "100%", aspectRatio: "3 / 4",

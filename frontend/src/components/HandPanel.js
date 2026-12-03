@@ -145,72 +145,72 @@ function HandPanel({ isOpen, onClose }) {
 }
 
 const s = {
-  unreadToggle: { display: "flex", alignItems: "center", gap: 4, fontSize: 12, color: "#6b5a3e", marginRight: 8, cursor: "pointer" },
+  unreadToggle: { display: "flex", alignItems: "center", gap: 4, fontSize: 12, color: "#5e5d59", marginRight: 8, cursor: "pointer" },
   overlay: {
     position: "fixed", top: 0, left: 0, width: "100%", height: "100%",
     transition: "background 0.3s ease", zIndex: 8000,
   },
   panel: {
     position: "fixed", top: 0, right: 0, width: 400, maxWidth: "100vw", height: "100%",
-    background: "#fdfcf8", boxShadow: "-8px 0 40px rgba(0,0,0,0.12)",
+    background: "#faf9f5", boxShadow: "-8px 0 40px rgba(0,0,0,0.12)",
     transition: "transform 0.35s cubic-bezier(0.4,0,0.2,1)", zIndex: 8001,
-    display: "flex", flexDirection: "column", borderLeft: "1px solid #ede8da",
+    display: "flex", flexDirection: "column", borderLeft: "1px solid #e6e3da",
   },
   header: {
-    padding: "24px 24px 18px", borderBottom: "1px solid #ede8da",
+    padding: "24px 24px 18px", borderBottom: "1px solid #e6e3da",
     display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12,
   },
-  title: { margin: 0, fontSize: 16, fontWeight: 700, fontFamily: "serif", color: "#2a1f0e", letterSpacing: "0.04em" },
-  sub: { margin: "4px 0 0", fontSize: 12, color: "#9a8b76", lineHeight: 1.6 },
+  title: { margin: 0, fontSize: 16, fontWeight: 700, fontFamily: "serif", color: "#1f1e1d", letterSpacing: "0.04em" },
+  sub: { margin: "4px 0 0", fontSize: 12, color: "#8f8d86", lineHeight: 1.6 },
   closeBtn: {
-    width: 32, height: 32, flexShrink: 0, borderRadius: "50%", border: "1px solid #e0d8c0", background: "transparent",
+    width: 32, height: 32, flexShrink: 0, borderRadius: "50%", border: "1px solid #dedbd1", background: "transparent",
     cursor: "pointer", color: "#888", fontSize: 14,
   },
   bar: {
-    padding: "10px 20px", background: "#f5f0e8", borderBottom: "1px solid #ede8da",
+    padding: "10px 20px", background: "#f0eee6", borderBottom: "1px solid #e6e3da",
     display: "flex", alignItems: "center", gap: 8,
   },
   linkBtn: {
-    border: "none", background: "none", padding: "4px 2px", color: "#8a7030",
+    border: "none", background: "none", padding: "4px 2px", color: "#5e5d59",
     fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", textDecoration: "underline",
   },
   addBtn: {
-    padding: "7px 16px", borderRadius: 999, border: "none", background: "#c9a84c", color: "#fff",
+    padding: "7px 16px", borderRadius: 10, border: "none", background: "#d97757", color: "#fff",
     fontWeight: 700, cursor: "pointer", fontSize: 12.5, fontFamily: "inherit", whiteSpace: "nowrap",
   },
   off: { opacity: 0.5, cursor: "default" },
   message: { padding: "8px 20px", fontSize: 12.5, color: "#2e7d32", background: "#f1f8ee", borderBottom: "1px solid #e1eedb" },
   messageError: { color: "#b3261e", background: "#fdecea", borderBottomColor: "#f5d0cc" },
   list: { overflowY: "auto", flex: 1, padding: 16 },
-  empty: { padding: "60px 0", textAlign: "center", fontSize: 13, color: "#b5a890" },
+  empty: { padding: "60px 0", textAlign: "center", fontSize: 13, color: "#a3a199" },
   item: {
     display: "flex", gap: 12, padding: 12, marginBottom: 8, borderRadius: 12, cursor: "pointer",
-    background: "#fff", border: "1px solid #ede8da", alignItems: "flex-start",
+    background: "#fff", border: "1px solid #e6e3da", alignItems: "flex-start",
     transition: "background 0.15s, border-color 0.15s",
   },
-  itemOn: { background: "rgba(201,168,76,0.08)", borderColor: "#c9a84c" },
+  itemOn: { background: "rgba(217,119,87,0.08)", borderColor: "#d97757" },
   check: {
     width: 18, height: 18, borderRadius: 5, flexShrink: 0, marginTop: 2,
-    border: "2px solid #d0c4a8", display: "flex", alignItems: "center", justifyContent: "center",
+    border: "2px solid #d4d1c7", display: "flex", alignItems: "center", justifyContent: "center",
   },
-  checkOn: { background: "#c9a84c", borderColor: "#c9a84c" },
+  checkOn: { background: "#d97757", borderColor: "#d97757" },
   cover: {
     width: 48, height: 68, objectFit: "cover", borderRadius: 3, flexShrink: 0,
-    background: "#f5f0e8", boxShadow: "0 2px 6px rgba(60,40,10,0.15)",
+    background: "#f0eee6", boxShadow: "0 2px 6px rgba(60,40,10,0.15)",
   },
   coverEmpty: {
     display: "flex", alignItems: "center", justifyContent: "center", textAlign: "center",
-    fontSize: 9, color: "#9a8a6a", padding: 3, boxSizing: "border-box", fontFamily: "serif",
+    fontSize: 9, color: "#8f8d86", padding: 3, boxSizing: "border-box", fontFamily: "serif",
   },
   text: { flex: 1, minWidth: 0 },
   bookTitle: {
-    fontSize: 13, fontWeight: 700, lineHeight: 1.5, color: "#2a1f0e", fontFamily: "serif",
+    fontSize: 13, fontWeight: 700, lineHeight: 1.5, color: "#1f1e1d", fontFamily: "serif",
     display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden",
   },
-  authors: { fontSize: 11, color: "#9a8b76", marginTop: 2 },
+  authors: { fontSize: 11, color: "#8f8d86", marginTop: 2 },
   removeBtn: {
-    marginTop: 6, padding: "2px 10px", borderRadius: 999, border: "1px solid #e8dfcc", background: "#fff",
-    color: "#8a7a5a", fontSize: 11, cursor: "pointer", fontFamily: "inherit",
+    marginTop: 6, padding: "2px 10px", borderRadius: 999, border: "1px solid #e6e3da", background: "#fff",
+    color: "#73726c", fontSize: 11, cursor: "pointer", fontFamily: "inherit",
   },
 };
 

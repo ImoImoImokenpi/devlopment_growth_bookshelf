@@ -1,8 +1,10 @@
-"""問いのきっかけ（graph/kg/dialogue_plan.py。仕様 第5部 5.2）。7つの型・重なりの整理・全部の本に届ける・同じ一覧。"""
+"""問いのきっかけと並び方の型（graph/kg/dialogue_plan.py。仕様 第5部 5.2）。
+きっかけは空きで区切ったまとまり。7つの型（解釈用）・重なりの整理・全部の本に届ける・同じ一覧。"""
 import unittest
 
 from graph.kg.config import DialogueSettings
-from graph.kg.dialogue_plan import detect_cues, find_cues, split_even
+from graph.kg.dialogue_plan import (detect_cues, detect_patterns, find_cues, find_patterns, meaning_patterns,
+                                    split_even)
 
 from .base import USER, KgTestCase, book, isbn, person
 
@@ -22,7 +24,7 @@ def run(rows, ndc=None, authors=None, colors=None, explain=None, settings=S):
         return [(explain or {}).get(p, 3.0 if set(authors.get(p[0], [])) & set(authors.get(p[1], [])) else 0.0)
                 for p in pairs]
 
-    return detect_cues(shelf(*rows), material, ex, colors or {}, settings)
+    return detect_patterns(shelf(*rows), material, ex, colors or {}, settings)
 
 
 def brief(cues):
@@ -75,8 +77,8 @@ class DetectCuesTest(unittest.TestCase):
         # 同じ段でも、隣り合っていない（空きマスを挟む）ところで並びが切れる。切れた両側は別の並び
         got = run([["a", "b", "c", "d"]], ndc={k: "913" for k in "abcd"})
         self.assertIn(("genre", list("abcd"), list("abcd")), brief(got))   # 続いていれば4冊で1つのジャンル
-        got = detect_cues(shelf(["a", "b", "c", "d"]), {k: {"ndc": "913", "authors": []} for k in "abcd"},
-                          lambda pairs: [0.0] * len(pairs), {}, S, adjacent=[["a", "b"], ["c", "d"]])
+        got = detect_patterns(shelf(["a", "b", "c", "d"]), {k: {"ndc": "913", "authors": []} for k in "abcd"},
+                              lambda pairs: [0.0] * len(pairs), {}, S, adjacent=[["a", "b"], ["c", "d"]])
         self.assertNotIn("genre", [c["cue_type"] for c in got])        # 2冊ずつでは「ジャンル」にならない
         # b と c を1つの並びとして聞かない（本の密度は、離れた本もまとめる型なので別）
         self.assertTrue(all(not ({"b", "c"} <= set(c["isbns"])) for c in got if c["cue_type"] != "density"))
@@ -105,12 +107,29 @@ class FindCuesTest(KgTestCase):
         self.assertTrue(all(not ({isbn(4), isbn(5)} <= set(c["isbns"])) for c in got if c["cue_type"] != "density"))
         self.assertEqual({i for c in got for i in c["focal_isbns"]}, {isbn(n) for n in range(1, 6)})
 
-    def test_from_graph_and_dormant_books_left_out(self):
+    def test_clusters_are_the_cues(self):
+        """きっかけは、空きで区切ったまとまり（なければ段まるごと。冊数で分けない）。"""
         got = find_cues(self.repo, USER, S)
+        self.assertEqual(brief(got), [("cluster", [isbn(1), isbn(2), isbn(3)], [isbn(1), isbn(2), isbn(3)]),
+                                      ("cluster", [isbn(4), isbn(5)], [isbn(4), isbn(5)])])
+        self.shelf([[1, 2, 3], [4, None, 5]], 2)
+        self.assertEqual([c["isbns"] for c in find_cues(self.repo, USER, S)],
+                         [[isbn(1), isbn(2), isbn(3)], [isbn(4)], [isbn(5)]])
+        many = detect_cues(shelf([f"b{n}" for n in range(12)]))
+        self.assertEqual(len(many), 1)
+        self.assertEqual(len(many[0]["isbns"]), 12)
+
+    def test_meaning_patterns(self):
+        pats = [{"cue_type": "author", "focal_isbns": ["a", "b"]}, {"cue_type": "genre", "focal_isbns": ["c", "d", "e"]},
+                {"cue_type": "outlier", "focal_isbns": ["x"]}]
+        got = meaning_patterns(pats, {"m1": {"a", "b", "c", "d"}, "m2": {"a"}, "m3": {"x", "y"}})
+        self.assertEqual(got, {"m1": ["genre", "author"], "m3": ["outlier"]})   # m2 は著者の型の半分しか入らない
+
+    def test_from_graph_and_dormant_books_left_out(self):
+        got = find_patterns(self.repo, USER, S)
         self.assertIn(("author", [isbn(1), isbn(2)], [isbn(1), isbn(2)]), brief(got))
         # 2→3 の興味のきっかけは、焦点が著者のきっかけと半分重なるので外れ、本3は両隣と一緒に足される
         self.assertIn(("interest", [isbn(2), isbn(3)], [isbn(3)]), brief(got))
-        self.assertEqual([c["order"] for c in got], list(range(len(got))))
         self.assertEqual({i for c in got for i in c["focal_isbns"]}, {isbn(n) for n in range(1, 6)})
         self.repo.set_ownership_states(USER, [{"isbn": isbn(5), "read_status": "unread", "read_status_at": None,
                                                "acquired_via": "recommendation"}])

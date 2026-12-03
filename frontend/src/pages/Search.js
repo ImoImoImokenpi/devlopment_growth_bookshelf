@@ -1,6 +1,6 @@
 // 本を探す画面（/Search）。書名・著者・キーワード、またはISBNで本を探し、
 // 「本棚に加える」で1回で本棚に並べる（手元を通すのは裏側だけ）。
-// すぐ並べない本は「手元に置く」で取っておき、あとで右の「手元の本」からまとめて本棚に加えられる。
+// 「手元に置く」「手元の本」は画面からなくした（2026-12-02。サーバーの API は残っている）。
 //
 // 使うAPIはすでにあるもの:
 //   探す       GET  /books/search?q=…   … 国会図書館 SRU と Google Books（おすすめと同じ検索）
@@ -14,13 +14,16 @@ import { useContext, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import axios from "axios";
 import PageHeader from "../components/PageHeader";
+import NavRightPortal from "../components/NavRightPortal";
+import ShelfSwitcher from "../components/shelves/ShelfSwitcher";
+import { ShelvesProvider } from "../context/ShelvesContext";
 import { MyHandContext } from "../context/MyHandContext";
 import { MyBookshelfContext } from "../context/MyBookshelfContext";
 
 const API = "http://localhost:8000";
 
 export default function Search() {
-  const { myHand, refreshMyHand } = useContext(MyHandContext);
+  const { refreshMyHand } = useContext(MyHandContext);
   const { fetchBookshelf, period } = useContext(MyBookshelfContext);
   // 本棚が空のときの入口などから ?q=… で来たら、その言葉ですぐ探す
   const [params] = useSearchParams();
@@ -53,6 +56,20 @@ export default function Search() {
   };
 
   const autoSearchedRef = useRef(false);
+  const queryRef = useRef(null);
+
+  // 「/」でいつでも検索欄に移る（入力中は除く）
+  useEffect(() => {
+    const onKey = (e) => {
+      const tag = (e.target.tagName || "").toLowerCase();
+      if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || tag === "input" || tag === "textarea" || e.target.isContentEditable) return;
+      e.preventDefault();
+      queryRef.current?.focus();
+      queryRef.current?.select();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   useEffect(() => {
     const q = params.get("q");
     if (q && !autoSearchedRef.current) {
@@ -105,37 +122,17 @@ export default function Search() {
     }
   };
 
-  // 手元の本をまとめて本棚に加える
-  const [handBusy, setHandBusy] = useState(false);
-  const [handMsg, setHandMsg] = useState(null);
-  const shelveHand = async () => {
-    if (!myHand.length || handBusy) return;
-    setHandBusy(true);
-    setHandMsg(null);
-    try {
-      const isbns = myHand.map(b => b.isbn);
-      const res = await axios.post(`${API}/books/add_from_hand?period=${period}`, {
-        isbns, unread_isbns: placeUnread ? isbns : [],
-      });
-      const added = res.data.added || [];
-      await Promise.all([fetchBookshelf(), refreshMyHand()]);
-      setResults(prev => prev.map(b => (added.includes(b.isbn) ? { ...b, in_hand: false, on_shelf: true } : b)));
-      setHandMsg(`${added.length}冊を本棚に加えました${res.data.skipped?.length ? `（${res.data.skipped.length}冊は加えられませんでした）` : ""}`);
-    } catch (err) {
-      setHandMsg(err.response?.data?.detail || "本棚に加えられませんでした");
-    } finally {
-      setHandBusy(false);
-    }
-  };
-
   return (
     <div style={s.page}>
+      {/* 本棚の切り替えはナビバーの右上（どの本棚に加えるかがわかるように、ここでも出す） */}
+      <ShelvesProvider><NavRightPortal><ShelfSwitcher compact /></NavRightPortal></ShelvesProvider>
       <PageHeader title="本を探す" sub="書名・著者・ISBNで探して、「本棚に加える」を押すと本棚に並びます" />
 
       <div style={s.columns}>
         <div style={s.mainCol}>
           <form onSubmit={search} style={s.searchRow}>
             <input
+              ref={queryRef}
               style={s.searchInput}
               type="search"
               placeholder="例: ノルウェイの森 / 夏川草介 猫 / 978-4-06-123456-7"
@@ -147,7 +144,7 @@ export default function Search() {
               {searching ? "探しています…" : "探す"}
             </button>
           </form>
-          <p style={s.hint}>空白で区切ると、すべての言葉を含む本を探します。国会図書館と Google Books から探します。</p>
+          <p style={s.hint}>空白で区切ると、すべての言葉を含む本を探します。国会図書館と Google Books から探します。<kbd>/</kbd> でいつでもここに戻れます。</p>
 
           {error && <div style={s.errorBox}>{error}</div>}
 
@@ -173,49 +170,17 @@ export default function Search() {
                 book={book}
                 state={adding[book.isbn]}
                 onShelf={() => addBook(book, true)}
-                onHand={() => addBook(book, false)}
               />
             ))}
           </div>
         </div>
 
-        <aside style={s.handCol}>
-          <div style={s.handTitle}>手元の本（{myHand.length}冊）</div>
-          <p style={s.handNote}>「手元に置く」で取っておいた本です。まとめて本棚に加えられます。</p>
-          {myHand.length > 0 && (
-            <label style={s.unreadToggle}>
-              <input type="checkbox" checked={placeUnread} onChange={e => setPlaceUnread(e.target.checked)} />
-              まだ読んでない本として置く
-            </label>
-          )}
-          {myHand.length > 0 && (
-            <button style={{ ...s.handShelveBtn, ...(handBusy ? s.btnOff : {}) }} onClick={shelveHand} disabled={handBusy}>
-              {handBusy ? "加えています…" : `${myHand.length}冊をすべて本棚に加える`}
-            </button>
-          )}
-          {handMsg && <div style={s.handMsg}>{handMsg}</div>}
-          {myHand.length === 0 ? (
-            <div style={s.handEmpty}>まだありません</div>
-          ) : (
-            <div style={s.handList}>
-              {myHand.map(b => (
-                <div key={b.isbn} style={s.handItem}>
-                  <Cover isbn={b.isbn} cover={b.cover} title={b.title} small />
-                  <div style={s.handText}>
-                    <div style={s.handBookTitle}>{b.title || "（書名不明）"}</div>
-                    {b.authors?.length > 0 && <div style={s.handAuthors}>{b.authors.join("、")}</div>}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </aside>
       </div>
     </div>
   );
 }
 
-function ResultCard({ book, state, onShelf, onHand }) {
+function ResultCard({ book, state, onShelf }) {
   const meta = [
     (book.authors || []).join("、"),
     book.publisher,
@@ -231,12 +196,7 @@ function ResultCard({ book, state, onShelf, onHand }) {
     action = <button style={{ ...s.addBtn, ...s.btnOff }} disabled>加えています…</button>;
   } else {
     action = (
-      <>
-        {book.in_hand
-          ? <span style={{ ...s.badge, ...s.badgeHand }}>{state === "handed" ? "手元に置きました ✓" : "手元にあります"}</span>
-          : <button style={s.subBtn} onClick={onHand} title="すぐには並べず、手元に取っておく">手元に置く</button>}
-        <button style={s.addBtn} onClick={onShelf}>本棚に加える</button>
-      </>
+      <button style={s.addBtn} onClick={onShelf}>本棚に加える</button>
     );
   }
 
@@ -279,17 +239,17 @@ function Cover({ isbn, cover, title, small }) {
 }
 
 const s = {
-  unreadToggle: { display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#6b5a3e", margin: "6px 0 10px", cursor: "pointer" },
+  unreadToggle: { display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "#5e5d59", margin: "6px 0 10px", cursor: "pointer" },
   page: {},
-  columns: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(260px, 340px)", gap: 28, alignItems: "start" },
-  mainCol: { background: "#fff", border: "1px solid #ede8da", borderRadius: 16, padding: "22px 24px 26px", minWidth: 0 },
+  columns: { maxWidth: 1080 },
+  mainCol: { background: "#fff", border: "1px solid #e6e3da", borderRadius: 16, padding: "22px 24px 26px", minWidth: 0 },
   searchRow: { display: "flex", gap: 8 },
   searchInput: {
-    flex: 1, minWidth: 0, padding: "12px 14px", borderRadius: 10, border: "1px solid #d0c4a8",
-    fontSize: 15, backgroundColor: "#faf8f2", outline: "none", fontFamily: "inherit",
+    flex: 1, minWidth: 0, padding: "12px 14px", borderRadius: 10, border: "1px solid #d4d1c7",
+    fontSize: 15, backgroundColor: "#faf9f5", outline: "none", fontFamily: "inherit",
   },
   btnPrimary: {
-    padding: "12px 22px", backgroundColor: "#c9a84c", color: "#fff", border: "none", borderRadius: 10,
+    padding: "12px 22px", backgroundColor: "#d97757", color: "#fff", border: "none", borderRadius: 10,
     fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap", fontFamily: "inherit",
   },
   btnOff: { opacity: 0.5, cursor: "default" },
@@ -298,22 +258,22 @@ const s = {
     marginTop: 16, padding: "12px 16px", backgroundColor: "#fff0f0", borderRadius: 10,
     color: "#c94040", fontSize: 13, border: "1px solid #f5c6c6",
   },
-  resultHead: { marginTop: 22, fontSize: 13, fontWeight: 700, color: "#8a7030" },
-  empty: { marginTop: 12, fontSize: 13, color: "#9a8a6a" },
+  resultHead: { marginTop: 22, fontSize: 13, fontWeight: 700, color: "#5e5d59" },
+  empty: { marginTop: 12, fontSize: 13, color: "#8f8d86" },
   results: { marginTop: 12, display: "flex", flexDirection: "column", gap: 10 },
   card: {
-    display: "flex", gap: 16, padding: "14px 16px", border: "1px solid #ede8da", borderRadius: 12,
+    display: "flex", gap: 16, padding: "14px 16px", border: "1px solid #e6e3da", borderRadius: 12,
     background: "#fff", alignItems: "flex-start",
   },
-  cover: { width: 64, height: 92, objectFit: "cover", borderRadius: 4, flexShrink: 0, background: "#f5f0e8", boxShadow: "0 2px 6px rgba(60,40,10,0.15)" },
-  coverSmall: { width: 34, height: 48, objectFit: "cover", borderRadius: 3, flexShrink: 0, background: "#f5f0e8" },
+  cover: { width: 64, height: 92, objectFit: "cover", borderRadius: 4, flexShrink: 0, background: "#f0eee6", boxShadow: "0 2px 6px rgba(60,40,10,0.15)" },
+  coverSmall: { width: 34, height: 48, objectFit: "cover", borderRadius: 3, flexShrink: 0, background: "#f0eee6" },
   coverEmpty: {
     display: "flex", alignItems: "center", justifyContent: "center", textAlign: "center",
-    fontSize: 10, color: "#9a8a6a", padding: 4, boxSizing: "border-box", fontFamily: "serif",
+    fontSize: 10, color: "#8f8d86", padding: 4, boxSizing: "border-box", fontFamily: "serif",
   },
   cardBody: { flex: 1, minWidth: 0 },
-  cardTitle: { fontSize: 15, fontWeight: 700, color: "#2a1f0e", fontFamily: "serif", lineHeight: 1.4 },
-  cardMeta: { fontSize: 12.5, color: "#7a6a4a", marginTop: 4 },
+  cardTitle: { fontSize: 15, fontWeight: 700, color: "#1f1e1d", fontFamily: "serif", lineHeight: 1.4 },
+  cardMeta: { fontSize: 12.5, color: "#73726c", marginTop: 4 },
   cardIsbn: { fontSize: 11, color: "#bbb", marginTop: 2, fontFamily: "monospace" },
   cardDesc: {
     fontSize: 12, color: "#888", marginTop: 6, lineHeight: 1.6,
@@ -322,28 +282,28 @@ const s = {
   cardFoot: { display: "flex", alignItems: "center", gap: 8, marginTop: 10, flexWrap: "wrap" },
   cardError: { fontSize: 12, color: "#c94040", marginTop: 6 },
   addBtn: {
-    padding: "8px 16px", borderRadius: 999, border: "none", background: "#c9a84c", color: "#fff",
+    padding: "8px 16px", borderRadius: 10, border: "none", background: "#d97757", color: "#fff",
     fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
   },
   subBtn: {
-    padding: "7px 14px", borderRadius: 999, border: "1px solid #e0d8c0", background: "#fff", color: "#6b5a3e",
+    padding: "7px 14px", borderRadius: 999, border: "1px solid #dedbd1", background: "#fff", color: "#5e5d59",
     fontSize: 12.5, fontWeight: 600, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap",
   },
   handShelveBtn: {
-    width: "100%", padding: "9px 12px", marginBottom: 12, borderRadius: 999, border: "none",
-    background: "#c9a84c", color: "#fff", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
+    width: "100%", padding: "9px 12px", marginBottom: 12, borderRadius: 10, border: "none",
+    background: "#d97757", color: "#fff", fontSize: 13, fontWeight: 700, cursor: "pointer", fontFamily: "inherit",
   },
   handMsg: { fontSize: 12, color: "#2e7d32", margin: "-4px 0 10px" },
   badge: { fontSize: 12, fontWeight: 700, borderRadius: 999, padding: "5px 12px", whiteSpace: "nowrap" },
   badgeHand: { background: "#e8f5e9", color: "#2e7d32" },
-  badgeShelf: { background: "#f5efdd", color: "#8a7030" },
-  handCol: { background: "#f3eee2", borderRadius: 16, padding: "20px 18px", position: "sticky", top: 16 },
-  handTitle: { fontSize: 13, fontWeight: 700, color: "#c9a84c", letterSpacing: "0.05em" },
-  handNote: { fontSize: 12, color: "#8a7a5a", lineHeight: 1.6, margin: "6px 0 12px" },
-  handEmpty: { fontSize: 12.5, color: "#a09070" },
+  badgeShelf: { background: "#f0eee6", color: "#5e5d59" },
+  handCol: { background: "#f0eee6", borderRadius: 16, padding: "20px 18px", position: "sticky", top: 16 },
+  handTitle: { fontSize: 13, fontWeight: 700, color: "#1f1e1d", letterSpacing: "0.05em" },
+  handNote: { fontSize: 12, color: "#73726c", lineHeight: 1.6, margin: "6px 0 12px" },
+  handEmpty: { fontSize: 12.5, color: "#8f8d86" },
   handList: { display: "flex", flexDirection: "column", gap: 8, maxHeight: "60vh", overflowY: "auto" },
-  handItem: { display: "flex", gap: 10, alignItems: "center", background: "#fff", borderRadius: 10, padding: "8px 10px", border: "1px solid #ede8da" },
+  handItem: { display: "flex", gap: 10, alignItems: "center", background: "#fff", borderRadius: 10, padding: "8px 10px", border: "1px solid #e6e3da" },
   handText: { minWidth: 0 },
-  handBookTitle: { fontSize: 12.5, fontWeight: 700, color: "#2a1f0e", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  handAuthors: { fontSize: 11, color: "#9a8a6a", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  handBookTitle: { fontSize: 12.5, fontWeight: 700, color: "#1f1e1d", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  handAuthors: { fontSize: 11, color: "#8f8d86", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
 };

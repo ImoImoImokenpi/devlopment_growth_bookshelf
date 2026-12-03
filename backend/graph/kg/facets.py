@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from pydantic import BaseModel
@@ -144,20 +146,81 @@ class FacetGenerator:
         return [{"label": getattr(x, "label", None) or x.get("label")} for x in (getattr(detail, "subjects", None) or [])]
 
 
+# 観点を作る裏の処理と、推薦の先回り（Recommender.prefetch）の裏の処理は分ける。以前は1つの裏の処理で
+# 「観点 → 先回り（数分）→ 次の観点 → …」と動いていたので、あとに確かめた意味づけの観点が推薦に間に合わず、
+# 推薦の生成も先回りと同じ NDL の問い合わせを二重に投げていた（4.9 の「先回りの検索」）。
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="facets")
+_after_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
+_cond = threading.Condition()
+_pending: dict[str, int] = {}       # 利用者ごとの、作り終えていない観点の数
+_after_state: dict[str, str] = {}   # 利用者ごとの先回り: queued / running / rerun（動いている間に新しい観点ができた）
 
 
-def generate_in_background(gen: FacetGenerator, meaning_id: str, after=None) -> None:
+def generate_in_background(gen: FacetGenerator, meaning_id: str, after=None, user_id: str | None = None) -> None:
     """裏で1つずつ作る（LLM と NDL の問い合わせで数秒かかるため、確認の操作を待たせない）。
-    after を渡せば、作り終えたあとに呼ぶ（推薦の段階A の先回り。Recommender.prefetch）。"""
+    after を渡せば、その利用者の観点をすべて作り終えたあとに1回だけ、別の裏の処理で呼ぶ（推薦の段階A の先回り。
+    Recommender.prefetch）。先回りが動いている間に新しい観点ができたら、終わったあとにもう1回呼ぶ。"""
+    key = user_id or ""
+    with _cond:
+        _pending[key] = _pending.get(key, 0) + 1
+
     def run():
         try:
             gen.generate(meaning_id)
         except Exception as e:  # noqa: BLE001
             logger.warning("観点を作れませんでした %s: %s", meaning_id, e)
-        if after is not None:
-            try:
-                after()
-            except Exception as e:  # noqa: BLE001
-                logger.info("先回りの検索ができませんでした %s: %s", meaning_id, e)
+        finally:
+            with _cond:
+                _pending[key] -= 1
+                last = _pending[key] <= 0
+                if last:
+                    _pending.pop(key, None)
+                _cond.notify_all()
+        if after is not None and last:
+            _schedule_after(key, after)
     _executor.submit(run)
+
+
+def _schedule_after(key: str, after) -> None:
+    with _cond:
+        state = _after_state.get(key)
+        if state in ("queued", "rerun"):
+            return                       # これから動く先回りが、新しい観点も読む
+        if state == "running":
+            _after_state[key] = "rerun"
+            return
+        _after_state[key] = "queued"
+    _after_executor.submit(_run_after, key, after)
+
+
+def _run_after(key: str, after) -> None:
+    while True:
+        with _cond:
+            _after_state[key] = "running"
+        try:
+            after()
+        except Exception as e:  # noqa: BLE001
+            logger.info("先回りの検索ができませんでした %s: %s", key, e)
+        with _cond:
+            if _after_state.get(key) == "rerun":
+                continue
+            _after_state.pop(key, None)
+            _cond.notify_all()
+            return
+
+
+def busy(user_id: str) -> bool:
+    """その利用者の観点の生成か先回りが、まだ終わっていないか。"""
+    with _cond:
+        return _pending.get(user_id, 0) > 0 or user_id in _after_state
+
+
+def wait_idle(user_id: str, timeout: float) -> dict:
+    """その利用者の観点の生成と先回りが終わるまで待つ（最大 timeout 秒）。推薦の生成の前に呼ぶ:
+    最後に確かめた意味づけの観点も推薦に入れ、先回りと同じ問い合わせを二重に投げないため。
+    戻り値: {waited: 待った秒数, timed_out: 待ちきれなかったか}。"""
+    start = time.monotonic()
+    with _cond:
+        done = _cond.wait_for(lambda: _pending.get(user_id, 0) <= 0 and user_id not in _after_state,
+                              timeout=max(0.0, timeout))
+    return {"waited": round(time.monotonic() - start, 2), "timed_out": not done}
